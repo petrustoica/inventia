@@ -2670,28 +2670,35 @@ fn hub_share_list_needs_share_rights() {
 /// A peer that sends requests but never reads the replies is not served without limit
 /// (the hub would buffer every reply in memory): once `MAX_REPLY_BACKLOG` worth of its replies
 /// waits for the socket, the hub stops reading its requests.
+///
+/// The peer sees this as a blocked send. The kernel buffers part of both directions (up to about
+/// 36 MiB each on Linux), so the replies and the requests are each far larger than that.
 #[test]
 fn hub_stops_reading_a_peer_that_does_not_read_its_replies() {
-    use std::io::{BufWriter, Write};
-    let addr = start(true);
-    let c = Client::connect(addr);
-    let mut s = c.s.try_clone().unwrap();
-    s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
-    let mut w = BufWriter::with_capacity(64 * 1024, &mut s);
-    let ping = ClientRequest::Sync(SyncRequest { req_id: 7, body: SyncRequestBody::Ping });
-    // Far more replies than MAX_REPLY_BACKLOG / reply weight, plus room for socket buffers.
-    let total = 4 * super::MAX_REPLY_BACKLOG / 1024 + 1_000_000;
-    let mut sent = 0usize;
-    let blocked = loop {
-        if sent == total {
-            break w.flush().is_err();
-        }
-        if write_frame(&mut w, &ping).is_err() {
-            break true;
-        }
-        sent += 1;
-    };
-    assert!(blocked, "the hub read all {total} requests without the peer reading a single reply");
+    const MIB: usize = 1024 * 1024;
+    let mut c = Client::register(start(true), "alice@example.com");
+    let doc = c.create_doc("Big");
+    let h = make_history(&doc, &c);
+    push_first_commit(&mut c, &doc, &h);
+    let (head, big) = commit_on(&doc, &h.c1, &h.objs1, &c.uid(), &"x".repeat(4 * MIB));
+    c.ok(SyncRequestBody::PutObjects { doc_id: doc.clone(), objects: big.clone() });
+    c.ok(SyncRequestBody::UpdateRefs {
+        doc_id: doc.clone(),
+        ops: vec![RefOp::SetBranch { name: "main".into(), expected: Some(h.c1.clone()), new: head }],
+    });
+
+    // Replies of 512 MiB in all that nobody reads.
+    let reply_bytes: usize = big.iter().map(|o| o.bytes.len()).sum();
+    assert!(reply_bytes >= 4 * MIB);
+    let hashes: Vec<ObjectHash> = big.iter().map(|o| o.hash.clone()).collect();
+    for id in 0..(512 * MIB).div_ceil(reply_bytes) {
+        c.send(1000 + id as u64, SyncRequestBody::FetchObjects { doc_id: doc.clone(), hashes: hashes.clone() });
+    }
+    // Then 256 MiB of requests: they only all leave if the hub keeps reading.
+    c.s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+    let filler = ClientRequest::Sync(SyncRequest { req_id: 7, body: SyncRequestBody::SearchUsers { query: "x".repeat(MIB) } });
+    let blocked = (0..256).any(|_| write_frame(&mut c.s, &filler).is_err());
+    assert!(blocked, "the hub read every request although the peer read no reply");
 }
 
 #[path = "admin_tests.rs"]

@@ -50,7 +50,8 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         with:
           name: Inventia ${{ github.ref_name }} (alpha)
-          draft: false
+          # A draft: only maintainers see it until it is published on the Releases page.
+          draft: true
           # Not marked "pre-release": the update check reads releases/latest, which skips those.
           prerelease: false
           body: |
@@ -111,7 +112,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         with:
           name: Inventia ${{ github.ref_name }} (alpha)
-          draft: false
+          draft: true
           prerelease: false
           files: |
             dist/Inventia-x86_64.AppImage
