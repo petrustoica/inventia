@@ -67,8 +67,8 @@ impl LocalView {
                     tab.part_transparent.insert(*id, *transparent);
                 }
             }
-            ClientRequest::SetFeatureVisibility { feature_id, visible } => {
-                tab.feature_visible.insert(*feature_id, *visible);
+            ClientRequest::SetFeatureVisibility { feature_ids, visible } => {
+                tab.feature_visible.extend(feature_ids.iter().map(|id| (*id, *visible)));
             }
             ClientRequest::SetDatumDisplay { datums, visible: Some(v), name: None, bounds_mm: None, .. } => {
                 for d in datums {

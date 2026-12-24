@@ -82,7 +82,7 @@ impl DocSession {
             OpenTarget::Commit(h) => (TargetKey::Commit(h.clone()), h.clone()),
         };
         let state = vault.state_at(&head).map_err(|e| format!("Cannot load document state: {e}"))?;
-        let mut engine = ServerEngine::from_document_state(&state, Some(node.resolver.clone()));
+        let mut engine = ServerEngine::from_document_state_with(&state, Some(node.resolver.clone()), node.take_warm(doc_id));
         if let TargetKey::Commit(_) = &key_target
             && let Ok(ci) = vault.read_commit(&head)
             && ci.commit.active_tab_id != 0

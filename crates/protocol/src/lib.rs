@@ -33,7 +33,7 @@ pub use features::{
     RevolveData, SketchData, SketchPlaneRef, SketchSegment, SweepData,
 };
 pub use messages::{
-    ClientRequest, DEFAULT_SERVER_ADDR, InstancePose, MAX_FRAME_BYTES, PartAppearance, PRE_AUTH_MAX_FRAME_BYTES, ProtocolError, ServerResponse,
+    BodyPair, ClientRequest, DEFAULT_SERVER_ADDR, InstancePose, MAX_FRAME_BYTES, PartAppearance, PRE_AUTH_MAX_FRAME_BYTES, ProtocolError, ServerResponse,
     WIRE_PROTOCOL_VERSION, WireError, decode_message, encode_message, read_frame, read_frame_limited, write_frame,
 };
 pub use inventia_math::{
@@ -44,7 +44,7 @@ pub use scene::{
     default_main_branch, default_user_email, AssemblyInstance,
     BRepSceneMesh, BranchInfo, CatalogPartEntry, ConnectedPeerInfo, DocumentSnapshot, EdgePolyline,
     FaceDescriptor, FaceSurfaceKind, HistoryEntry,
-    MateReferenceDef, PartBody, PartMassProps, SavedStudioTab, StudioTabId,
+    MateReferenceDef, PartBody, PartMassProps, PartIdEntry, SavedStudioTab, StudioTabId,
     StudioTabSummary, TreeFolder,
 };
 pub use material::PartMaterial;

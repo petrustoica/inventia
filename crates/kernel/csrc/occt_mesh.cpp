@@ -69,7 +69,7 @@ extern "C" void occt_free_error(char* err_str) { delete[] err_str; }
 extern "C" void occt_free_mesh(OcctMeshBufferC* m) {
     if (!m) return;
     delete[] m->positions_xyz; delete[] m->normals_xyz; delete[] m->vertex_face_ids;
-    delete[] m->indices; delete[] m->faces; delete[] m->edge_ids;
+    delete[] m->indices; delete[] m->faces; delete[] m->edge_ids; delete[] m->edge_makers;
     delete[] m->edge_offsets; delete[] m->edge_points_xyz;
     std::memset(m, 0, sizeof(OcctMeshBufferC));
 }
@@ -100,6 +100,7 @@ extern "C" int occt_tessellate_shape(
 
             OcctFaceInfoC finfo{};
             finfo.face_id = face_id;
+            finfo.maker = ids.face_names[f_i - 1].maker;
             finfo.surface_kind = 2;
             GProp_GProps sprops;
             BRepGProp::SurfaceProperties(face, sprops);
@@ -161,6 +162,7 @@ extern "C" int occt_tessellate_shape(
         const naming::ShapeIndex& edge_map = ids.edges;
 
         std::vector<uint32_t> e_ids, e_offsets;
+        std::vector<uint64_t> e_makers;
         std::vector<float> e_pts;
         e_offsets.push_back(0);
 
@@ -205,6 +207,7 @@ extern "C" int occt_tessellate_shape(
             uint32_t after = static_cast<uint32_t>(e_pts.size() / 3);
             if (after - before >= 2) {
                 e_ids.push_back(ids.edge_ids[e_i - 1]);
+                e_makers.insert(e_makers.end(), ids.edge_makers[e_i - 1].begin(), ids.edge_makers[e_i - 1].end());
                 e_offsets.push_back(after);
             } else {
                 e_pts.resize(before * 3);
@@ -223,6 +226,7 @@ extern "C" int occt_tessellate_shape(
         out_mesh->num_edges = e_ids.size();
         out_mesh->total_edge_points = e_pts.size() / 3;
         copy_buf(e_ids, out_mesh->edge_ids);
+        copy_buf(e_makers, out_mesh->edge_makers);
         copy_buf(e_offsets, out_mesh->edge_offsets);
         copy_buf(e_pts, out_mesh->edge_points_xyz);
         return 1;

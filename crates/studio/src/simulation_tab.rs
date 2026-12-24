@@ -1695,6 +1695,7 @@ mod tests {
             faces: vec![plane(1, [0.0, 5.0, 2.5], [-1.0, 0.0, 0.0]), plane(2, [20.0, 5.0, 2.5], [1.0, 0.0, 0.0]), plane(3, [10.0, 5.0, 5.0], [0.0, 0.0, 1.0])],
             edges: Vec::new(),
             bounds: Some(Aabb3 { min: Vec3::ZERO, max: Vec3::new(20.0, 10.0, 5.0) }),
+            ..Default::default()
         };
         PartBody {
             part_id: 1,

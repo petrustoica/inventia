@@ -8,9 +8,6 @@ use inventia_protocol::scene::FaceSurfaceKind;
 use inventia_protocol::{EdgePolyline, EdgeRef, FaceRef, PartBody, SketchPlaneRef};
 use serde_json::{Value, json};
 
-/// Most faces / edges listed per part by `get_geometry` (largest / longest first).
-pub const MAX_LISTED: usize = 200;
-
 fn v3(p: [f32; 3]) -> DVec3 {
     DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64)
 }
@@ -54,7 +51,7 @@ fn part(parts: &[PartBody], id: u32) -> Result<&PartBody, String> {
 }
 
 /// Area-weighted centre and average normal of a face's triangles.
-fn face_centre(p: &PartBody, face: u32) -> Option<(DVec3, DVec3)> {
+pub fn face_centre(p: &PartBody, face: u32) -> Option<(DVec3, DVec3)> {
     let m = &p.mesh;
     let (mut c, mut n, mut area) = (DVec3::ZERO, DVec3::ZERO, 0.0);
     for t in m.indices.chunks_exact(3) {
@@ -110,12 +107,18 @@ pub fn face_plane(parts: &[PartBody], part_id: u32, face: u32) -> Result<SketchP
     }
 }
 
-fn length(e: &EdgePolyline) -> f64 {
+/// First and last point.
+pub fn ends(e: &EdgePolyline) -> (DVec3, DVec3) {
+    let at = |p: Option<&[f32; 3]>| p.map_or(DVec3::ZERO, |p| v3(*p));
+    (at(e.points_mm.first()), at(e.points_mm.last()))
+}
+
+pub fn length(e: &EdgePolyline) -> f64 {
     e.points_mm.windows(2).map(|w| (v3(w[1]) - v3(w[0])).length()).sum()
 }
 
 /// Arc-length midpoint (what the desktop stores for a picked edge).
-fn midpoint(e: &EdgePolyline) -> DVec3 {
+pub fn midpoint(e: &EdgePolyline) -> DVec3 {
     let half = 0.5 * length(e);
     let mut acc = 0.0;
     for w in e.points_mm.windows(2) {
@@ -130,7 +133,7 @@ fn midpoint(e: &EdgePolyline) -> DVec3 {
 }
 
 /// Centre, radius and axis when every point of the polyline lies on one circle.
-fn circle(e: &EdgePolyline) -> Option<(DVec3, f64, DVec3)> {
+pub fn circle(e: &EdgePolyline) -> Option<(DVec3, f64, DVec3)> {
     let pts: Vec<DVec3> = e.points_mm.iter().map(|p| v3(*p)).collect();
     if pts.len() < 5 {
         return None;
@@ -164,7 +167,7 @@ pub fn rim_outward(p: &PartBody, e: &EdgePolyline) -> Option<DVec3> {
     })
 }
 
-fn describe_edge(p: &PartBody, e: &EdgePolyline) -> Value {
+pub fn describe_edge(p: &PartBody, e: &EdgePolyline) -> Value {
     let part_id = p.part_id;
     let (first, last) = (v3(e.points_mm[0]), v3(e.points_mm[e.points_mm.len() - 1]));
     let mut o = json!({ "edge": edge_token(part_id, e), "length_mm": r(length(e)), "midpoint_mm": r3(midpoint(e)) });
@@ -182,7 +185,7 @@ fn describe_edge(p: &PartBody, e: &EdgePolyline) -> Value {
     o
 }
 
-fn describe_face(p: &PartBody, f: &inventia_protocol::FaceDescriptor) -> Value {
+pub fn describe_face(p: &PartBody, f: &inventia_protocol::FaceDescriptor) -> Value {
     let mut o = json!({ "face": face_token(p.part_id, f.face_id), "area_mm2": r(f.area_mm2) });
     if let Some((c, _)) = face_centre(p, f.face_id) {
         o["center_mm"] = r3(c);
@@ -208,23 +211,6 @@ pub fn bounds(p: &PartBody) -> Value {
     p.mesh.bounds.map_or(Value::Null, |b| {
         let (lo, hi) = (b.min.as_dvec3(), b.max.as_dvec3());
         json!({ "min_mm": r3(lo), "max_mm": r3(hi), "size_mm": r3(hi - lo) })
-    })
-}
-
-/// Everything `get_geometry` says about one part.
-pub fn describe_part(p: &PartBody) -> Value {
-    let mut faces: Vec<_> = p.mesh.faces.iter().collect();
-    faces.sort_by(|a, b| b.area_mm2.total_cmp(&a.area_mm2));
-    let mut edges: Vec<_> = p.mesh.edges.iter().filter(|e| e.points_mm.len() >= 2).collect();
-    edges.sort_by(|a, b| length(b).total_cmp(&length(a)));
-    json!({
-        "part_id": p.part_id,
-        "name": p.name,
-        "bounds": bounds(p),
-        "face_count": faces.len(),
-        "edge_count": edges.len(),
-        "faces": faces.iter().take(MAX_LISTED).map(|f| describe_face(p, f)).collect::<Vec<_>>(),
-        "edges": edges.iter().take(MAX_LISTED).map(|e| describe_edge(p, e)).collect::<Vec<_>>(),
     })
 }
 

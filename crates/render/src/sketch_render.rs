@@ -1,6 +1,6 @@
 use inventia_math::{
     DVec2, DVec3, DimensionKind, GpuLineVertex, GpuMeshVertex, GpuPointSprite, PlaneFrame3, SketchConstraint,
-    SketchCurve, triangulate_ccw_polygon, triangulate_region,
+    SketchCurve, SketchRegion, triangulate_ccw_polygon, triangulate_region,
 };
 use inventia_protocol::{RegionRef, SketchData};
 
@@ -65,7 +65,7 @@ pub fn append_sketch(
                 [0.22, 0.56, 0.96, 0.10]
             };
 
-            for tri in triangulate_region(region) {
+            for &tri in region_triangles(region).iter() {
                 let base = out.alpha_verts.len() as u32;
                 for uv in tri {
                     let p = (frame.to_world(uv) + lift).as_vec3();
@@ -272,6 +272,42 @@ pub fn append_sketch(
             }
         }
     }
+}
+
+thread_local! {
+    /// Fill triangles of recently drawn regions, by content. The overlay is rebuilt on every
+    /// hover change and triangulating is by far its most expensive part.
+    static REGION_TRIANGLES: std::cell::RefCell<std::collections::HashMap<u64, (SketchRegion, RegionTriangles)>> = std::cell::RefCell::default();
+}
+
+type RegionTriangles = std::rc::Rc<Vec<[DVec2; 3]>>;
+/// Regions kept in [`REGION_TRIANGLES`]; past it the cache starts over.
+const REGION_CACHE_MAX: usize = 4096;
+
+fn region_triangles(region: &SketchRegion) -> RegionTriangles {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    for loop_pts in std::iter::once(&region.outer_ccw).chain(&region.holes_ccw) {
+        loop_pts.len().hash(&mut h);
+        for p in loop_pts {
+            (p.x.to_bits(), p.y.to_bits()).hash(&mut h);
+        }
+    }
+    let key = h.finish();
+    REGION_TRIANGLES.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some((r, tris)) = c.get(&key)
+            && r == region
+        {
+            return tris.clone();
+        }
+        if c.len() >= REGION_CACHE_MAX {
+            c.clear();
+        }
+        let tris = RegionTriangles::new(triangulate_region(region));
+        c.insert(key, (region.clone(), tris.clone()));
+        tris
+    })
 }
 
 type SketchStatus = (Vec<inventia_math::EntityConstraintStatus>, Vec<inventia_math::EntityConstraintStatus>);

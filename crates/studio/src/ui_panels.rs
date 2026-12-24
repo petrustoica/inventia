@@ -646,7 +646,6 @@ pub fn draw_ui(
         crate::simulation_tab::draw_probe_label(ctx, ui_state);
     }
 
-    crate::toolbar::draw_first_steps(ctx, ui_state, camera);
     draw_floating_dialogs(ctx, ui_state, rpc, camera);
     draw_feature_dialogs(ctx, ui_state, rpc);
     crate::feature_dialogs::draw_sketch_plane_selector_dialog(ctx, ui_state, camera);
@@ -671,7 +670,7 @@ pub fn draw_ui(
     crate::inspector_panels::draw_script_review(ctx, ui_state, rpc);
     draw_measure_inspector(ctx, ui_state, camera);
     draw_part_properties_panel(ctx, ui_state, camera);
-    draw_viewport_context_menu(ctx, ui_state, rpc);
+    draw_viewport_context_menu(ctx, ui_state, camera, rpc);
     crate::hover_list::draw(ctx, ui_state, rpc, camera);
     draw_isolate_banner(ctx, ui_state, rpc);
     draw_config_popup(ctx, ui_state, rpc);
@@ -770,6 +769,30 @@ mod tests {
             }
             assert_eq!(ui.viewport_context_menu_pos, None);
         }
+    }
+
+    #[test]
+    fn a_right_click_on_a_sketch_offers_what_sketches_need() {
+        let mut ui = ClientUiState::new("127.0.0.1:9099");
+        let sketch = |id, name: &str| inventia_protocol::FeatureNode::Sketch(inventia_protocol::SketchData::new(id, name.into(), inventia_protocol::SketchPlaneRef::Datum(DatumPlane::Top)));
+        ui.snapshot.features = vec![sketch(3, "Outline"), sketch(4, "Holes")];
+        ui.viewport_context_menu_pos = Some([500.0, 300.0]);
+        ui.context_menu_sketch = Some(4);
+        let mut launcher = crate::launcher::LauncherState::load();
+        launcher.in_launcher = false;
+        let mut telemetry = crate::profiler_window::ProfilerTelemetry::new();
+        let rpc = RpcClientHandle::detached_for_test();
+        let mut cam = OrbitCamera::default();
+        let mut h = crate::test_ui::UiHarness::with_size(1600.0, 900.0);
+        let mut draw = |ctx: &egui::Context| draw_ui(ctx, &mut ui, &mut cam, &rpc, &mut launcher, &mut telemetry);
+        h.settle(&mut draw);
+        for t in ["Edit Sketch", "Hide Sketch", "Hide Other Sketches", "Show All Sketches"] {
+            assert!(h.find_exact(t).is_some(), "{t}");
+        }
+        rpc.take_queued();
+        h.click_exact_text("Hide All Sketches", &mut draw);
+        let sent = rpc.take_queued().0;
+        assert!(matches!(&sent[..], [ClientRequest::SetFeatureVisibility { feature_ids, visible: false }] if feature_ids == &[3, 4]), "one request: {sent:?}");
     }
 
     /// "Create Drawing" creates a real Drawing tab (not a Part Studio named "Drawing").

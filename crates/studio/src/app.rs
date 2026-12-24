@@ -293,6 +293,8 @@ impl StudioApp {
                         ServerResponse::Sync(_) => {}
                         // Web gateway only (the desktop talks to a node directly).
                         ServerResponse::GatewaySignedIn { .. } => {}
+                        // Asked for by agent tools only.
+                        ServerResponse::BodiesInspected { .. } => {}
                         ServerResponse::ReplicateReport { created_instance_ids, skipped, skipped_edges } => {
                             replicate::on_report(&mut self.ui_state, created_instance_ids, skipped, skipped_edges);
                         }
@@ -868,6 +870,10 @@ impl ApplicationHandler<()> for StudioApp {
         // A Drawing tab is all egui (the sheet covers the viewport): no 3D picking,
         // navigation or modelling shortcuts.
         let egui_consumed = egui_consumed || drawing_tab::is_drawing_tab(&self.ui_state.snapshot);
+        // egui answers from where the pointer was in the last frame. In a slow frame a click can
+        // follow its move at once: over a panel or window it must not reach the model behind.
+        let press = matches!(event, WindowEvent::MouseInput { state: ElementState::Pressed, .. } | WindowEvent::MouseWheel { .. });
+        let egui_consumed = egui_consumed || press && !self.pointer_over_viewport();
 
         if egui_consumed {
             self.last_interaction_time = web_time::Instant::now();
@@ -1048,7 +1054,7 @@ impl ApplicationHandler<()> for StudioApp {
                     view_nav::zoom_camera(&mut self.camera, lines, self.cursor_px, vp, self.launcher.settings.orbit_about_cursor);
                 }
             }
-            WindowEvent::KeyboardInput { event, .. } if !egui_consumed && event.state == ElementState::Pressed && !event.repeat => {
+            WindowEvent::KeyboardInput { event, .. } if !egui_consumed && !self.launcher.in_launcher && event.state == ElementState::Pressed && !event.repeat => {
                 self.needs_redraw = true;
                 self.last_interaction_time = web_time::Instant::now();
                 if let PhysicalKey::Code(code) = event.physical_key {

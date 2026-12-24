@@ -7,6 +7,7 @@ mod assembly_tests;
 mod client_request_tests;
 mod datum_display;
 mod drawing;
+mod inspect;
 mod simulation;
 pub use simulation::{SimDensityField, SimulationNotify, TopologyStudy};
 pub mod gateway;
@@ -895,6 +896,9 @@ impl Default for ServerEngine {
     }
 }
 
+/// Kernels by tab, see [`ServerEngine::take_kernels`].
+pub type Kernels = HashMap<StudioTabId, Box<OcctKernel>>;
+
 impl ServerEngine {
     pub fn new(kernel: Box<OcctKernel>) -> Self {
         let tab1 = StudioTab::new_part_studio(1, "Part Studio 1".into(), kernel);
@@ -965,6 +969,28 @@ impl ServerEngine {
         engine
     }
 
+    /// The kernels with everything they computed, by tab. The engine has no tabs afterwards.
+    pub fn take_kernels(&mut self) -> Kernels {
+        self.tabs.drain(..).map(|t| (t.id, t.kernel)).collect()
+    }
+
+    /// Like [`Self::from_document_state`], reusing what `kernels` (of the same document, opened
+    /// earlier) computed: only what changed since is computed again.
+    pub fn from_document_state_with(state: &DocumentState, resolver: Option<Arc<xref::Resolver>>, mut kernels: Kernels) -> Self {
+        let mut engine = Self::from_document_state(&DocumentState { tabs: Vec::new(), ..state.clone() }, resolver);
+        engine.tabs = state
+            .tabs
+            .iter()
+            .filter_map(|t| {
+                let mut tab = StudioTab::new_of_kind(t.id, t.name.clone(), t.kind);
+                tab.kernel = kernels.remove(&t.id)?;
+                Some(tab)
+            })
+            .collect();
+        engine.load_document_state(state);
+        engine
+    }
+
     /// Initial state of a brand-new document (Part Studio 1 + Assembly 1).
     pub fn initial_document_state() -> DocumentState {
         let mk = |id: StudioTabId, name: &str, kind: StudioTabKind| SavedStudioTab {
@@ -986,6 +1012,7 @@ impl ServerEngine {
             part_names: Vec::new(),
             datum_display: Vec::new(),
             hidden_connectors: Vec::new(),
+            part_ids: Vec::new(),
         };
         DocumentState {
             tabs: vec![mk(1, "Part Studio 1", StudioTabKind::PartStudio), mk(2, "Assembly 1", StudioTabKind::Assembly)],
@@ -1060,6 +1087,7 @@ impl ServerEngine {
                 part_names: tab.part_names.iter().map(|(&k, v)| (k, v.clone())).collect(),
                 datum_display: tab.datum_display.clone(),
                 hidden_connectors: tab.hidden_connectors.clone(),
+                part_ids: tab.kernel.part_ids.entries(),
             })
             .collect();
 
@@ -1083,9 +1111,14 @@ impl ServerEngine {
             .filter(|t| t.simulation.is_some())
             .map(|t| (t.id, (t.simulation.take(), std::mem::take(&mut t.simulation_run))))
             .collect();
-        self.tabs.clear();
+        // The kernels remember their last results: a reload recomputes only what changed.
+        let mut kernels: HashMap<StudioTabId, Box<OcctKernel>> = self.tabs.drain(..).map(|t| (t.id, t.kernel)).collect();
         for st in &state.tabs {
             let mut tab = StudioTab::new_of_kind(st.id, st.name.clone(), st.kind);
+            if let Some(k) = kernels.remove(&st.id) {
+                tab.kernel = k;
+            }
+            tab.kernel.part_ids = inventia_kernel::PartIds::from_entries(&st.part_ids);
             if st.kind == StudioTabKind::Drawing {
                 tab.drawing = Some(st.drawing.clone().unwrap_or_default());
             }
@@ -1224,7 +1257,7 @@ impl ServerEngine {
                     return Ok(tab.parts.clone());
                 }
                 let resolver = self.resolver.clone();
-                xref::evaluate_part_studio(&tab.features, &tab.variables, config_overrides, |d| {
+                xref::evaluate_part_studio(&tab.features, &tab.kernel.part_ids.entries(), &tab.variables, config_overrides, |d| {
                     match (&d.external_doc_path, &resolver) {
                         (None, _) => Ok(self
                             .tabs
@@ -1498,6 +1531,7 @@ impl ServerEngine {
             part_catalog,
             rollback_before: tab.rollback_before,
             can_undo: !tab.undo_stack.is_empty(),
+            undo_depth: tab.undo_stack.len() as u32,
             can_redo: !tab.redo_stack.is_empty(),
             connected_clients,
             variables: tab.variables.clone(),
@@ -2011,6 +2045,13 @@ impl ServerEngine {
             ClientRequest::DragAssemblyInstances { instances, dragged_ids, commit } => {
                 self.handle_drag_assembly_instances(*active_tab_id, instances, dragged_ids, commit, connected_clients)
             }
+            ClientRequest::JoinUndoSteps { depth } => {
+                let idx = self.tab_index(*active_tab_id);
+                self.tabs[idx].undo_stack.truncate(depth as usize + 1);
+                let snap = self.snapshot_for_tab(*active_tab_id, connected_clients);
+                (ServerResponse::Snapshot(Box::new(snap)), true)
+            }
+            ClientRequest::InspectBodies { ids, clearance_mm } => (self.inspect_bodies(*active_tab_id, &ids, clearance_mm), false),
             ClientRequest::Undo => {
                 let idx = self.tab_index(*active_tab_id);
                 if self.tabs[idx].undo() {
@@ -2480,19 +2521,18 @@ impl ServerEngine {
                     false,
                 )
             }
-            ClientRequest::SetFeatureVisibility { feature_id, visible } => {
+            ClientRequest::SetFeatureVisibility { feature_ids, visible } => {
                 self.epoch += 1;
                 let idx = self.tab_index(*active_tab_id);
                 let tab = &mut self.tabs[idx];
                 for f in &mut tab.features {
                     match f {
-                        FeatureNode::Plane(p) if p.id == feature_id => p.visible = visible,
-                        FeatureNode::Sketch(s) if s.id == feature_id => s.visible = visible,
-                        FeatureNode::AssemblySketch(a) if a.id == feature_id => a.visible = visible,
+                        FeatureNode::Plane(p) if feature_ids.contains(&p.id) => p.visible = visible,
+                        FeatureNode::Sketch(s) if feature_ids.contains(&s.id) => s.visible = visible,
+                        FeatureNode::AssemblySketch(a) if feature_ids.contains(&a.id) => a.visible = visible,
                         _ => {}
                     }
                 }
-                self.rebuild_tab(*active_tab_id);
                 let snap = self.snapshot_for_tab(*active_tab_id, connected_clients);
                 (ServerResponse::Snapshot(Box::new(snap)), true)
             }

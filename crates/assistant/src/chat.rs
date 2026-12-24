@@ -25,7 +25,7 @@ const MAX_RESULT_LOCAL: usize = 12_000;
 /// Pauses before trying again when the provider is busy.
 const PAUSES: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(8)];
 /// Tools the chat leaves out: it works in the document on the screen, and saving files is the user's.
-const NOT_IN_CHAT: [&str; 4] = ["list_documents", "create_document", "open_document", "export_step"];
+const NOT_IN_CHAT: [&str; 5] = ["list_documents", "create_document", "open_document", "versions", "export"];
 
 const ROLE: &str = "You are the CAD assistant inside Inventia, a parametric CAD program. You work in the document the person \
 has open, with tools that act on it directly; they see every change at once in the 3D view. Many people you talk to have never \
@@ -340,7 +340,15 @@ fn describe(tool: &str, args: &Value) -> String {
     };
     match tool {
         "get_snapshot" => "Looking at the document".into(),
-        "get_geometry" => "Measuring faces and edges".into(),
+        "get_geometry" => "Finding faces and edges".into(),
+        "measure" => "Measuring".into(),
+        "check_overlaps" => "Checking for overlaps".into(),
+        "make_drawing" => named("Drawing"),
+        "simulate" => named("Stress study"),
+        "batch" => match args["steps"].as_array().map_or(0, Vec::len) {
+            1 => "1 edit".into(),
+            n => format!("{n} edits"),
+        },
         "view" => "Looking at the model".into(),
         "create_tab" => named("New tab"),
         "add_sketch" => named(if args["sketch_id"].is_null() { "Sketch" } else { "Changing the sketch" }),
@@ -356,7 +364,10 @@ fn describe(tool: &str, args: &Value) -> String {
             None => "Feature".into(),
         },
         "delete_items" => "Deleting".into(),
-        "undo" => "Undoing the last change".into(),
+        "undo" => match args["steps"].as_u64() {
+            Some(n) if n > 1 => format!("Undoing the last {n} changes"),
+            _ => "Undoing the last change".into(),
+        },
         "redo" => "Redoing a change".into(),
         "set_variables" => {
             let list: Vec<String> = args["variables"]

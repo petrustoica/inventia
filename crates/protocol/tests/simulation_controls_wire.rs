@@ -143,6 +143,7 @@ fn part_material_travels_on_parts_requests_saved_tabs_and_studies() {
         part_names: Vec::new(),
         datum_display: Vec::new(),
         hidden_connectors: Vec::new(),
+        part_ids: Vec::new(),
     };
     let json: SavedStudioTab = serde_json::from_str(&serde_json::to_string(&tab).unwrap()).unwrap();
     assert_eq!(json.part_materials, tab.part_materials);

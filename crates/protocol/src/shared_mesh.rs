@@ -108,6 +108,13 @@ pub fn compute_mesh_hash(m: &BRepSceneMesh) -> MeshHash {
             }
         }
     }
+    for list in [&m.face_makers, &m.edge_makers] {
+        len(&mut h, list.len());
+        for (id, maker) in list {
+            h.update(&id.to_le_bytes());
+            h.update(&maker.to_le_bytes());
+        }
+    }
     len(&mut h, m.edges.len());
     for e in &m.edges {
         h.update(&e.edge_id.to_le_bytes());
@@ -330,6 +337,7 @@ mod tests {
             faces: Vec::new(),
             edges: vec![EdgePolyline { edge_id: 7, part_id: 1, local_edge_index: 1, points_mm: vec![[0.0; 3], [1.0, 0.0, 0.0]] }],
             bounds: None,
+            ..Default::default()
         }
     }
 

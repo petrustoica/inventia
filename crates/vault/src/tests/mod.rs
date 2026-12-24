@@ -74,6 +74,7 @@ pub(crate) fn tab(id: u64, name: &str, features: Vec<FeatureNode>) -> SavedStudi
         part_names: vec![],
         datum_display: vec![],
         hidden_connectors: vec![],
+        part_ids: Vec::new(),
     }
 }
 

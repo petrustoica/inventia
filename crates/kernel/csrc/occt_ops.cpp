@@ -137,6 +137,25 @@ extern "C" void occt_free_shape_array(OcctShapeHandle** arr, size_t count) {
     delete[] arr;
 }
 
+extern "C" int occt_shape_distance(const OcctShapeHandle* a, const OcctShapeHandle* b, double out[7], char** out_error) {
+    if (out_error) *out_error = nullptr;
+    if (!a || !b || !out) { set_err(out_error, "Null pointer passed to occt_shape_distance."); return 0; }
+    try {
+        BRepExtrema_DistShapeShape dist(a->shape, b->shape);
+        if (!dist.IsDone() || dist.NbSolution() < 1) { set_err(out_error, "The distance could not be computed."); return 0; }
+        const gp_Pnt p = dist.PointOnShape1(1), q = dist.PointOnShape2(1);
+        const double v[7] = {dist.Value(), p.X(), p.Y(), p.Z(), q.X(), q.Y(), q.Z()};
+        std::copy(v, v + 7, out);
+        return 1;
+    } catch (const Standard_Failure& ex) {
+        set_err(out_error, std::string("OCCT distance exception: ") + (ex.GetMessageString() ? ex.GetMessageString() : "unknown"));
+        return 0;
+    } catch (...) {
+        set_err(out_error, "Unknown C++ exception in occt_shape_distance.");
+        return 0;
+    }
+}
+
 extern "C" int occt_shapes_intersect_or_touch(const OcctShapeHandle* a, const OcctShapeHandle* b) {
     if (!a || !b) return 0;
     try {

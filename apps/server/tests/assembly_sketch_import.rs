@@ -124,7 +124,7 @@ fn sketch_imports_into_assembly_and_planes_are_rejected() {
     assert!(near(&sprite_pts, DVec3::new(6.0, 20.0, 30.0)), "placed user point not rendered");
 
     // Hiding the placement hides it in the snapshot (and thus in the overlay).
-    let s = snap(call(&mut engine, ASSY_TAB, ClientRequest::SetFeatureVisibility { feature_id: placed.id, visible: false }));
+    let s = snap(call(&mut engine, ASSY_TAB, ClientRequest::SetFeatureVisibility { feature_ids: vec![placed.id], visible: false }));
     assert!(!s.assembly_sketches[0].visible);
     let geo = build_dynamic_overlay(&[&s.assembly_sketches[0]], &SketchOverlayInput::default(), None);
     assert!(!geo.line_verts.iter().any(|v| v.pos_id[3].to_bits() == LINE_ID));

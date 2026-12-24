@@ -7,7 +7,7 @@ use inventia_protocol::{SketchData, SketchPlaneRef};
 use serde_json::Value;
 
 /// Shape list for the tool's description.
-pub const SHAPES_HELP: &str = r##"Shapes (mm, in the sketch plane's own x / y): {"rect": {"x": 0, "y": 0, "width": 40, "height": 20}} (x, y = lower left corner; or "center": [cx, cy] instead: then it stays centred when resized), {"circle": {"center": [20, 10], "diameter": 10}}, {"hole_circle": {"center": [0, 0], "radius": 25, "count": 6, "diameter": 5, "start_deg": 0}} (equal holes around a point), {"hole_grid": {"center": [0, 0], "columns": 2, "rows": 2, "dx": 60, "dy": 30, "diameter": 5}} (dx, dy = distance between neighbours), {"slot": {"from": [0, 0], "to": [20, 0], "width": 6}}, {"polygon": {"center": [0, 0], "sides": 6, "diameter": 20}} (corner to corner), {"polyline": {"points": [[0,0],[10,0],[10,5]], "closed": true}}, {"arc": {"center": [0,0], "start": [5,0], "end": [0,5], "ccw": true}}. Any shape takes "construction": true. Sizes, and the positions of rect, circle, hole_circle and hole_grid, may be formulas with variables, e.g. "center": ["#width / 2", 10], so they move along when a variable changes. Rounded corners are a Fillet of the solid's edges."##;
+pub const SHAPES_HELP: &str = r##"Shapes (mm, in the sketch plane's own x / y): {"rect": {"x": 0, "y": 0, "width": 40, "height": 20}} (x, y = lower left corner; or "center": [cx, cy] instead: then it stays centred when resized), {"circle": {"center": [20, 10], "diameter": 10}}, {"hole_circle": {"center": [0, 0], "radius": 25, "count": 6, "diameter": 5, "start_deg": 0}} (equal holes around a point), {"hole_grid": {"center": [0, 0], "columns": 2, "rows": 2, "dx": 60, "dy": 30, "diameter": 5}} (dx, dy = distance between neighbours), {"slot": {"from": [0, 0], "to": [20, 0], "width": 6}}, {"polygon": {"center": [0, 0], "sides": 6, "diameter": 20}} (corner to corner), {"polyline": {"points": [[0,0],[10,0,2],[10,5]], "closed": true}} (a third number rounds that corner with this radius, tangent to both lines), {"arc": {"center": [0,0], "start": [5,0], "end": [0,5], "ccw": true, "tangent": true}} (tangent: stays smooth where it meets the lines and arcs at its ends). Any shape takes "construction": true. Every size and position may be a formula with variables, e.g. "center": ["#width / 2", 10], so it moves along when a variable changes. Round the edges of a solid with a Fillet."##;
 
 /// Fields each shape takes.
 const FIELDS: &[(&str, &[&str])] = &[
@@ -18,7 +18,7 @@ const FIELDS: &[(&str, &[&str])] = &[
     ("slot", &["from", "to", "width"]),
     ("polygon", &["center", "sides", "diameter"]),
     ("polyline", &["points", "closed"]),
-    ("arc", &["center", "start", "end", "ccw"]),
+    ("arc", &["center", "start", "end", "ccw", "tangent"]),
 ];
 
 /// Longest accepted shape list.
@@ -28,6 +28,10 @@ struct Builder<'a> {
     s: SketchData,
     vars: &'a [(String, f64)],
     next_dim: u32,
+    /// Points that already have a place.
+    placed: Vec<usize>,
+    /// Arcs to make tangent to their neighbours once everything is drawn.
+    smooth: Vec<u32>,
 }
 
 /// A size or coordinate: its value and, when it was given as an expression, the text.
@@ -55,9 +59,15 @@ impl Builder<'_> {
         id
     }
 
-    fn line(&mut self, a: usize, b: usize) -> u32 {
+    fn free_line(&mut self, a: usize, b: usize) -> u32 {
         let id = self.id();
         self.s.curves.push(SketchCurve::Line { id, start_idx: a, end_idx: b });
+        id
+    }
+
+    /// A line that stays horizontal or vertical when it is drawn so.
+    fn line(&mut self, a: usize, b: usize) -> u32 {
+        let id = self.free_line(a, b);
         let (p, q) = (self.s.points[a], self.s.points[b]);
         if (p.y - q.y).abs() < 1e-9 {
             self.s.constraints.push(SketchConstraint::Horizontal { p0: a, p1: b });
@@ -107,6 +117,10 @@ impl Builder<'_> {
     /// Holds point `i` at `at`: pinned, or dimensioned from the sketch origin where a formula
     /// gives the coordinate, so it follows the variables.
     fn place(&mut self, i: usize, at: &[Size; 2]) -> Result<(), String> {
+        if self.placed.contains(&i) {
+            return Ok(());
+        }
+        self.placed.push(i);
         let uv = DVec2::new(at[0].0, at[1].0);
         if at.iter().all(|c| c.1.is_none()) {
             self.s.constraints.push(SketchConstraint::FixPoint { pt_idx: i, target_uv: uv });
@@ -142,6 +156,104 @@ impl Builder<'_> {
         let label = c + DVec2::splat(0.7 * d.0);
         self.dimension(DimensionKind::Diameter { curve_id: id }, d, label);
         Ok(())
+    }
+
+    /// Corners as `[x, y]` or `[x, y, radius]`. With a formula anywhere every corner is held in
+    /// place, so the outline follows the variables; otherwise it can be dragged by its points.
+    fn polyline(&mut self, a: &Value) -> Result<(), String> {
+        let raw = a.get("points").and_then(Value::as_array).filter(|p| p.len() >= 2).ok_or("points needs at least two [x, y]")?;
+        let mut corners: Vec<([Size; 2], Option<Size>)> = Vec::with_capacity(raw.len());
+        for p in raw {
+            let p = p.as_array().filter(|p| (2..=3).contains(&p.len())).ok_or("points must be [x, y] or [x, y, corner radius]")?;
+            let radius = p.get(2).map(|r| self.value(Some(r), "corner radius")).transpose()?.filter(|r| r.0 != 0.0);
+            corners.push(([self.value(p.first(), "points")?, self.value(p.get(1), "points")?], radius));
+        }
+        let mut closed = a.get("closed").and_then(Value::as_bool).unwrap_or(false);
+        if closed && corners.len() > 2 && (uv(&corners[0].0) - uv(&corners[corners.len() - 1].0)).length() < 1e-6 {
+            corners.pop();
+        } else if corners.len() < 3 {
+            closed = false;
+        }
+        let n = corners.len();
+        let at: Vec<DVec2> = corners.iter().map(|c| uv(&c.0)).collect();
+        let sides = if closed { n } else { n - 1 };
+        if (0..sides).any(|i| (at[i] - at[(i + 1) % n]).length() < 1e-6) {
+            return Err("two points in a row are the same".into());
+        }
+        let formula = corners.iter().any(|c| is_formula(&c.0) || c.1.as_ref().is_some_and(|r| r.1.is_some()));
+        // Where the outline reaches and leaves each corner, and the arc between.
+        let mut ends = Vec::with_capacity(n);
+        let mut cut = vec![0.0; n];
+        for i in 0..n {
+            let Some(r) = corners[i].1.clone() else {
+                let p = self.point(at[i]);
+                ends.push((p, p, None));
+                continue;
+            };
+            if !closed && (i == 0 || i == n - 1) {
+                return Err("the first and last point of an open polyline cannot be rounded".into());
+            }
+            let (u, v) = ((at[(i + n - 1) % n] - at[i]).normalize(), (at[(i + 1) % n] - at[i]).normalize());
+            let half = 0.5 * u.dot(v).clamp(-1.0, 1.0).acos();
+            if r.0 < 0.0 || !(1e-4..std::f64::consts::FRAC_PI_2 - 1e-4).contains(&half) {
+                return Err(format!("the corner at [{}, {}] cannot be rounded", at[i].x, at[i].y));
+            }
+            cut[i] = r.0 / half.tan();
+            let (p, q) = (self.point(at[i] + u * cut[i]), self.point(at[i] + v * cut[i]));
+            let center_idx = self.point(at[i] + (u + v).normalize() * (r.0 / half.sin()));
+            let id = self.id();
+            self.s.curves.push(SketchCurve::Arc { id, center_idx, start_idx: p, end_idx: q, ccw: u.perp_dot(v) < 0.0 });
+            let label = at[i] + (u + v).normalize() * r.0;
+            self.dimension(DimensionKind::Radius { curve_id: id }, r, label);
+            ends.push((p, q, Some(id)));
+        }
+        let mut lines = vec![None; n];
+        for i in 0..sides {
+            let j = (i + 1) % n;
+            let left = (at[j] - at[i]).length() - cut[i] - cut[j];
+            if left < -1e-6 {
+                return Err(format!("the corner radii do not fit between [{}, {}] and [{}, {}]", at[i].x, at[i].y, at[j].x, at[j].y));
+            }
+            if left > 1e-6 {
+                let id = if formula { self.free_line(ends[i].1, ends[j].0) } else { self.line(ends[i].1, ends[j].0) };
+                lines[i] = Some(id);
+                for curve_b in [ends[i].2, ends[j].2].into_iter().flatten() {
+                    self.s.constraints.push(SketchConstraint::Tangent { curve_a: id, curve_b });
+                }
+            }
+        }
+        if formula {
+            for i in 0..n {
+                let mut p = ends[i].0;
+                if ends[i].2.is_some() {
+                    // The sharp corner is where the two sides would meet.
+                    p = self.point(at[i]);
+                    for curve_id in [lines[(i + n - 1) % n], lines[i]].into_iter().flatten() {
+                        self.s.constraints.push(SketchConstraint::PointOnCurve { pt_idx: p, curve_id });
+                    }
+                }
+                self.place(p, &corners[i].0)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Tangent constraints of the arcs that asked for them, with whatever meets their ends.
+    fn smooth_arcs(&mut self) {
+        let ends = |c: &SketchCurve| match *c {
+            SketchCurve::Line { id, start_idx, end_idx } | SketchCurve::Arc { id, start_idx, end_idx, .. } => Some((id, [start_idx, end_idx])),
+            SketchCurve::Circle { .. } => None,
+        };
+        let mut done: Vec<(u32, u32)> = Vec::new();
+        for arc in std::mem::take(&mut self.smooth) {
+            let Some((_, mine)) = self.s.curves.iter().filter_map(ends).find(|(id, _)| *id == arc) else { continue };
+            for (other, theirs) in self.s.curves.iter().filter_map(ends) {
+                if other != arc && mine.iter().any(|p| theirs.contains(p)) && !done.contains(&(other, arc)) {
+                    done.push((arc, other));
+                }
+            }
+        }
+        self.s.constraints.extend(done.into_iter().map(|(curve_a, curve_b)| SketchConstraint::Tangent { curve_a, curve_b }));
     }
 
     fn shape(&mut self, kind: &str, a: &Value) -> Result<(), String> {
@@ -197,7 +309,8 @@ impl Builder<'_> {
                 }
             }
             "slot" => {
-                let (p, q, w) = (vec2_of(a, "from")?, vec2_of(a, "to")?, self.size(a, "width")?);
+                let (from, to, w) = (self.position(a, "from")?, self.position(a, "to")?, self.size(a, "width")?);
+                let (p, q) = (uv(&from), uv(&to));
                 let dir = (q - p).normalize_or_zero();
                 if dir == DVec2::ZERO {
                     return Err("from and to are the same point".into());
@@ -205,37 +318,49 @@ impl Builder<'_> {
                 let n = dir.perp() * (w.0 / 2.0);
                 let (cp, cq) = (self.point(p), self.point(q));
                 let [a0, a1, b1, b0] = [p - n, q - n, q + n, p + n].map(|p| self.point(p));
-                self.line(a0, a1);
+                let formula = is_formula(&from) || is_formula(&to) || w.1.is_some();
+                let side = |s: &mut Self, a, b| if formula { s.free_line(a, b) } else { s.line(a, b) };
+                let one = side(self, a0, a1);
                 let arc_q = self.id();
                 self.s.curves.push(SketchCurve::Arc { id: arc_q, center_idx: cq, start_idx: a1, end_idx: b1, ccw: true });
-                self.line(b1, b0);
+                let other = side(self, b1, b0);
                 let arc_p = self.id();
                 self.s.curves.push(SketchCurve::Arc { id: arc_p, center_idx: cp, start_idx: b0, end_idx: a0, ccw: true });
+                if formula {
+                    self.place(cp, &from)?;
+                    self.place(cq, &to)?;
+                    for (curve_a, curve_b) in [(one, arc_q), (one, arc_p), (other, arc_q), (other, arc_p)] {
+                        self.s.constraints.push(SketchConstraint::Tangent { curve_a, curve_b });
+                    }
+                    self.s.constraints.push(SketchConstraint::Equal { curve_a: arc_q, curve_b: arc_p });
+                    self.dimension(DimensionKind::Diameter { curve_id: arc_q }, w, q + n * 1.5);
+                }
             }
             "polygon" => {
-                let (c, d) = (vec2_of(a, "center")?, self.size(a, "diameter")?);
+                let (at, d) = (self.position(a, "center")?, self.size(a, "diameter")?);
+                let c = uv(&at);
                 let n = a.get("sides").and_then(Value::as_u64).filter(|n| (3..=360).contains(n)).ok_or("sides must be 3 to 360")? as usize;
                 let p: Vec<usize> = (0..n)
                     .map(|i| self.point(c + DVec2::from_angle(std::f64::consts::TAU * i as f64 / n as f64) * (d.0 / 2.0)))
                     .collect();
+                let formula = is_formula(&at) || d.1.is_some();
                 for i in 0..n {
-                    self.line(p[i], p[(i + 1) % n]);
+                    let (i, j) = (p[i], p[(i + 1) % n]);
+                    if formula { self.free_line(i, j) } else { self.line(i, j) };
+                }
+                if formula {
+                    for (i, p) in p.iter().enumerate() {
+                        let dir = DVec2::from_angle(std::f64::consts::TAU * i as f64 / n as f64) / 2.0;
+                        self.place(*p, &[sum(&at[0], tidy(dir.x), &d), sum(&at[1], tidy(dir.y), &d)])?;
+                    }
                 }
             }
             "polyline" => {
-                let pts = a.get("points").and_then(Value::as_array).filter(|p| p.len() >= 2).ok_or("points needs at least two [x, y]")?;
-                let idx = pts.iter().map(|p| Ok(self.point(vec2(p, "points")?))).collect::<Result<Vec<_>, String>>()?;
-                let closed = a.get("closed").and_then(Value::as_bool).unwrap_or(false);
-                let ends = idx.windows(2).map(|w| (w[0], w[1])).chain((closed && idx[0] != idx[idx.len() - 1]).then(|| (idx[idx.len() - 1], idx[0])));
-                for (p, q) in ends.collect::<Vec<_>>() {
-                    if p == q {
-                        return Err("two points in a row are the same".into());
-                    }
-                    self.line(p, q);
-                }
+                self.polyline(a)?;
             }
             "arc" => {
-                let (c, s, e) = (vec2_of(a, "center")?, vec2_of(a, "start")?, vec2_of(a, "end")?);
+                let (at, from, to) = (self.position(a, "center")?, self.position(a, "start")?, self.position(a, "end")?);
+                let (c, s, e) = (uv(&at), uv(&from), uv(&to));
                 if ((s - c).length() - (e - c).length()).abs() > 1e-3 || (s - c).length() < 1e-6 {
                     return Err("start and end must be at the same distance from center".into());
                 }
@@ -243,11 +368,27 @@ impl Builder<'_> {
                 let id = self.id();
                 let ccw = a.get("ccw").and_then(Value::as_bool).unwrap_or(true);
                 self.s.curves.push(SketchCurve::Arc { id, center_idx, start_idx, end_idx, ccw });
+                if a.get("tangent").and_then(Value::as_bool).unwrap_or(false) {
+                    self.smooth.push(id);
+                }
+                if [&at, &from, &to].into_iter().any(is_formula) {
+                    self.place(center_idx, &at)?;
+                    self.place(start_idx, &from)?;
+                    self.place(end_idx, &to)?;
+                }
             }
             other => return Err(format!("unknown shape {other:?} (rect, circle, hole_circle, hole_grid, slot, polygon, polyline, arc)")),
         }
         Ok(())
     }
+}
+
+fn uv(at: &[Size; 2]) -> DVec2 {
+    DVec2::new(at[0].0, at[1].0)
+}
+
+fn is_formula(at: &[Size; 2]) -> bool {
+    at.iter().any(|c| c.1.is_some())
 }
 
 /// A cosine or sine without rounding noise, so that points meant to line up do.
@@ -261,17 +402,6 @@ fn count(a: &Value, key: &str, least: u64) -> Result<usize, String> {
 
 fn num(a: &Value, key: &str) -> Result<f64, String> {
     a.get(key).and_then(Value::as_f64).ok_or_else(|| format!("{key} must be a number"))
-}
-
-fn vec2(v: &Value, key: &str) -> Result<DVec2, String> {
-    match v.as_array().map(|a| (a.len(), a.first().and_then(Value::as_f64), a.get(1).and_then(Value::as_f64))) {
-        Some((2, Some(x), Some(y))) => Ok(DVec2::new(x, y)),
-        _ => Err(format!("{key} must be [x, y]")),
-    }
-}
-
-fn vec2_of(a: &Value, key: &str) -> Result<DVec2, String> {
-    vec2(a.get(key).ok_or_else(|| format!("{key} is required"))?, key)
 }
 
 /// Sketch made of `shapes` on `plane`. `vars` = evaluated variables of the tab.
@@ -296,7 +426,7 @@ pub fn build(id: u64, name: String, plane: SketchPlaneRef, shapes: &[Value], var
         auto_hidden_once: false,
         external_bindings: Vec::new(),
     };
-    let mut b = Builder { s, vars, next_dim: 1 };
+    let mut b = Builder { s, vars, next_dim: 1, placed: Vec::new(), smooth: Vec::new() };
     for (i, shape) in shapes.iter().enumerate() {
         let entry = shape.as_object().and_then(|o| o.iter().find(|(k, _)| *k != "construction"));
         let (kind, args) = entry.ok_or_else(|| format!("shapes[{i}] must be like {{\"circle\": {{...}}}}"))?;
@@ -312,6 +442,7 @@ pub fn build(id: u64, name: String, plane: SketchPlaneRef, shapes: &[Value], var
             b.s.construction_curves.extend(first..b.s.next_curve_id_counter);
         }
     }
+    b.smooth_arcs();
     Ok(b.s)
 }
 

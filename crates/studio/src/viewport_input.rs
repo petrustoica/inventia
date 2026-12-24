@@ -256,7 +256,12 @@ pub fn handle_viewport_right_click(
     vp_size: Vec2,
 ) {
     let (ro, rd) = camera.screen_ray(cursor_px, vp_size);
-    if ui_state.snapshot.is_assembly {
+    // The hover already decided what is in front here: a sketch, or a part.
+    ui_state.context_menu_sketch =
+        ui_state.hovered_sketch_curve_3d.map(|(id, _)| id).or(ui_state.hovered_region.map(|r| r.sketch_id));
+    if ui_state.context_menu_sketch.is_some() {
+        // The menu is about the sketch: the selection stays as it is.
+    } else if ui_state.snapshot.is_assembly {
         let instances_with_parts = get_instances_with_parts(ui_state);
         // Right-click on something outside the selection selects it first; inside the
         // selection the menu acts on the whole selection.

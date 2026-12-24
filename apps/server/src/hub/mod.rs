@@ -32,14 +32,14 @@ mod tests;
 pub mod throttle;
 
 use std::collections::{HashMap, HashSet};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read as _};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 
 use inventia_protocol::transport::{self, AcceptError, TlsFiles, TlsServer};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use inventia_protocol::cloud::{
     CLOUD_PROTOCOL_VERSION, DocId, ObjectHash, SyncErrorCode, SyncEvent, SyncReplyBody, SyncRequest,
@@ -316,6 +316,13 @@ fn refuse_connection(hub: &Arc<Hub>, tcp: TcpStream, why: ConnRefusal) {
             Ok(mut s) => {
                 let _ = s.set_write_timeout(Some(REFUSAL_TIMEOUT));
                 let _ = write_frame(&mut s, &error);
+                let _ = s.shutdown(Shutdown::Write);
+                // Closing with the peer's own bytes unread resets the connection, and a reset
+                // can discard the message before the peer reads it: wait for the peer to close.
+                let _ = s.set_read_timeout(Some(REFUSAL_TIMEOUT));
+                let deadline = Instant::now() + REFUSAL_TIMEOUT;
+                let mut sink = [0u8; 4096];
+                while Instant::now() < deadline && s.read(&mut sink).is_ok_and(|n| n > 0) {}
                 let _ = s.shutdown(Shutdown::Both);
             }
             Err(AcceptError::PlaintextRefused(mut tcp)) => {

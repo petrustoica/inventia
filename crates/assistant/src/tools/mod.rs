@@ -1,7 +1,7 @@
 //! The CAD tools an AI agent works with, used by `inventia-mcp` and by the chat. Reading: `list_documents`, `open_document`, `get_snapshot`, `get_geometry`,
 //! `view`, `script_api`. Editing (`--allow-edits`): `create_document`, `create_tab`, `add_sketch`,
 //! `upsert_feature`, `delete_items`, `undo`, `redo`, `set_variables`, `set_part`,
-//! `insert_part`, `add_mate`, `add_script`. Files (`--export-dir`): `export_step`.
+//! `insert_part`, `add_mate`, `add_script`, `batch`, `make_drawing`, `simulate`, `versions`. Files (`--export-dir`): `export`.
 //!
 //! The node checks permissions itself (view / edit / export, read-only versions,
 //! `validate()`); the gates here come first and never widen them: writes are off unless the
@@ -21,15 +21,20 @@ use inventia_protocol::cloud::{
 };
 use inventia_protocol::mate_anchor::{circular_edge_anchor, circular_edge_frame_and_signature, face_frame_and_signature, infer_mate_anchor};
 use inventia_protocol::{
-    AssemblyInstance, ClientRequest, DEFAULT_SERVER_ADDR, DocumentSnapshot, ExtrudeMode, FeatureNode, PartBody, PartMaterial, ServerResponse, SketchPlaneRef, StudioTabKind,
+    AssemblyInstance, ClientRequest, DEFAULT_SERVER_ADDR, DocumentSnapshot, DrawingExportFormat, ExtrudeMode, FeatureNode, PartBody, PartMaterial, ServerResponse, SketchPlaneRef, StudioTabKind,
 };
 use serde_json::{Map, Value, json};
 
+mod batch;
+mod find;
 mod geometry;
+mod measure;
 mod node;
 mod picture;
 mod script;
 mod sketch;
+mod study;
+mod versions;
 
 use geometry::{GeomRef, parse_ref};
 use node::NodeLink;
@@ -43,7 +48,7 @@ pub struct ToolsConfig {
     pub allow_edits: bool,
     /// `add_script` with code is refused unless set (scripts run without a sandbox).
     pub allow_scripts: bool,
-    /// `export_step` is refused unless set; exports are written only inside this folder.
+    /// `export` is refused unless set; exports are written only inside this folder.
     pub export_dir: Option<PathBuf>,
 }
 
@@ -67,12 +72,20 @@ pub fn check_loopback(addr: &str) -> Result<(), String> {
 }
 
 /// Names of the tools, in `tools/list` order.
-pub const TOOL_NAMES: [&str; 19] = [
-    "list_documents", "create_document", "open_document", "create_tab", "get_snapshot", "get_geometry", "view", "add_sketch",
-    "upsert_feature", "delete_items", "undo", "redo", "set_variables", "set_part", "insert_part", "add_mate", "script_api", "add_script", "export_step",
+pub const TOOL_NAMES: [&str; 25] = [
+    "list_documents", "create_document", "open_document", "create_tab", "get_snapshot", "get_geometry", "measure", "check_overlaps", "view", "batch", "add_sketch",
+    "upsert_feature", "delete_items", "undo", "redo", "set_variables", "set_part", "insert_part", "add_mate", "script_api", "add_script", "make_drawing", "simulate", "versions", "export",
 ];
+/// Tools that answer in full with `detail: true`.
+const WITH_DETAIL: [&str; 13] = [
+    "create_tab", "open_document", "create_document", "get_snapshot", "get_geometry", "add_sketch", "upsert_feature", "delete_items", "undo", "redo", "set_variables", "set_part", "insert_part",
+];
+/// Faces and edges `get_geometry` lists unless told otherwise (each).
+const LISTED: usize = 40;
+/// Parts named one by one in a short answer.
+const PARTS_NAMED: usize = 12;
 
-/// Longest export file name accepted by `export_step`.
+/// Longest export file name accepted by `export`.
 const MAX_EXPORT_NAME: usize = 128;
 
 const PLANE_HELP: &str = "\"Top\" (XY, up), \"Front\" (XZ, facing -Y) or \"Right\" (YZ, facing +X); a flat face \"part/face\" from get_geometry; or the id of a Plane feature";
@@ -81,7 +94,7 @@ const PLANE_HELP: &str = "\"Top\" (XY, up), \"Front\" (XZ, facing -Y) or \"Right
 const FEATURE_HELP: &str = r##"Create (id 0 or no id) or change (existing id) one feature of the active Part Studio and rebuild. 'feature' has one key, the kind. When changing, give only the fields that change. Left-out fields get sensible defaults; an unknown field is an error.
 {"Extrude": {"sketch_id": 5, "depth_mm": 10, "mode": "New"}}: mode New = separate part, Add = join, Remove = cut. selected_regions = region indexes of the sketch; without it the whole profile is taken by the even-odd rule: a shape inside another is a hole. Positive depth goes along the plane's normal, negative goes the other way: to cut INTO a part from a sketch on its face, use a negative depth. symmetric: true = half to each side. offset_mm starts that far from the sketch plane along the normal (e.g. the floor thickness of a hollow box). depth_expr and offset_expr take formulas such as "-#height / 2". Add and Remove work on every part they touch; target_parts: [2] limits them to those parts. selected_faces: ["1/3"] extrudes flat faces instead of a sketch.
 {"Revolve": {"sketch_id": 5, "axis": "SketchV", "angle_deg": 360}}: axis SketchU, SketchV (the sketch's own x / y axis), WorldX, WorldY, WorldZ or {"SketchLine": {"sketch_id": 5, "curve_id": 3}}. The profile must lie on one side of the axis. mode, target_parts and selected_regions as for Extrude.
-{"Fillet": {"edges": ["1/4/0"], "radius_mm": 2}}, {"Chamfer": {"edges": ["1/4/0"], "dist1_mm": 1}}: edges from get_geometry.
+{"Fillet": {"edges": ["1/4/0"], "radius_mm": 2}}, {"Chamfer": {"edges": ["1/4/0"], "dist1_mm": 1}}: edges from get_geometry, or a search: "edges": {"find": {"kind": "edge", "type": "line", "direction": "z", "made_by": 7}}.
 {"Sweep": {"profile_sketch_id": 5, "path_sketch_id": 6}}, {"Mirror": {"target_parts": [1], "mirror_plane": "Right", "merge": true}}, {"Boolean": {"op": "Union", "targets": [1], "tools": [2]}} (Union, Subtract, Intersect), {"Plane": {"base": "Top", "offset_mm": 20}}.
 Planes (base, mirror_plane): "Top", "Front", "Right", a flat face "part/face", or a Plane feature's id. Python features are made with add_script; STEP-import features are refused. One undo step."##;
 
@@ -97,6 +110,10 @@ pub fn tool_definitions(cfg: &ToolsConfig) -> Value {
     let vec3 = |d: &str| json!({ "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": d });
     let ids = |d: &str| json!({ "type": "array", "items": { "type": "integer" }, "description": d });
     let tool = |name: &str, title: &str, description: String, properties: Value, required: &[&str], read_only: bool| {
+        let mut properties = properties;
+        if WITH_DETAIL.contains(&name) {
+            properties["detail"] = json!({ "type": "boolean", "description": "Everything instead of the short answer (long)." });
+        }
         json!({
             "name": name,
             "title": title,
@@ -155,16 +172,32 @@ pub fn tool_definitions(cfg: &ToolsConfig) -> Value {
         tool(
             "get_snapshot",
             "Get snapshot",
-            "The active tab (or tab_id, which becomes active): tabs, features in order (the JSON upsert_feature takes), parts with size and mass, variables, assembly instances and mates, and the rebuild error if a feature failed.".into(),
-            json!({ "tab_id": { "type": "integer", "minimum": 0, "description": "Tab to switch to first (ids from 'tabs')." } }),
+            "The active tab (or tab_id, which becomes active): tabs, features in order (one line each), parts with size, variables, assembly instances and mates, drawing or study results, and the rebuild error if a feature failed. feature_ids gives those features in full (the JSON upsert_feature takes).".into(),
+            json!({ "tab_id": { "type": "integer", "minimum": 0, "description": "Tab to switch to first (ids from 'tabs')." }, "feature_ids": ids("Features to show in full.") }),
             &[],
             true,
         ),
         tool(
             "get_geometry",
-            "Get faces and edges",
-            format!("Faces and edges of the parts, with position, size and direction, and the reference strings other tools take (\"part/face\", \"part/edge/n\"). At most {} of each per part, largest first. References can change when the model does: call this again after an edit. In an Assembly, coordinates are the part's own. Bounds come from the display mesh: up to 0.1 mm small on curved parts, exact on flat ones.", geometry::MAX_LISTED),
-            json!({ "part_ids": ids("Only these parts (default: all).") }),
+            "Find faces and edges",
+            format!("Faces and edges with their size, direction and place, and the reference strings other tools take (\"part/face\", \"part/edge/n\"). Say what you look for: all the fields filter, and without limit the {LISTED} largest of each are listed. References can change when the model does. In an Assembly, coordinates are the part's own. {}", find::FIND_HELP),
+            find::schema(),
+            &[],
+            true,
+        ),
+        tool(
+            "measure",
+            "Measure",
+            "Distance and angle between a and b: two bodies (the smallest distance and where, or how much they overlap), or faces, edges and points (distance between parallel planes or axes, between centres, and the angle). Only a: its size, radius and direction.".into(),
+            json!({ "a": { "description": "A face or edge reference, a point [x, y, z], {\"part_id\": 1}; in an Assembly {\"instance_id\": 1} or {\"instance_id\": 1, \"at\": \"part/face\"}." }, "b": { "description": "The same (leave out to measure only a)." } }),
+            &["a"],
+            true,
+        ),
+        tool(
+            "check_overlaps",
+            "Check for overlaps",
+            "Which bodies of the active tab go into each other, how much and where: parts of a Part Studio or instances of an Assembly. Parts that only touch do not count. Do it before you call a design finished.".into(),
+            json!({ "ids": ids("Only these parts / instances (default: all visible)."), "clearance_mm": number("Also list bodies closer than this without overlapping.") }),
             &[],
             true,
         ),
@@ -181,6 +214,21 @@ pub fn tool_definitions(cfg: &ToolsConfig) -> Value {
             }),
             &[],
             true,
+        ),
+        tool(
+            "batch",
+            "Many edits at once",
+            format!("{} Tools: {}.{edits}", batch::HELP, batch::STEPS.join(", ")),
+            json!({
+                "steps": { "type": "array", "minItems": 1, "items": { "type": "object", "properties": {
+                    "tool": { "type": "string", "enum": batch::STEPS },
+                    "args": { "type": "object", "description": "The arguments of that tool." },
+                    "as": text("Name for later steps, without $.")
+                }, "required": ["tool", "args"], "additionalProperties": false } },
+                "keep_on_error": { "type": "boolean", "description": "Keep the steps before a failing one (default false)." }
+            }),
+            &["steps"],
+            false,
         ),
         tool(
             "add_sketch",
@@ -206,13 +254,13 @@ pub fn tool_definitions(cfg: &ToolsConfig) -> Value {
         tool(
             "delete_items",
             "Delete",
-            format!("Delete features (with everything built on them), assembly instances or mates of the active tab, in one undo step.{edits}"),
-            json!({ "feature_ids": ids("Feature ids."), "instance_ids": ids("Assembly instance ids."), "mate_ids": ids("Mate ids.") }),
+            format!("Delete features (with everything built on them), variables nothing uses, assembly instances or mates of the active tab, in one undo step.{edits}"),
+            json!({ "feature_ids": ids("Feature ids."), "instance_ids": ids("Assembly instance ids."), "mate_ids": ids("Mate ids."), "variables": { "type": "array", "items": { "type": "string" }, "description": "Variable names." } }),
             &[],
             false,
         ),
-        tool("undo", "Undo", format!("Undo the last change of the active tab, whoever made it.{edits}"), json!({}), &[], false),
-        tool("redo", "Redo", format!("Redo the last undone change.{edits}"), json!({}), &[], false),
+        tool("undo", "Undo", format!("Undo the last changes of the active tab, whoever made them.{edits}"), json!({ "steps": { "type": "integer", "minimum": 1, "description": "How many (default 1)." } }), &[], false),
+        tool("redo", "Redo", format!("Redo undone changes.{edits}"), json!({ "steps": { "type": "integer", "minimum": 1, "description": "How many (default 1)." } }), &[], false),
         tool(
             "set_variables",
             "Set variables",
@@ -228,9 +276,9 @@ pub fn tool_definitions(cfg: &ToolsConfig) -> Value {
         tool(
             "set_part",
             "Name, colour, material",
-            format!("Set a part's name, colour or material. Materials: {}.{edits}", PartMaterial::library().iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(", ")),
-            json!({ "part_id": { "type": "integer" }, "name": text("New name."), "color": text("\"#rrggbb\"."), "material": text("Material name from the list.") }),
-            &["part_id"],
+            format!("Set the name, colour or material of a part, or hide it; colour, material and visible also for several (part_ids). Materials: {}.{edits}", PartMaterial::library().iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(", ")),
+            json!({ "part_id": { "type": "integer" }, "part_ids": ids("Several parts instead of part_id."), "visible": { "type": "boolean" }, "name": text("New name."), "color": text("\"#rrggbb\"."), "material": text("Material name from the list.") }),
+            &[],
             false,
         ),
         tool(
@@ -274,10 +322,59 @@ pub fn tool_definitions(cfg: &ToolsConfig) -> Value {
         ),
         tool("add_script", "Python script", format!("{}{edits}{}", script::HELP, if cfg.allow_scripts { "" } else { " New code is disabled: the operator must allow scripts (inventia-mcp --allow-scripts)." }), script::schema(), &[], false),
         tool(
-            "export_step",
-            "Export STEP",
-            format!("Save the active Part Studio as a STEP file.{export}"),
-            json!({ "file_name": text("Plain file name ending in .step or .stp, e.g. \"bracket.step\" (no folders).") }),
+            "make_drawing",
+            "Make a drawing",
+            format!("Make a Drawing tab of the active Assembly, or of a part of the active Part Studio: views in third-angle arrangement at a fitting scale, with the sizes given in the sketches. The active tab stays the same.{edits}"),
+            json!({
+                "name": text("Tab name."),
+                "part_id": { "type": "integer", "description": "Part to draw (Part Studio with several parts)." },
+                "views": { "type": "array", "items": { "type": "string", "enum": ["Front", "Top", "Right", "Iso"] }, "description": "Default: all four." },
+                "sheet": { "type": "string", "enum": ["A4", "A3", "A2", "A1", "A0"], "description": "Default A3." },
+                "portrait": { "type": "boolean" },
+                "scale": number("Paper size / real size, e.g. 0.5 for 1:2 (default: the largest usual scale that fits)."),
+                "notes": { "type": "array", "items": { "type": "string" }, "description": "Texts for the lower left corner." }
+            }),
+            &[],
+            false,
+        ),
+        tool(
+            "simulate",
+            "Stress study",
+            format!("How the model of the active tab bends and where it may break: linear static finite elements. Answers with stress, displacement and safety factor per body; the study stays in its own tab and the active tab stays the same. In an Assembly, touching parts are bonded and faces are written {{\"instance_id\": 1, \"at\": \"part/face\"}}.{edits}"),
+            json!({
+                "fixed": { "type": "array", "description": "Faces that are held." },
+                "loads": { "type": "array", "minItems": 1, "items": { "type": "object" }, "description": "{\"faces\": [...], \"force_n\": [0, 0, -100]} (total force), {\"faces\": [...], \"pressure_mpa\": 1} or {\"gravity\": true}." },
+                "bodies": ids("Only these parts / instances (default: all visible)."),
+                "material": text("For parts without one."),
+                "element_size_mm": number("Smaller = more exact and slower (default: chosen from the size)."),
+                "name": text("Tab name.")
+            }),
+            &["fixed", "loads"],
+            false,
+        ),
+        tool(
+            "versions",
+            "Versions and branches",
+            format!("{}{edits}", versions::HELP),
+            json!({
+                "action": { "type": "string", "enum": ["list", "create_version", "create_branch", "switch_branch", "merge"] },
+                "name": text("Version or branch name."),
+                "description": text("For create_version."),
+                "prefer": { "type": "string", "enum": ["theirs", "ours"], "description": "For merge." }
+            }),
+            &["action"],
+            false,
+        ),
+        tool(
+            "export",
+            "Export a file",
+            format!("Save a file; the ending chooses what. .step: the parts of the active Part Studio (part_ids: only these). .dxf with faces: the outline of flat faces, for laser cutting. .pdf or .dxf with tab_id of a Drawing: the sheet.{export}"),
+            json!({
+                "file_name": text("Plain file name, e.g. \"bracket.step\" (no folders)."),
+                "part_ids": ids("For .step."),
+                "faces": { "type": "array", "description": "For .dxf: flat faces \"part/face\" of the active Part Studio." },
+                "tab_id": { "type": "integer", "description": "Drawing tab, for .pdf and .dxf." }
+            }),
             &["file_name"],
             false,
         ),
@@ -311,11 +408,15 @@ pub struct Tools {
     read_only: bool,
     /// Last snapshot seen: what an edit is compared with.
     last: Option<DocumentSnapshot>,
+    /// The current call asked for full answers.
+    detail: bool,
+    /// Inside `batch`: `last` is current, and undo steps are joined at the end.
+    in_batch: bool,
 }
 
 impl Tools {
     pub fn new(cfg: ToolsConfig) -> Self {
-        Self { cfg, link: None, open_doc: None, target: None, read_only: false, last: None }
+        Self { cfg, link: None, open_doc: None, target: None, read_only: false, last: None, detail: false, in_batch: false }
     }
 
     pub fn config(&self) -> &ToolsConfig {
@@ -350,29 +451,47 @@ impl Tools {
 
     /// Run tool `name`. `None` = no such tool.
     pub fn call(&mut self, name: &str, args: &Value) -> Option<Result<Output, String>> {
+        self.in_batch = false;
+        TOOL_NAMES.contains(&name).then(|| self.run(name, args.clone()))
+    }
+
+    fn run(&mut self, name: &str, mut args: Value) -> Result<Output, String> {
+        self.detail = args.as_object_mut().and_then(|o| o.remove("detail")).and_then(|d| d.as_bool()).unwrap_or(false);
+        // The searches in a batch wait for the steps before them.
+        if name != "batch" && find::used_in(&args) {
+            let snap = self.current()?;
+            find::expand(&snap, &mut args, None)?;
+        }
+        let args = &args;
         let json = match name {
-            "view" => return Some(self.view(args)),
+            "view" => return self.view(args),
+            "batch" => self.batch(args),
             "list_documents" => self.list_documents(args),
             "create_document" => self.create_document(args),
             "open_document" => self.open_document(args),
             "create_tab" => self.create_tab(args),
             "get_snapshot" => self.get_snapshot(args),
             "get_geometry" => self.get_geometry(args),
+            "measure" => self.measure(args),
+            "check_overlaps" => self.check_overlaps(args),
             "add_sketch" => self.add_sketch(args),
             "upsert_feature" => self.upsert_feature(args),
             "delete_items" => self.delete_items(args),
-            "undo" => self.edit(&ClientRequest::Undo),
-            "redo" => self.edit(&ClientRequest::Redo),
+            "undo" => self.step_back(args, &ClientRequest::Undo),
+            "redo" => self.step_back(args, &ClientRequest::Redo),
             "set_variables" => self.set_variables(args),
             "set_part" => self.set_part(args),
             "insert_part" => self.insert_part(args),
             "add_mate" => self.add_mate(args),
             "script_api" => Ok(json!({ "reference": inventia_script::runtime::SCRIPT_API_MD })),
             "add_script" => self.add_script(args),
-            "export_step" => self.export_step(args),
-            _ => return None,
+            "make_drawing" => self.make_drawing(args),
+            "simulate" => self.simulate(args),
+            "versions" => self.versions(args),
+            "export" => self.export(args),
+            other => Err(format!("there is no tool {other:?}")),
         };
-        Some(json.map(|json| Output { json, png: None }))
+        Ok(Output { json: json?, png: None })
     }
 
     /// Connect to the node when there is no connection yet.
@@ -404,7 +523,9 @@ impl Tools {
         if let Some(e) = first_error(&frames) {
             return Err(e);
         }
-        let snap = last_snapshot(&frames).ok_or("the node sent no snapshot")?.clone();
+        // Some edits (moving an instance, a part's looks) are answered with only what changed.
+        let frames = if last_snapshot(&frames).is_some() { frames } else { self.node_call(&ClientRequest::GetSnapshot)? };
+        let snap = last_snapshot(&frames).ok_or_else(|| first_error(&frames).unwrap_or_else(|| "the node sent no snapshot".into()))?.clone();
         self.read_only = snap.read_only;
         self.last = Some(snap.clone());
         Ok(snap)
@@ -431,15 +552,32 @@ impl Tools {
     /// Current state of the open tab, from the node (another client may have changed it).
     fn current(&mut self) -> Result<DocumentSnapshot, String> {
         self.need_document()?;
-        self.snapshot_of(&ClientRequest::GetSnapshot)
+        match &self.last {
+            Some(s) if self.in_batch => Ok(s.clone()),
+            _ => self.snapshot_of(&ClientRequest::GetSnapshot),
+        }
     }
 
-    /// Send an edit and answer with what it changed.
-    fn edit(&mut self, req: &ClientRequest) -> ToolResult {
+    /// What an edit did, short or in full.
+    fn changed(&self, before: &DocumentSnapshot, after: &DocumentSnapshot) -> Value {
+        changes(before, after, self.detail)
+    }
+
+    fn step_back(&mut self, args: &Value, req: &ClientRequest) -> ToolResult {
         self.may_edit()?;
+        let steps = args.get("steps").map_or(Some(1), Value::as_u64).filter(|n| *n > 0).ok_or("steps must be 1 or more")?;
         let before = self.current()?;
-        let after = self.snapshot_of(req)?;
-        Ok(json!({ "changes": changes(&before, &after), "can_undo": after.can_undo, "can_redo": after.can_redo }))
+        let redo = matches!(req, ClientRequest::Redo);
+        let mut done = 0;
+        while done < steps && self.last.as_ref().is_some_and(|s| if redo { s.can_redo } else { s.can_undo }) {
+            self.snapshot_of(req)?;
+            done += 1;
+        }
+        if done == 0 {
+            return Err(format!("there is nothing to {}", if redo { "redo" } else { "undo" }));
+        }
+        let after = self.current()?;
+        Ok(json!({ "steps": done, "undo_steps_left": after.undo_depth, "changes": self.changed(&before, &after) }))
     }
 
     fn list_documents(&mut self, args: &Value) -> ToolResult {
@@ -503,10 +641,8 @@ impl Tools {
         };
         self.open_doc = Some(info.doc_id.clone());
         self.read_only = read_only;
-        let snapshot = last_snapshot(&frames).map(|s| {
-            self.read_only |= s.read_only;
-            snapshot_summary(s)
-        });
+        self.read_only |= last_snapshot(&frames).is_some_and(|s| s.read_only);
+        let snapshot = last_snapshot(&frames).map(|s| tab_summary(s, self.detail));
         self.last = last_snapshot(&frames).cloned();
         Ok(json!({
             "document": document_summary(&info),
@@ -528,7 +664,7 @@ impl Tools {
         let snap = self.snapshot_of(&ClientRequest::CreateTab { name, kind })?;
         let tab_id = snap.tabs.iter().map(|t| t.id).find(|id| !known.contains(id)).ok_or("the node did not create the tab")?;
         let snap = self.snapshot_of(&ClientRequest::SelectTab { tab_id })?;
-        Ok(json!({ "tab_id": tab_id, "snapshot": snapshot_summary(&snap) }))
+        Ok(json!({ "tab_id": tab_id, "snapshot": tab_summary(&snap, self.detail) }))
     }
 
     fn get_snapshot(&mut self, args: &Value) -> ToolResult {
@@ -537,22 +673,67 @@ impl Tools {
             None | Some(Value::Null) => ClientRequest::GetSnapshot,
             Some(v) => ClientRequest::SelectTab { tab_id: v.as_u64().ok_or("tab_id must be a non-negative integer")? },
         };
-        Ok(snapshot_summary(&self.snapshot_of(&req)?))
+        let snap = self.snapshot_of(&req)?;
+        let full = id_list(args, "feature_ids")?;
+        if full.is_empty() {
+            return Ok(tab_summary(&snap, self.detail));
+        }
+        if let Some(id) = full.iter().find(|id| !snap.features.iter().any(|f| f.id() == **id)) {
+            return Err(format!("there is no feature {id} in this tab"));
+        }
+        Ok(json!({ "features": snap.features.iter().filter(|f| full.contains(&f.id())).map(feature_summary).collect::<Vec<_>>() }))
     }
 
     fn get_geometry(&mut self, args: &Value) -> ToolResult {
         let snap = self.current()?;
+        let hits = find::search(&snap, args, None)?;
+        let filtered = args.as_object().is_some_and(|o| o.keys().any(|k| k != "part_ids" && k != "limit"));
+        let limit = find::limit(args).unwrap_or(if self.detail || filtered { 200 } else { LISTED });
         let wanted = id_list(args, "part_ids")?;
-        let shown = |p: &PartBody| wanted.is_empty() || wanted.contains(&(p.part_id as u64));
-        if snap.is_assembly {
-            let list: Vec<Value> = snap
-                .assembly_instances
-                .iter()
-                .filter_map(|i| instance_part(&snap, i).filter(|p| shown(p)).map(|p| json!({ "instance_id": i.instance_id, "instance": i.name, "part": geometry::describe_part(p) })))
-                .collect();
-            return Ok(json!({ "instances": list }));
+        let shown: Vec<&PartBody> = find::parts(&snap).into_iter().filter(|p| wanted.is_empty() || wanted.contains(&u64::from(p.part_id))).collect();
+        if self.detail {
+            let describe = |p: &PartBody| {
+                let mine = || hits.iter().filter(|h| h.part.part_id == p.part_id);
+                json!({
+                    "part_id": p.part_id, "name": p.name, "bounds": geometry::bounds(p), "face_count": p.mesh.faces.len(), "edge_count": p.mesh.edges.len(),
+                    "faces": mine().filter_map(|h| if let find::What::Face(f) = h.what { Some(geometry::describe_face(p, f)) } else { None }).take(limit).collect::<Vec<_>>(),
+                    "edges": mine().filter_map(|h| if let find::What::Edge(e) = h.what { Some(geometry::describe_edge(p, e)) } else { None }).take(limit).collect::<Vec<_>>(),
+                })
+            };
+            if snap.is_assembly {
+                let list = snap.assembly_instances.iter().filter_map(|i| {
+                    let p = instance_part(&snap, i).filter(|p| shown.iter().any(|s| s.part_id == p.part_id))?;
+                    Some(json!({ "instance_id": i.instance_id, "instance": i.name, "part": describe(p) }))
+                });
+                return Ok(json!({ "instances": list.collect::<Vec<_>>() }));
+            }
+            return Ok(json!({ "parts": shown.into_iter().map(describe).collect::<Vec<_>>() }));
         }
-        Ok(json!({ "parts": snap.parts.iter().filter(|p| shown(p)).map(geometry::describe_part).collect::<Vec<_>>() }))
+        let mut o = json!({});
+        if !filtered {
+            o["parts"] = shown.iter().map(|p| {
+                let mut b = part_brief(p);
+                b["faces"] = json!(p.mesh.faces.len());
+                b["edges"] = json!(p.mesh.edges.len());
+                b
+            }).collect();
+        }
+        if snap.is_assembly {
+            o["instances"] = snap.assembly_instances.iter().map(|i| json!({ "instance_id": i.instance_id, "name": i.name, "part_id": i.source_part_id })).collect();
+        }
+        for (key, face) in [("faces", true), ("edges", false)] {
+            let of: Vec<&find::Hit> = hits.iter().filter(|h| matches!(h.what, find::What::Face(_)) == face).collect();
+            if !of.is_empty() {
+                o[key] = of.iter().take(limit).map(|h| Value::String(h.line())).collect();
+            }
+            if of.len() > limit {
+                o[format!("more_{key}")] = json!(format!("{} of {} listed; filter to see others", limit, of.len()));
+            }
+        }
+        if hits.is_empty() {
+            o["found"] = json!("nothing fits");
+        }
+        Ok(o)
     }
 
     fn view(&mut self, args: &Value) -> Result<Output, String> {
@@ -604,9 +785,7 @@ impl Tools {
                 .filter(|i| i.visible)
                 .filter_map(|i| {
                     let p = instance_part(&snap, i).filter(|p| wanted.is_empty() || shown(p))?;
-                    let [rx, ry, rz] = i.rotation_deg.map(f64::to_radians);
-                    let r = glam::DMat3::from_euler(glam::EulerRot::XYZ, rx, ry, rz);
-                    let t = DVec3::from_array(i.translation_mm);
+                    let (r, t) = measure::placement(i);
                     Some(item(p, Box::new(move |v| r * v + t)))
                 })
                 .collect()
@@ -658,7 +837,15 @@ impl Tools {
         sketch::solve(&mut sketch, &vars)?;
         let ends = sketch::open_ends(&sketch);
         let mut out = self.send_feature(&before, FeatureNode::Sketch(sketch))?;
-        if out["feature"]["Sketch"]["regions"].as_array().is_some_and(Vec::is_empty) {
+        let made = self.last.as_ref().and_then(|s| s.features.iter().find(|f| Some(f.id()) == out["feature_id"].as_u64()));
+        let Some(FeatureNode::Sketch(made)) = made else { return Ok(out) };
+        if !self.detail {
+            out["regions"] = json!(regions(made));
+            if !matches!(made.plane, SketchPlaneRef::Datum(_)) {
+                out["frame"] = frame(made);
+            }
+        }
+        if made.regions.is_empty() {
             out["warning"] = json!(format!("The sketch has no closed shape, so it can only be a sweep path. Loose ends: {ends:?}"));
         }
         Ok(out)
@@ -686,17 +873,25 @@ impl Tools {
         let after = self.snapshot_of(&ClientRequest::UpsertFeature { feature })?;
         let known = |id| before.features.iter().any(|f| f.id() == id);
         let made = after.features.iter().rev().find(|f| if asked != 0 { f.id() == asked } else { !known(f.id()) });
-        Ok(json!({
-            "feature_id": made.map(FeatureNode::id),
-            "feature": made.map(feature_summary),
-            "changes": changes(before, &after),
-        }))
+        let mut out = json!({ "feature_id": made.map(FeatureNode::id), "changes": self.changed(before, &after) });
+        if self.detail {
+            out["feature"] = json!(made.map(feature_summary));
+        } else if asked == 0 {
+            out["name"] = json!(made.map(FeatureNode::name));
+        }
+        Ok(out)
     }
 
     fn delete_items(&mut self, args: &Value) -> ToolResult {
         let (feature_ids, instance_ids, mate_ids) = (id_list(args, "feature_ids")?, id_list(args, "instance_ids")?, id_list(args, "mate_ids")?);
-        if feature_ids.is_empty() && instance_ids.is_empty() && mate_ids.is_empty() {
-            return Err("give feature_ids, instance_ids or mate_ids".into());
+        let gone: Vec<String> = match args.get("variables").filter(|v| !v.is_null()) {
+            None => vec![],
+            Some(v) => serde_json::from_value(v.clone()).map_err(|_| "variables must be a list of names")?,
+        };
+        let gone: Vec<&str> = gone.iter().map(|n| n.trim_start_matches('#')).collect();
+        let items = !(feature_ids.is_empty() && instance_ids.is_empty() && mate_ids.is_empty());
+        if !items && gone.is_empty() {
+            return Err("give feature_ids, variables, instance_ids or mate_ids".into());
         }
         self.may_edit()?;
         let snap = self.current()?;
@@ -707,12 +902,32 @@ impl Tools {
         if let Some(id) = unknown {
             return Err(format!("nothing with id {id} in this tab; nothing was deleted"));
         }
-        self.edit(&ClientRequest::DeleteItems { instance_ids, mate_ids, feature_ids, folder_ids: vec![], connector_ids: vec![] })
+        let (mut variables, removed): (Vec<_>, Vec<_>) = snap.variables.iter().cloned().partition(|v| !gone.contains(&v.name.as_str()));
+        if let Some(n) = gone.iter().find(|n| !removed.iter().any(|v| v.name == **n)) {
+            return Err(format!("there is no variable {n:?}; nothing was deleted"));
+        }
+        let mut after = snap.clone();
+        if items {
+            after = self.snapshot_of(&ClientRequest::DeleteItems { instance_ids, mate_ids, feature_ids, folder_ids: vec![], connector_ids: vec![] })?;
+        }
+        if !gone.is_empty() {
+            // Looked at after the features are gone: what used the variable may be among them.
+            let users = users_of(&gone, &after, &variables);
+            if !users.is_empty() {
+                self.undo_to(snap.undo_depth)?;
+                return Err(format!("still used by {}; nothing was deleted", users.join(", ")));
+            }
+            inventia_math::evaluate_variables_strict(&mut variables)?;
+            after = self.snapshot_of(&ClientRequest::UpsertVariables { variables })?;
+            after = self.join_steps(snap.undo_depth, after)?;
+        }
+        Ok(json!({ "changes": self.changed(&snap, &after) }))
     }
 
     fn set_variables(&mut self, args: &Value) -> ToolResult {
         self.may_edit()?;
-        let snap = self.current()?;
+        let before = self.current()?;
+        let snap = before.clone();
         if snap.is_assembly {
             return Err("the active tab is an Assembly, and variables belong to a Part Studio: select it with get_snapshot(tab_id) first".into());
         }
@@ -737,40 +952,52 @@ impl Tools {
         }
         // Check the formulas here: the node would keep the last value without a word.
         inventia_math::evaluate_variables_strict(&mut variables)?;
-        let mut out = self.edit(&ClientRequest::UpsertVariables { variables })?;
-        out["variables"] = to_json(&self.last.as_ref().map(|s| &s.variables));
-        Ok(out)
+        let after = self.snapshot_of(&ClientRequest::UpsertVariables { variables })?;
+        Ok(json!({ "variables": variable_lines(&after), "changes": self.changed(&before, &after) }))
     }
 
     fn set_part(&mut self, args: &Value) -> ToolResult {
         self.may_edit()?;
-        let part_id = args.get("part_id").and_then(Value::as_u64).and_then(|p| u32::try_from(p).ok()).ok_or("part_id is required")?;
-        if !self.current()?.parts.iter().any(|p| p.part_id == part_id) {
-            return Err(format!("there is no part {part_id} in this tab"));
+        let before = self.current()?;
+        let mut ids = id_list(args, "part_ids")?;
+        ids.extend(args.get("part_id").filter(|v| !v.is_null()).map(|v| v.as_u64().ok_or("part_id must be a part's id")).transpose()?);
+        if ids.is_empty() {
+            return Err("part_id is required".into());
         }
+        if let Some(id) = ids.iter().find(|id| !before.parts.iter().any(|p| u64::from(p.part_id) == **id)) {
+            return Err(format!("there is no part {id} in this tab"));
+        }
+        let part_ids: Vec<u32> = ids.iter().map(|id| *id as u32).collect();
         let mut requests = Vec::new();
         if let Some(name) = str_arg(args, "name")? {
+            let [part_id] = part_ids[..] else { return Err("name goes to one part at a time".into()) };
             requests.push(ClientRequest::RenamePart { part_id, name: name.to_string() });
         }
         if let Some(c) = str_arg(args, "color")? {
             let hex = c.strip_prefix('#').filter(|h| h.len() == 6).and_then(|h| u32::from_str_radix(h, 16).ok()).ok_or("color must be \"#rrggbb\"")?;
             let ch = |shift: u32| ((hex >> shift) & 255) as f32 / 255.0;
-            requests.push(ClientRequest::SetPartColor { part_ids: vec![part_id], color_rgba: [ch(16), ch(8), ch(0), 1.0] });
+            requests.push(ClientRequest::SetPartColor { part_ids: part_ids.clone(), color_rgba: [ch(16), ch(8), ch(0), 1.0] });
         }
         if let Some(m) = str_arg(args, "material")? {
             let material = PartMaterial::library().into_iter().find(|x| x.name.eq_ignore_ascii_case(m)).ok_or_else(|| format!("unknown material {m:?}"))?;
-            requests.push(ClientRequest::SetPartMaterial { part_ids: vec![part_id], material: Some(material) });
+            requests.push(ClientRequest::SetPartMaterial { part_ids: part_ids.clone(), material: Some(material) });
+        }
+        if let Some(visible) = args.get("visible").and_then(Value::as_bool) {
+            requests.push(ClientRequest::SetPartVisibility { part_ids: part_ids.clone(), visible });
         }
         if requests.is_empty() {
-            return Err("give name, color or material".into());
+            return Err("give name, color, material or visible".into());
         }
+        let mut after = before.clone();
         for r in &requests {
-            if let Some(e) = first_error(&self.node_call(r)?) {
-                return Err(e);
-            }
+            after = self.snapshot_of(r)?;
         }
-        let snap = self.current()?;
-        Ok(json!({ "part": snap.parts.iter().find(|p| p.part_id == part_id).map(part_summary) }))
+        let after = self.join_steps(before.undo_depth, after)?;
+        let now = |id: &u32| after.parts.iter().find(|p| p.part_id == *id);
+        Ok(match part_ids[..] {
+            [id] => json!({ "part": now(&id).map(if self.detail { part_summary } else { part_brief }) }),
+            _ => json!({ "parts_changed": part_ids.len() }),
+        })
     }
 
     fn insert_part(&mut self, args: &Value) -> ToolResult {
@@ -817,7 +1044,7 @@ impl Tools {
         let asked = instance.instance_id;
         let after = self.snapshot_of(&ClientRequest::UpsertAssemblyInstance { instance })?;
         let made = after.assembly_instances.iter().find(|i| if asked != 0 { i.instance_id == asked } else { !before.assembly_instances.iter().any(|b| b.instance_id == i.instance_id) });
-        Ok(json!({ "instance": made.map(to_json), "changes": changes(&before, &after) }))
+        Ok(json!({ "instance": made.map(|i| if self.detail { to_json(i) } else { instance_brief(i) }), "changes": self.changed(&before, &after) }))
     }
 
     fn add_mate(&mut self, args: &Value) -> ToolResult {
@@ -874,20 +1101,53 @@ impl Tools {
         };
         let after = self.snapshot_of(&ClientRequest::UpsertAssemblyMate { mate })?;
         let made = after.assembly_mates.iter().find(|m| !before.assembly_mates.iter().any(|b| b.id == m.id));
-        Ok(json!({ "mate": made.map(mate_summary), "changes": changes(&before, &after) }))
+        Ok(json!({ "mate": made.map(mate_summary), "changes": self.changed(&before, &after) }))
     }
 
-    fn export_step(&mut self, args: &Value) -> ToolResult {
+    fn export(&mut self, args: &Value) -> ToolResult {
         let Some(dir) = self.cfg.export_dir.clone() else {
             return Err("Exports are disabled: the operator must start inventia-mcp with --export-dir <dir>".into());
         };
         let name = str_arg(args, "file_name")?.ok_or("file_name is required")?;
-        check_export_name(name)?;
-        if self.current()?.is_assembly {
-            return Err("the active tab is an Assembly; STEP export works on a Part Studio: select one with get_snapshot(tab_id) first".into());
-        }
+        let ending = check_export_name(name)?;
+        let snap = self.current()?;
+        let part_ids: Vec<u32> = id_list(args, "part_ids")?.into_iter().map(|p| p as u32).collect();
+        let sheet = args.get("tab_id").and_then(Value::as_u64);
+        let faces = args.get("faces").and_then(Value::as_array).filter(|f| !f.is_empty());
         let path = export_path(&dir, name)?;
-        let frames = self.node_call(&ClientRequest::ExportStep { path: path.to_string_lossy().into_owned() })?;
+        let shown = path.to_string_lossy().into_owned();
+        let request = match (ending, faces, sheet) {
+            ("step", None, None) if snap.is_assembly || !snap.tabs.iter().any(|t| t.id == snap.active_tab_id && t.kind == StudioTabKind::PartStudio) => {
+                return Err("STEP export works on a Part Studio: select one with get_snapshot(tab_id) first".into());
+            }
+            ("step", None, None) if part_ids.is_empty() => ClientRequest::ExportStep { path: shown },
+            ("step", None, None) => ClientRequest::ExportSelectedStep { path: shown, part_ids },
+            ("dxf", Some(list), None) => {
+                let mut face_ids = Vec::new();
+                for f in list {
+                    match parse_ref(f.as_str().ok_or("faces takes \"part/face\" references")?)? {
+                        GeomRef::Face { part, face } if snap.parts.iter().any(|p| p.part_id == part && p.mesh.faces.iter().any(|x| x.face_id == face)) => face_ids.push(face),
+                        _ => return Err(format!("{f} is not a face of this tab")),
+                    }
+                }
+                ClientRequest::ExportFaceDxf { path: shown, face_ids }
+            }
+            ("dxf" | "pdf", None, Some(tab_id)) => {
+                self.snapshot_of(&ClientRequest::SelectTab { tab_id })?;
+                let format = if ending == "pdf" { DrawingExportFormat::Pdf } else { DrawingExportFormat::Dxf };
+                let r = self.write_file(&ClientRequest::ExportDrawing { path: shown, format });
+                self.snapshot_of(&ClientRequest::SelectTab { tab_id: snap.active_tab_id })?;
+                return r;
+            }
+            ("step", ..) => return Err("a .step file takes part_ids, not faces or tab_id".into()),
+            ("pdf", ..) => return Err("a .pdf needs tab_id of a Drawing: make one with make_drawing".into()),
+            _ => return Err("a .dxf needs faces (flat faces to cut) or tab_id of a Drawing".into()),
+        };
+        self.write_file(&request)
+    }
+
+    fn write_file(&mut self, request: &ClientRequest) -> ToolResult {
+        let frames = self.node_call(request)?;
         if let Some(e) = first_error(&frames) {
             return Err(e);
         }
@@ -1042,14 +1302,15 @@ fn complete_feature(snap: &DocumentSnapshot, raw: &Map<String, Value>) -> Result
 }
 
 /// What an edit did, in words an agent can act on.
-fn changes(before: &DocumentSnapshot, after: &DocumentSnapshot) -> Value {
+fn changes(before: &DocumentSnapshot, after: &DocumentSnapshot, detail: bool) -> Value {
+    let describe = if detail { part_summary } else { part_brief };
     let mut parts = Vec::new();
     for p in &after.parts {
         match before.parts.iter().find(|b| b.part_id == p.part_id) {
-            None => parts.push(json!({ "added": part_summary(p) })),
+            None => parts.push(json!({ "added": describe(p) })),
             Some(b) if b.mesh != p.mesh => {
                 let (v0, v1) = (b.mass_props.volume_mm3, p.mass_props.volume_mm3);
-                parts.push(json!({ "changed": part_summary(p), "volume_change_mm3": geometry::r(v1 - v0) }));
+                parts.push(json!({ "changed": describe(p), "volume_change_mm3": geometry::r(v1 - v0) }));
             }
             Some(_) => {}
         }
@@ -1071,13 +1332,24 @@ fn changes(before: &DocumentSnapshot, after: &DocumentSnapshot) -> Value {
     let mates: Vec<Value> = after.assembly_mates.iter().filter(|m| m.status.is_some()).map(mate_summary).collect();
     let sketches: Vec<String> = after.features.iter().filter_map(|f| if let FeatureNode::Sketch(s) = f { sketch::unmet(s) } else { None }).collect();
     let ok = after.last_error.is_none() && sketches.is_empty() && !(after.is_assembly && !mates.is_empty());
-    let mut o = json!({ "parts": parts, "part_count": after.parts.len(), "ok": ok });
+    let mut o = json!({ "ok": ok, "part_count": after.parts.len() });
+    if !detail && parts.len() > PARTS_NAMED {
+        o["more_parts"] = json!(format!("{} parts changed, the first {PARTS_NAMED} are listed", parts.len()));
+        parts.truncate(PARTS_NAMED);
+    }
+    if detail || !parts.is_empty() {
+        o["parts"] = json!(parts);
+    }
     if !gone.is_empty() {
         o["deleted_features"] = json!(gone);
     }
     if after.is_assembly {
-        o["moved_instances"] = json!(moved);
-        o["mate_problems"] = json!(mates);
+        if detail || !moved.is_empty() {
+            o["moved_instances"] = json!(moved);
+        }
+        if detail || !mates.is_empty() {
+            o["mate_problems"] = json!(mates);
+        }
     }
     let errors: Vec<String> = after.last_error.iter().cloned().chain(sketches).collect();
     if !errors.is_empty() {
@@ -1143,16 +1415,17 @@ fn str_arg<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
     }
 }
 
-/// A plain `.step` / `.stp` file name: no folders, no leading dot, printable ASCII only.
-fn check_export_name(name: &str) -> Result<(), String> {
+/// The kind of file (`step`, `dxf`, `pdf`) of a plain name: no folders, no leading dot, printable
+/// ASCII only.
+fn check_export_name(name: &str) -> Result<&'static str, String> {
     let lower = name.to_ascii_lowercase();
     let ok = !name.is_empty()
         && name.len() <= MAX_EXPORT_NAME
         && !name.starts_with('.')
         && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' '))
-        && !name.contains("..")
-        && (lower.ends_with(".step") || lower.ends_with(".stp"));
-    if ok { Ok(()) } else { Err(format!("{name:?} is not a plain .step / .stp file name (letters, digits, '.', '-', '_', space)")) }
+        && !name.contains("..");
+    let ending = [(".step", "step"), (".stp", "step"), (".dxf", "dxf"), (".pdf", "pdf")].into_iter().find(|(e, _)| lower.ends_with(e)).map(|(_, k)| k);
+    ending.filter(|_| ok).ok_or_else(|| format!("{name:?} is not a plain .step, .dxf or .pdf file name (letters, digits, '.', '-', '_', space)"))
 }
 
 /// `dir/name` with `dir` created and made absolute (the node may run in another folder).
@@ -1234,23 +1507,143 @@ fn part_summary(p: &PartBody) -> Value {
     })
 }
 
+/// What usually matters about a part.
+fn part_brief(p: &PartBody) -> Value {
+    let mut o = json!({ "part_id": p.part_id, "name": p.name, "volume_mm3": geometry::r(p.mass_props.volume_mm3) });
+    let b = geometry::bounds(p);
+    if !b.is_null() {
+        (o["min_mm"], o["size_mm"]) = (b["min_mm"].clone(), b["size_mm"].clone());
+    }
+    if let Some(m) = &p.material {
+        o["material"] = json!(m.name);
+        o["mass_g"] = json!(geometry::r(p.mass_props.volume_mm3 * m.density_g_cm3 / 1000.0));
+    }
+    if !p.visible {
+        o["hidden"] = json!(true);
+    }
+    o
+}
+
+fn instance_brief(i: &AssemblyInstance) -> Value {
+    let mut o = json!({
+        "instance_id": i.instance_id, "name": i.name, "tab_id": i.source_tab_id, "part_id": i.source_part_id,
+        "position_mm": i.translation_mm.map(geometry::r), "rotation_deg": geometry::tidy_rotation(i.rotation_deg),
+    });
+    for (key, on) in [("grounded", i.grounded), ("hidden", !i.visible)] {
+        if on {
+            o[key] = json!(true);
+        }
+    }
+    o
+}
+
+fn variable_lines(s: &DocumentSnapshot) -> Vec<String> {
+    s.variables
+        .iter()
+        .map(|v| {
+            let value = format!("{}{}", geometry::r(v.value_mm), if v.is_angle { "deg" } else { "" });
+            if v.expression == value || v.expression == format!("{value}mm") { format!("#{} = {value}", v.name) } else { format!("#{} = {} = {value}", v.name, v.expression) }
+        })
+        .collect()
+}
+
+/// One line about a feature: id, kind, name, and the numbers that make it.
+fn feature_line(f: &FeatureNode) -> String {
+    let full = to_json(f);
+    let (kind, o) = full.as_object().and_then(|o| o.iter().next()).map(|(k, v)| (k.clone(), v.clone())).unwrap_or_default();
+    let mut facts = Vec::new();
+    if let FeatureNode::Sketch(s) = f {
+        facts.push(match &s.plane {
+            SketchPlaneRef::Datum(d) => format!("on {d:?}"),
+            SketchPlaneRef::PlanarFace { source_face_id, .. } => format!("on face {source_face_id}"),
+            SketchPlaneRef::CustomPlane { plane_id, .. } => format!("on plane {plane_id}"),
+        });
+        facts.push(format!("{} region(s)", s.regions.len()));
+        facts.extend((!s.visible).then(|| "hidden".to_string()));
+    }
+    // A formula says more than the number it gives now.
+    for (key, formula) in [("sketch_id", ""), ("profile_sketch_id", ""), ("path_sketch_id", ""), ("mode", ""), ("op", ""), ("depth_mm", "depth_expr"), ("offset_mm", "offset_expr"), ("angle_deg", ""), ("radius_mm", ""), ("dist1_mm", ""), ("target_parts", ""), ("targets", ""), ("tools", "")] {
+        let v = o.get(formula).filter(|v| v.is_string()).or(o.get(key));
+        if let Some(v) = v.filter(|v| !v.is_null() && **v != json!(0.0) && **v != json!([])) {
+            facts.push(format!("{key} {}", v.as_str().map_or_else(|| v.to_string(), str::to_string)));
+        }
+    }
+    format!("{} {kind} \"{}\": {}", f.id(), f.name(), facts.join(", "))
+}
+
+/// Closed regions of a sketch, without their outlines.
+fn regions(s: &inventia_protocol::SketchData) -> Vec<Value> {
+    s.regions
+        .iter()
+        .map(|g| json!({ "index": g.index, "area_mm2": geometry::r(g.area_mm2), "center": [geometry::r(g.centroid_uv.x), geometry::r(g.centroid_uv.y)], "holes": g.holes_ccw.len() }))
+        .collect()
+}
+
+/// Where a sketch's x / y are in space.
+fn frame(s: &inventia_protocol::SketchData) -> Value {
+    let f = s.plane.frame();
+    json!({ "origin_mm": geometry::r3(f.origin), "x_axis": geometry::r3(f.u_axis), "y_axis": geometry::r3(f.v_axis), "normal": geometry::r3(f.normal) })
+}
+
 /// A feature's JSON; a sketch's regions without their outlines, plus its plane's axes.
 fn feature_summary(f: &FeatureNode) -> Value {
     let mut v = to_json(f);
     if let FeatureNode::Sketch(s) = f {
-        let frame = s.plane.frame();
-        v["Sketch"]["regions"] = s
-            .regions
-            .iter()
-            .map(|g| json!({ "index": g.index, "area_mm2": geometry::r(g.area_mm2), "center": [geometry::r(g.centroid_uv.x), geometry::r(g.centroid_uv.y)], "holes": g.holes_ccw.len() }))
-            .collect();
-        v["Sketch"]["frame"] = json!({ "origin_mm": geometry::r3(frame.origin), "x_axis": geometry::r3(frame.u_axis), "y_axis": geometry::r3(frame.v_axis), "normal": geometry::r3(frame.normal) });
+        v["Sketch"]["regions"] = json!(regions(s));
+        v["Sketch"]["frame"] = frame(s);
         if let Some(o) = v["Sketch"].as_object_mut() {
             o.remove("closed_loops");
             o.remove("segments");
         }
     }
     v
+}
+
+/// Features and variables whose formulas still name one of `gone`.
+fn users_of(gone: &[&str], s: &DocumentSnapshot, variables: &[inventia_math::StudioVariable]) -> Vec<String> {
+    let uses = |text: &str| {
+        gone.iter().any(|n| {
+            let name = format!("#{n}");
+            text.match_indices(&name).any(|(i, _)| !text[i + name.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
+        })
+    };
+    let features = s.features.iter().filter(|f| uses(&to_json(f).to_string())).map(|f| format!("{:?} ({})", f.name(), f.id()));
+    features.chain(variables.iter().filter(|v| uses(&v.expression)).map(|v| format!("#{}", v.name))).collect()
+}
+
+/// What an agent needs from a tab: short, or with everything but meshes.
+fn tab_summary(s: &DocumentSnapshot, detail: bool) -> Value {
+    if detail {
+        return snapshot_summary(s);
+    }
+    let tabs = s.tabs.iter().map(|t| json!({ "tab_id": t.id, "name": t.name, "kind": t.kind }));
+    let mut o = json!({
+        "document": s.document.as_ref().map(|d| &d.name),
+        "active_branch": s.active_branch,
+        "active_tab_id": s.active_tab_id,
+        "tabs": tabs.collect::<Vec<_>>(),
+        "undo_steps": s.undo_depth,
+        "last_error": s.last_error,
+    });
+    if s.read_only {
+        o["read_only"] = json!(true);
+    }
+    if s.is_assembly {
+        o["is_assembly"] = json!(true);
+        o["instances"] = s.assembly_instances.iter().map(instance_brief).collect();
+        o["mates"] = s.assembly_mates.iter().map(|m| format!("{} {:?} \"{}\": {} - {}{}", m.id, m.kind, m.name, m.instance_a, m.instance_b, m.status.as_ref().map_or(String::new(), |p| format!(", PROBLEM: {p}")))).collect();
+        let catalog = s.part_catalog.iter().filter(|c| c.instance_id.is_none());
+        o["insertable_parts"] = catalog.map(|c| json!({ "tab_id": c.tab_id, "part_id": c.part.part_id, "name": c.part.name })).collect();
+    } else if let Some(d) = &s.drawing {
+        o["views"] = d.views.iter().map(|v| json!({ "id": v.id, "name": v.name, "scale": v.scale, "problem": s.drawing_views.iter().find(|g| g.view_id == v.id).and_then(|g| g.error.clone()) })).collect();
+    } else if s.simulation.is_some() {
+        o["study"] = study::study_summary(s, &s.simulation_run.clone().unwrap_or_default());
+    } else {
+        o["features"] = s.features.iter().map(feature_line).collect();
+        o["parts"] = s.parts.iter().map(part_brief).collect();
+        o["variables"] = json!(variable_lines(s));
+    }
+    o
 }
 
 fn mate_summary(m: &AssemblyMateSpec) -> Value {
@@ -1261,7 +1654,7 @@ fn mate_summary(m: &AssemblyMateSpec) -> Value {
 }
 
 /// What an agent needs from a snapshot: everything but meshes and view-only runtime data.
-pub fn snapshot_summary(s: &DocumentSnapshot) -> Value {
+fn snapshot_summary(s: &DocumentSnapshot) -> Value {
     let mut o = json!({
         "document": s.document.as_ref().map(document_summary),
         "read_only": s.read_only,

@@ -2455,6 +2455,7 @@ mod tests {
                 min: Vec3::new(-20.0, -20.0, -10.0),
                 max: Vec3::new(20.0, 20.0, 10.0),
             }),
+            ..Default::default()
         };
 
         let part = PartBody {
@@ -3118,6 +3119,7 @@ mod tests {
             }],
             edges: vec![],
             bounds: None,
+            ..Default::default()
         };
 
         let part = PartBody {
@@ -3195,6 +3197,7 @@ mod tests {
                 },
             ],
             bounds: None,
+            ..Default::default()
         };
 
         let mcs = collect_hover_mate_references_for_entity(&mesh, HoverEntity::Face(1));
@@ -3231,6 +3234,7 @@ mod tests {
             }],
             edges: vec![],
             bounds: None,
+            ..Default::default()
         };
 
         let cyl_mcs = collect_hover_mate_references_for_entity(&cyl_mesh, HoverEntity::Face(2));
@@ -3260,6 +3264,7 @@ mod tests {
             }],
             edges: vec![],
             bounds: None,
+            ..Default::default()
         };
 
         let part = PartBody {
@@ -3509,6 +3514,7 @@ mod tests {
                 min: Vec3::new(-20.0, -20.0, -10.0),
                 max: Vec3::new(20.0, 20.0, 10.0),
             }),
+            ..Default::default()
         };
 
         let part = PartBody {
@@ -3559,6 +3565,7 @@ mod tests {
             }],
             edges: vec![],
             bounds: None,
+            ..Default::default()
         };
         let front_part = PartBody {
             part_id: 1,
@@ -3588,6 +3595,7 @@ mod tests {
                 },
             ],
             bounds: None,
+            ..Default::default()
         };
         let back_part = PartBody {
             part_id: 2,
@@ -3758,6 +3766,7 @@ mod tests {
                 },
             ],
             bounds: None,
+            ..Default::default()
         };
 
         let part = PartBody {
@@ -3838,6 +3847,7 @@ mod tests {
                 },
             ],
             bounds: None,
+            ..Default::default()
         };
 
         let part = PartBody {
@@ -3912,6 +3922,7 @@ mod tests {
                 },
             ],
             bounds: None,
+            ..Default::default()
         };
 
         let part = PartBody {
@@ -4062,6 +4073,7 @@ mod tests {
             }],
             edges,
             bounds: None,
+            ..Default::default()
         }
     }
 

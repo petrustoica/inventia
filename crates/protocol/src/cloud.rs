@@ -580,6 +580,7 @@ impl DocumentState {
             crate::datum::canonicalize_datum_display(&mut t.datum_display);
             t.hidden_connectors.sort_unstable();
             t.hidden_connectors.dedup();
+            t.part_ids.sort_unstable_by_key(|e| (e.feature_id, e.index));
             // `status` is derived (recomputed by every anchor refresh / solve on load): never
             // persisted, so health changes cannot dirty commits or conflict in merges.
             for m in &mut t.assembly_mates {

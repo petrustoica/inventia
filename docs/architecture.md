@@ -58,7 +58,7 @@ One interface for both programs: `apps/desktop` runs it in a window (`run_deskto
 16a. **AI chat** (desktop): the user connects a model (OpenRouter sign-in, own key, or a local program); a worker thread runs the conversation and calls the same tools as the MCP server over its own node connection. Panel: `crates/studio/src/assistant_panel.rs`.
 
 ### MCP server (`apps/mcp`, `inventia-mcp`): [apps/mcp/README.md](../apps/mcp/README.md)
-16b. **AI agent tools** (off by default): MCP over stdio (JSON-RPC 2.0, no listener) started by an MCP client; talks to the local node over loopback as its signed-in user. Tools to read (documents, snapshot, faces and edges, pictures), to edit (`--allow-edits`: sketches, features, variables, parts, assemblies, undo; Python scripts with `--allow-scripts`) and `export_step` (`--export-dir`); every edit reports what changed. No vault document management except creating a local document.
+16b. **AI agent tools** (off by default): MCP over stdio (JSON-RPC 2.0, no listener) started by an MCP client; talks to the local node over loopback as its signed-in user. Tools to read (documents, snapshot, faces and edges, pictures), to edit (`--allow-edits`: sketches, features, variables, parts, assemblies, drawings, stress studies, versions and branches, undo, many edits in one batch; Python scripts with `--allow-scripts`) and `export` (`--export-dir`); every edit reports shortly what changed. No vault document management except creating a local document.
 
 ### Tooling
 17. **`deploy/`**: [deploy/README.md](../deploy/README.md). Python scripts for OCCT setup (prebuilt SDK on Windows, source build on Linux), release ZIP, NSIS installer, the `version.json` update manifest and the web client's static build (`build_web.py`).

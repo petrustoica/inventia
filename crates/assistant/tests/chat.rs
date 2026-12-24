@@ -262,7 +262,7 @@ fn every_provider_draws_looks_and_answers() {
 
         // The question carries the screen; the tools that are not for the chat are not offered.
         let first = p.request(0).to_string();
-        assert!(first.contains("On the screen: Part Studio 1") && first.contains("upsert_feature") && !first.contains("\"export_step\""), "{kind:?}");
+        assert!(first.contains("On the screen: Part Studio 1") && first.contains("upsert_feature") && !first.contains("\"export\""), "{kind:?}");
         // The answer goes back untouched, with the result and the picture.
         let third = p.request(2).to_string();
         assert!(third.contains(untouched) && third.contains("feature_id") && third.contains("iVBORw0KGgo"), "{kind:?}: {}", &third[third.len().saturating_sub(1500)..]);

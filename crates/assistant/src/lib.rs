@@ -24,10 +24,11 @@ mod wire;
 
 /// How to work with the tools: the start of every agent's instructions.
 pub const GUIDE: &str = "A part is made of features: add_sketch draws closed shapes, upsert_feature extrudes or revolves them \
-and adds fillets and chamfers. Every edit answers with 'changes': check 'ok', 'warning' and the sizes, \
-and look at the result with view. When an edit went wrong, undo it instead of piling on fixes. \
-get_geometry gives the faces and edges that sketches, fillets and mates refer to; ask again after each \
-edit. Name features and parts for what they are, and use set_variables for sizes a person may want to \
-change. add_script makes shapes from Python code (gears, threads, patterns from formulas); read script_api \
-before writing one. The person may be watching and editing the same document: do not touch what you were not asked \
-to change. Lengths are mm, +Z is up, *_deg fields are degrees.";
+and adds fillets and chamfers. Put edits that belong together into one batch: it is faster and one undo step, and later \
+steps use what earlier ones made. Refer to faces and edges by what they are with {\"find\": {...}} instead of listing \
+them first. Every edit answers with 'changes': check 'ok', 'warning' and the sizes, and look at the result with view. \
+Answers are short; ask for detail only when you need it. When an edit went wrong, undo it instead of piling on fixes. \
+Name features and parts for what they are, and use set_variables for sizes a person may want to \
+change. Before you call a design finished, use check_overlaps. add_script makes shapes from Python code (gears, threads, \
+patterns from formulas); read script_api before writing one. The person may be watching and editing the same document: do \
+not touch what you were not asked to change. Lengths are mm, +Z is up, *_deg fields are degrees.";

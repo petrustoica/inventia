@@ -48,6 +48,26 @@ pub struct BRepSceneMesh {
     pub faces: Vec<FaceDescriptor>,
     pub edges: Vec<EdgePolyline>,
     pub bounds: Option<Aabb3>,
+    /// Which feature made a face: (face id without the part, feature id), sorted. Faces of
+    /// scripts, imports and unnamed geometry are missing.
+    #[serde(default)]
+    pub face_makers: Vec<(u32, FeatureId)>,
+    /// The features of the faces beside an edge, by `local_edge_index`.
+    #[serde(default)]
+    pub edge_makers: Vec<(u32, FeatureId)>,
+}
+
+impl BRepSceneMesh {
+    /// Whether feature `feature_id` made face `face_id`.
+    pub fn face_made_by(&self, face_id: FaceId, feature_id: FeatureId) -> bool {
+        self.face_makers.binary_search(&(face_id % 10_000, feature_id)).is_ok()
+    }
+
+    /// Features of the faces beside an edge: the edge itself came with the later one.
+    pub fn makers_of_edge(&self, local_edge_index: u32) -> impl Iterator<Item = FeatureId> + '_ {
+        let from = self.edge_makers.partition_point(|(e, _)| *e < local_edge_index);
+        self.edge_makers[from..].iter().take_while(move |(e, _)| *e == local_edge_index).map(|(_, f)| *f)
+    }
 }
 
 /// A part-local mate reference. `frame` is the BASE frame: the picked frame, re-derived from
@@ -253,6 +273,9 @@ pub struct DocumentSnapshot {
     pub rollback_before: Option<FeatureId>,
     #[serde(default)]
     pub can_undo: bool,
+    /// Undo steps of the active tab (see `ClientRequest::JoinUndoSteps`).
+    #[serde(default)]
+    pub undo_depth: u32,
     #[serde(default)]
     pub can_redo: bool,
     #[serde(default)]
@@ -346,6 +369,7 @@ impl Default for DocumentSnapshot {
             part_catalog: Vec::new(),
             rollback_before: None,
             can_undo: false,
+            undo_depth: 0,
             can_redo: false,
             connected_clients: 0,
             variables: Vec::new(),
@@ -374,6 +398,14 @@ impl Default for DocumentSnapshot {
             simulation_run: None,
         }
     }
+}
+
+/// The `index`-th part made by `feature_id` has the id `part_id`, for good.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartIdEntry {
+    pub feature_id: crate::FeatureId,
+    pub index: u32,
+    pub part_id: PartId,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -418,5 +450,9 @@ pub struct SavedStudioTab {
     /// not touched, so two assemblies can show different connectors.
     #[serde(default)]
     pub hidden_connectors: Vec<u64>,
+    /// Part Studios: which part id each feature gave its parts, so that ids do not move when an
+    /// earlier feature changes.
+    #[serde(default)]
+    pub part_ids: Vec<PartIdEntry>,
 }
 

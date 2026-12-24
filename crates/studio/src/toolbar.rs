@@ -12,7 +12,6 @@ use crate::collab::state::ToastKind;
 use crate::rpc_client::RpcClientHandle;
 use crate::sketch_session::{ActiveSketchSession, SketchTool};
 use crate::ui_state::{AssemblyPatternDialogState, ClientUiState, SweepDialogState};
-use crate::widgets::ACCENT;
 
 /// Green of the one button that completes the current work ("Finish sketch").
 const DONE: Color32 = Color32::from_rgb(39, 134, 78);
@@ -323,44 +322,6 @@ pub fn draw_scripts_menu(ui: &mut egui::Ui, ui_state: &mut ClientUiState) {
             ui_state.custom_script_editor = Some(Default::default());
         }
     });
-}
-
-/// First steps in an empty Part Studio: a small card at the bottom of the 3D view. Gone with
-/// the first feature.
-pub fn draw_first_steps(ctx: &egui::Context, ui_state: &mut ClientUiState, camera: &mut OrbitCamera) {
-    let empty = ui_state.connected
-        && ui_state.cloud.open_doc.is_some()
-        && !ui_state.snapshot.is_assembly
-        && ui_state.snapshot.features.is_empty()
-        && ui_state.snapshot.parts.is_empty()
-        && ui_state.active_sketch.is_none()
-        && !ui_state.is_read_only();
-    let Some(view) = ui_state.viewport_rect.filter(|_| empty) else { return };
-    egui::Area::new(egui::Id::new("first_steps"))
-        .pivot(egui::Align2::CENTER_BOTTOM)
-        .fixed_pos(view.center_bottom() - egui::vec2(0.0, 18.0))
-        .constrain_to(view)
-        .show(ctx, |ui| {
-            egui::Frame::popup(ui.style()).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
-                ui.set_max_width(430.0);
-                ui.label(RichText::new("Start your part with a sketch").size(16.0).strong());
-                ui.label("Draw a flat shape on a plane, then Extrude gives it thickness. Where do you want to draw?");
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    for (label, plane) in [("Sketch from the top", DatumPlane::Top), ("From the front", DatumPlane::Front), ("From the right", DatumPlane::Right)] {
-                        let b = if plane == DatumPlane::Top {
-                            egui::Button::new(RichText::new(label).strong().color(Color32::WHITE)).fill(ACCENT)
-                        } else {
-                            egui::Button::new(label)
-                        };
-                        if ui.add(b).clicked() {
-                            ui_state.selecting_sketch_plane = false;
-                            ui_state.start_sketch_on_plane(inventia_protocol::SketchPlaneRef::Datum(plane), camera);
-                        }
-                    }
-                });
-            });
-        });
 }
 
 /// One line as high as a button: `right` is laid out first from the right end, `left` gets the rest.

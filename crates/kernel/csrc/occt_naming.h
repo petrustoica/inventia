@@ -18,6 +18,7 @@
 // the feature graph: rebuilding twice gives the same ids, moving geometry keeps them, and adding
 // geometry never renumbers older faces/edges (except on a rare hash collision with a newer name).
 
+#include <array>
 #include "occt_common.h"
 #include "occt_c_api.h"
 
@@ -85,11 +86,11 @@ inline uint64_t mix(uint64_t a, uint64_t b) {
 /// tests): its faces are youngest in id allocation.
 inline SubName feature_name(uint64_t feature_id) {
     return SubName{mix(ROLE_FEATURE, feature_id),
-                   feature_id ? static_cast<uint32_t>(feature_id & 0xFFFFFFFFull) : AGE_UNNAMED};
+                   feature_id ? static_cast<uint32_t>(feature_id & 0xFFFFFFFFull) : AGE_UNNAMED, feature_id};
 }
 
 inline SubName derive(const SubName& base, uint64_t role, uint64_t tag) {
-    return SubName{mix(base.key, mix(role, tag)), base.age};
+    return SubName{mix(base.key, mix(role, tag)), base.age, base.maker};
 }
 
 inline int64_t quant(double v, double scale) { return static_cast<int64_t>(std::llround(v * scale)); }
@@ -236,6 +237,8 @@ struct SubIds {
     std::vector<uint32_t> face_ids;
     ShapeIndex edges;
     std::vector<SubName> edge_names;
+    /// Features of the (first two) faces of each edge.
+    std::vector<std::array<uint64_t, 2>> edge_makers;
     std::vector<uint32_t> edge_ids;
 
     int edge_index_of_id(uint32_t local_id) const {
@@ -290,6 +293,7 @@ inline SubIds compute_ids(const TopoDS_Shape& shape, const NameMap& resolved_or_
     TopExp::MapShapesAndAncestors(shape, TopAbs_EDGE, TopAbs_FACE, ef);
     const int ne = ids.edges.Extent();
     ids.edge_names.resize(ne);
+    ids.edge_makers.assign(ne, {0, 0});
     std::vector<char> active(ne, 0);
     for (int i = 0; i < ne; ++i) {
         const TopoDS_Edge& e = TopoDS::Edge(ids.edges(i + 1));
@@ -307,6 +311,9 @@ inline SubIds compute_ids(const TopoDS_Shape& shape, const NameMap& resolved_or_
                 lo = std::min(lo, fn.key);
                 hi = std::max(hi, fn.key);
                 age = std::max(age, fn.age);
+                auto& by = ids.edge_makers[i];
+                if (by[0] == 0) by[0] = fn.maker;
+                else if (by[1] == 0 && by[0] != fn.maker) by[1] = fn.maker;
                 any = true;
             }
         }

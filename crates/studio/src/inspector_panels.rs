@@ -831,6 +831,7 @@ pub fn viewport_instance_visibility_requests(ui_state: &ClientUiState) -> Vec<Cl
 pub fn draw_viewport_context_menu(
     ctx: &egui::Context,
     ui_state: &mut ClientUiState,
+    camera: &mut OrbitCamera,
     rpc: &RpcClientHandle,
 ) {
     let Some(pos) = ui_state.viewport_context_menu_pos else {
@@ -991,7 +992,10 @@ pub fn draw_viewport_context_menu(
                         }
                     } else {
                         // Part Studio Context Menu
-                        let targets = crate::selection_actions::part_targets(ui_state, None);
+                        let sketch = ui_state.context_menu_sketch.and_then(|id| {
+                            ui_state.snapshot.features.iter().find(|f| f.id() == id).map(|f| (id, f.name().to_string()))
+                        });
+                        let targets = if sketch.is_some() { Vec::new() } else { crate::selection_actions::part_targets(ui_state, None) };
                         let first = targets
                             .first()
                             .and_then(|pid| ui_state.snapshot.parts.iter().find(|p| p.part_id == *pid))
@@ -1074,6 +1078,14 @@ pub fn draw_viewport_context_menu(
                                 }
                                 close = true;
                             }
+                        } else if let Some((id, name)) = sketch {
+                            ui.label(RichText::new(name).strong());
+                            ui.separator();
+                            if ui.add_enabled(editable, egui::Button::new("Edit Sketch")).clicked() {
+                                ui_state.start_edit_sketch(id, camera, rpc);
+                                close = true;
+                            }
+                            close |= crate::connector_tree::sketch_menu_items(ui, &ui_state.snapshot.features, Some(id), rpc);
                         } else {
                             // Plane and Sketch context actions when right-clicking empty space or selection
                             if crate::datum_tree::datum_context_items(ui, ui_state, rpc) {
@@ -1087,21 +1099,14 @@ pub fn draw_viewport_context_menu(
                                 && ui.button(if pl.visible { "Hide Plane" } else { "Show Plane" }).clicked()
                             {
                                 rpc.send(ClientRequest::SetFeatureVisibility {
-                                    feature_id: pl.id,
+                                    feature_ids: vec![pl.id],
                                     visible: !pl.visible,
                                 });
                                 close = true;
                             }
-                            if let Some(sk) = &ui_state.active_sketch
-                                && ui.button(if sk.sketch.visible { "Hide Sketch" } else { "Show Sketch" }).clicked()
-                            {
-                                rpc.send(ClientRequest::SetFeatureVisibility {
-                                    feature_id: sk.sketch.id,
-                                    visible: !sk.sketch.visible,
-                                });
-                                close = true;
+                            if ui_state.snapshot.features.iter().any(|f| matches!(f, FeatureNode::Sketch(_))) {
+                                close |= crate::connector_tree::sketch_menu_items(ui, &ui_state.snapshot.features, None, rpc);
                             }
-
                             if ui.button("Show All Parts").clicked() {
                                 let all: Vec<PartId> = ui_state.snapshot.parts.iter().map(|p| p.part_id).collect();
                                 for r in crate::selection_actions::part_visibility_requests(&all, true) {

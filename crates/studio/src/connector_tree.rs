@@ -88,17 +88,46 @@ pub fn connector_hide_requests(connectors: &[MateReferenceDef], keep: Option<u64
         .collect()
 }
 
-/// Hide Other / Hide All sketches (shown sketches only).
-pub fn sketch_hide_requests(features: &[FeatureNode], keep: Option<FeatureId>) -> Vec<ClientRequest> {
-    features
+/// One request that shows / hides the sketches `pick` names (none when nothing changes).
+fn sketch_visibility_request(features: &[FeatureNode], visible: bool, pick: impl Fn(FeatureId) -> bool) -> Option<ClientRequest> {
+    let feature_ids: Vec<FeatureId> = features
         .iter()
         .filter_map(|f| match f {
-            FeatureNode::Sketch(sk) if sk.visible && Some(sk.id) != keep => {
-                Some(ClientRequest::SetFeatureVisibility { feature_id: sk.id, visible: false })
-            }
+            FeatureNode::Sketch(sk) if sk.visible != visible && pick(sk.id) => Some(sk.id),
             _ => None,
         })
-        .collect()
+        .collect();
+    (!feature_ids.is_empty()).then_some(ClientRequest::SetFeatureVisibility { feature_ids, visible })
+}
+
+/// Hide Other (`keep`) / Hide All sketches.
+pub fn sketch_hide_request(features: &[FeatureNode], keep: Option<FeatureId>) -> Option<ClientRequest> {
+    sketch_visibility_request(features, false, |id| Some(id) != keep)
+}
+
+/// Hide / Show, Hide Other / Hide All / Show All Sketches. `sketch` is the one the menu is
+/// about. Returns `true` when an item was clicked.
+pub fn sketch_menu_items(ui: &mut egui::Ui, features: &[FeatureNode], sketch: Option<FeatureId>, rpc: &RpcClientHandle) -> bool {
+    let mut request = None;
+    let mut clicked = false;
+    let mut item = |ui: &mut egui::Ui, text: &str, r: Option<ClientRequest>| {
+        if ui.add_enabled(r.is_some(), egui::Button::new(text)).clicked() {
+            request = r;
+            clicked = true;
+        }
+    };
+    let this = sketch.and_then(|id| features.iter().find_map(|f| if let FeatureNode::Sketch(s) = f { (s.id == id).then_some(s) } else { None }));
+    if let Some(sk) = this {
+        let toggle = ClientRequest::SetFeatureVisibility { feature_ids: vec![sk.id], visible: !sk.visible };
+        item(ui, if sk.visible { "Hide Sketch" } else { "Show Sketch" }, Some(toggle));
+        item(ui, "Hide Other Sketches", sketch_hide_request(features, Some(sk.id)));
+    }
+    item(ui, "Hide All Sketches", sketch_hide_request(features, None));
+    item(ui, "Show All Sketches", sketch_visibility_request(features, true, |_| true));
+    if let Some(r) = request {
+        rpc.send(r);
+    }
+    clicked
 }
 
 /// The plane a Hide Other keeps: a default datum plane or a custom (offset) plane feature.
@@ -109,7 +138,7 @@ pub enum KeepPlane {
 }
 
 /// Hide Other / Hide All planes: shown default datum planes (ONE `SetDatumDisplay`) and shown
-/// custom plane features (one `SetFeatureVisibility` each). `keep = None` hides every plane.
+/// custom plane features (one `SetFeatureVisibility`). `keep = None` hides every plane.
 pub fn plane_hide_requests(ui_state: &ClientUiState, features: &[FeatureNode], keep: Option<KeepPlane>) -> Vec<ClientRequest> {
     let mut out = Vec::new();
     let datums: Vec<DatumKind> = DatumKind::ALL
@@ -125,13 +154,15 @@ pub fn plane_hide_requests(ui_state: &ClientUiState, features: &[FeatureNode], k
             bounds_mm: None,
         });
     }
-    for f in features {
-        if let FeatureNode::Plane(pl) = f
-            && pl.visible
-            && keep != Some(KeepPlane::Feature(pl.id))
-        {
-            out.push(ClientRequest::SetFeatureVisibility { feature_id: pl.id, visible: false });
-        }
+    let feature_ids: Vec<FeatureId> = features
+        .iter()
+        .filter_map(|f| match f {
+            FeatureNode::Plane(pl) if pl.visible && keep != Some(KeepPlane::Feature(pl.id)) => Some(pl.id),
+            _ => None,
+        })
+        .collect();
+    if !feature_ids.is_empty() {
+        out.push(ClientRequest::SetFeatureVisibility { feature_ids, visible: false });
     }
     out
 }

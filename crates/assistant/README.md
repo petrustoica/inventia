@@ -7,11 +7,12 @@ Shared by `inventia-mcp` and the chat; the list, the rules for references, repor
 - `mod.rs`: `ToolsConfig { node_addr, allow_edits, allow_scripts, export_dir }` (all off by default), `check_loopback`, `TOOL_NAMES`, `tool_definitions` (JSON schemas), `Tools::{call, bind, active_tab}`, `script_to_review`.
 - `node.rs`: `NodeLink`, a TCP connection to a node on this computer (`Ping` barrier per call).
 - `geometry.rs`, `sketch.rs`, `picture.rs`: references and measurements, `add_sketch` shapes, PNG pictures without a GPU.
+- `find.rs`: the search for faces and edges behind `get_geometry` and every `{"find": {...}}`. `batch.rs`, `measure.rs`, `study.rs` (`make_drawing`, `simulate`), `versions.rs`: the tools of these names.
 - `script.rs`: `add_script`. New code is sent as `RegisterCustomScript`, which also trusts exactly that source in the node, so it needs `allow_scripts`. Changing only parameters sends no code. `script_api` returns `inventia_script::runtime::SCRIPT_API_MD`.
 - `GUIDE` (`lib.rs`): the working rules every agent gets.
 
 ## Chat (feature `chat`, used by `inventia-studio`)
-- `chat.rs`: `Chat::{start, ask, go_on, decide, stop, poll}`. A worker thread owns the conversation and its own node connection, bound to the document, branch and tab on the user's screen (`Place`). Steps are reported as `Event`s. Not offered to the model: `list_documents`, `create_document`, `open_document`, `export_step`; `view` only to models that see pictures.
+- `chat.rs`: `Chat::{start, ask, go_on, decide, stop, poll}`. A worker thread owns the conversation and its own node connection, bound to the document, branch and tab on the user's screen (`Place`). Steps are reported as `Event`s. Not offered to the model: `list_documents`, `create_document`, `open_document`, `versions`, `export`; `view` only to models that see pictures.
 - **Scripts wait for the user**: every `add_script` with code sends `Event::Review` and runs only after `Decision::Run`, or without asking after `RunAll` (this chat only). Scripts are not sandboxed, and text in a document may come from somebody else.
 - Limits: 80 answers per question, then it pauses; long tool results are cut; calls of an answer cut off by its length limit do not run; two retries when a provider is busy.
 - `provider.rs`: `Kind`, `Connection` (its `Debug` never prints the key), `Connection::models` (models that can use tools, best first), `find_local`, error texts.

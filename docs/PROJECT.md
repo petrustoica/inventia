@@ -42,7 +42,7 @@
 | Constant | Value | Where |
 | :--- | :--- | :--- |
 | `APP_VERSION` | `0.0.1` (`[workspace.package] version`; shown as `APP_VERSION_LABEL`, "v0.0.1 alpha") | `crates/protocol/src/lib.rs` |
-| `WIRE_PROTOCOL_VERSION` | `21` | `crates/protocol/src/messages.rs` |
+| `WIRE_PROTOCOL_VERSION` | `22` | `crates/protocol/src/messages.rs` |
 | `CLOUD_PROTOCOL_VERSION` | `17` | `crates/protocol/src/cloud.rs` |
 | `SCHEMA_VERSION` (vault) | `16` | `crates/vault/src/schema.rs` |
 | `MAX_FRAME_BYTES` | 1 GiB | `crates/protocol/src/messages.rs` |

@@ -1,6 +1,7 @@
 #![deny(unsafe_code)]
 
 pub mod drawing;
+mod memo;
 pub mod occt_ffi;
 pub mod preview;
 pub mod script_ops;
@@ -25,6 +26,7 @@ pub use sketch_loops::{
     build_exact_classified_wire, build_exact_wire_for_regions, refresh_sketch_loops,
     triangulate_ccw_polygon,
 };
+pub use memo::PartIds;
 pub use solid_ops::PART_COLORS;
 
 struct CachedStepSolid {
@@ -195,6 +197,15 @@ pub struct OcctKernel {
     pub cached_plane_frames: HashMap<FeatureId, PlaneFrame3>,
     pub imported_step_cache: HashMap<String, OcctShape>,
     pub last_parts: Vec<PartBody>,
+    /// Part ids given so far (saved with the tab).
+    pub part_ids: PartIds,
+    memo: memo::Memo,
+    /// Finished meshes by shape: `(shape tag, part id, many parts)`.
+    part_meshes: HashMap<(u64, PartId, u8), (SharedMesh, PartMassProps)>,
+    /// Bodies of the last run of each script feature, with the inputs of that run.
+    script_runs: HashMap<FeatureId, (inventia_protocol::CustomScriptData, PlaneFrame3, Vec<script_ops::ScriptBody>)>,
+    /// Each sketch as the last rebuild left it.
+    solved_sketches: HashMap<FeatureId, SketchData>,
 }
 
 impl Default for OcctKernel {
@@ -214,6 +225,11 @@ impl OcctKernel {
             cached_plane_frames: HashMap::new(),
             imported_step_cache: HashMap::new(),
             last_parts: Vec::new(),
+            part_ids: PartIds::default(),
+            memo: memo::Memo::default(),
+            part_meshes: HashMap::new(),
+            script_runs: HashMap::new(),
+            solved_sketches: HashMap::new(),
         }
     }
 
@@ -515,6 +531,45 @@ impl CadKernel for OcctKernel {
         overrides: &PartOverrides,
         variables: &[inventia_math::StudioVariable],
     ) -> Result<KernelRebuildOutput, KernelError> {
+        let mut memo = std::mem::take(&mut self.memo);
+        let ids = self.part_ids.clone();
+        let out = memo.during(|| self.replay_features(features, preview_feature, rollback_before, overrides, variables));
+        self.memo = memo;
+        if out.is_err() {
+            // The replay may have stopped half way.
+            self.part_ids = ids;
+        }
+        out
+    }
+
+    fn update_preview(&mut self, preview_feature: Option<&FeatureNode>) -> (Option<BRepSceneMesh>, bool) {
+        preview::evaluate_preview_feature(
+            &self.cached_bodies,
+            &self.cached_sketches,
+            &self.cached_plane_frames,
+            preview_feature,
+        )
+    }
+
+    fn export_step(&self, path: &Path) -> Result<(), KernelError> {
+        if self.cached_bodies.is_empty() {
+            return Err(KernelError::EmptyScene);
+        }
+        // Every part (hidden ones too), each one STEP product with its metadata.
+        occt_ffi::export_parts_to_step(&self.step_parts(|_, _| true), path)
+    }
+}
+
+impl OcctKernel {
+    /// Evaluates every feature in order (cheap for what did not change, see [`memo`]).
+    fn replay_features(
+        &mut self,
+        features: &mut [FeatureNode],
+        preview_feature: Option<&FeatureNode>,
+        rollback_before: Option<FeatureId>,
+        overrides: &PartOverrides,
+        variables: &[inventia_math::StudioVariable],
+    ) -> Result<KernelRebuildOutput, KernelError> {
         let t_start = Instant::now();
         let mut sketch_solve_ms = 0.0;
         let mut boolean_solid_ms = 0.0;
@@ -528,10 +583,9 @@ impl CadKernel for OcctKernel {
         let update_planar_face_origin = |frame: &mut PlaneFrame3, bodies: &[(PartId, String, [f32; 4], OcctShape)], source_face_id: Option<FaceId>| {
             if let Some(target_fid) = source_face_id {
                 for (pid, _, _, shape) in bodies {
-                    if let Ok(mut mesh) = shape.tessellate(0.2, 0.5) {
-                        solid_ops::stamp_part_id_on_mesh(&mut mesh, *pid);
+                    if let Ok(mesh) = shape.tessellate_shared(0.2, 0.5) {
                         for f in &mesh.faces {
-                            if f.face_id == target_fid
+                            if solid_ops::stamped_face_id(f.face_id, *pid) == target_fid
                                 && let FaceSurfaceKind::Plane { origin, normal: _ } = f.kind {
                                     let proj = (origin - frame.origin).dot(frame.normal);
                                     frame.origin += frame.normal * proj;
@@ -544,9 +598,8 @@ impl CadKernel for OcctKernel {
 
             let mut best_drift = f64::MAX;
             let mut best_proj = 0.0;
-            for (pid, _, _, shape) in bodies {
-                if let Ok(mut mesh) = shape.tessellate(0.2, 0.5) {
-                    solid_ops::stamp_part_id_on_mesh(&mut mesh, *pid);
+            for (_, _, _, shape) in bodies {
+                if let Ok(mesh) = shape.tessellate_shared(0.2, 0.5) {
                     for f in &mesh.faces {
                         if let FaceSurfaceKind::Plane { origin, normal } = f.kind
                             && normal.dot(frame.normal) > 0.99
@@ -574,7 +627,7 @@ impl CadKernel for OcctKernel {
         let mut bodies: Vec<(PartId, String, [f32; 4], OcctShape)> = Vec::new();
         // STEP solids, already stamped with their part id (shared with the global STEP cache).
         let mut pre_computed_step_parts: HashMap<PartId, (SharedMesh, PartMassProps)> = HashMap::new();
-        let mut next_part_id: PartId = 1;
+        let mut part_ids = std::mem::take(&mut self.part_ids);
         // Part metadata assigned by custom scripts to the parts they created.
         let mut script_part_meta: HashMap<PartId, script_ops::ScriptPartMeta> = HashMap::new();
         let mut rolled_back = false;
@@ -595,6 +648,7 @@ impl CadKernel for OcctKernel {
 
             let node = &mut features[idx];
             let t_feat = Instant::now();
+            part_ids.begin(node_id);
             match node {
                 FeatureNode::Plane(plane) => {
                     if !rolled_back {
@@ -700,7 +754,10 @@ impl CadKernel for OcctKernel {
                                 inventia_math::solve_sketch_constraints(&mut sketch.points, &mut sketch.curves, &sketch.constraints, 80);
                             }
                         }
-                        sketch.recompute_loops();
+                        // Loops and regions of an unchanged sketch are still right.
+                        if self.solved_sketches.get(&sketch.id) != Some(&*sketch) {
+                            sketch.recompute_loops();
+                        }
 
                         // 5. Planar Face Imprinting (when sketch.imprint_face() is enabled)
                         if sketch.imprint_face()
@@ -794,7 +851,6 @@ impl CadKernel for OcctKernel {
                                 ext.offset_mm = v;
                             }
                     let backup_bodies = bodies.clone();
-                    let backup_part_id = next_part_id;
                     let res = (|| -> Result<(), KernelError> {
                         let tools = solid_ops::build_extrude_tool_shapes(ext, &sketch_cache, &bodies)?;
                         for tool in tools {
@@ -805,7 +861,7 @@ impl CadKernel for OcctKernel {
                                 &ext.target_parts,
                                 ext.merge_all,
                                 &is_hidden,
-                                &mut next_part_id,
+                                &mut part_ids,
                             )?;
                         }
                         Ok(())
@@ -825,14 +881,12 @@ impl CadKernel for OcctKernel {
                         }
                         Err(e) => {
                             bodies = backup_bodies;
-                            next_part_id = backup_part_id;
                             feature_errors.push((node_id, node_name.clone(), e));
                         }
                     }
                 }
                 FeatureNode::Revolve(rev) => {
                     let backup_bodies = bodies.clone();
-                    let backup_part_id = next_part_id;
                     let res = (|| -> Result<(), KernelError> {
                         let tools = solid_ops::build_multi_sketch_revolve_shapes(rev, &sketch_cache)?;
                         for tool in tools {
@@ -843,7 +897,7 @@ impl CadKernel for OcctKernel {
                                 &rev.target_parts,
                                 rev.merge_all,
                                 &is_hidden,
-                                &mut next_part_id,
+                                &mut part_ids,
                             )?;
                         }
                         Ok(())
@@ -863,7 +917,6 @@ impl CadKernel for OcctKernel {
                         }
                         Err(e) => {
                             bodies = backup_bodies;
-                            next_part_id = backup_part_id;
                             feature_errors.push((node_id, node_name.clone(), e));
                         }
                     }
@@ -904,22 +957,19 @@ impl CadKernel for OcctKernel {
                 }
                 FeatureNode::Mirror(mirror) => {
                     let backup_bodies = bodies.clone();
-                    let backup_part_id = next_part_id;
-                    match solid_ops::apply_mirror_feature(&mut bodies, mirror, &plane_frames, &mut next_part_id) {
+                    match solid_ops::apply_mirror_feature(&mut bodies, mirror, &plane_frames, &mut part_ids) {
                         Ok(()) => {
                             boolean_solid_ms += t_feat.elapsed().as_secs_f64() * 1000.0;
                         }
                         Err(e) => {
                             bodies = backup_bodies;
-                            next_part_id = backup_part_id;
                             feature_errors.push((node_id, node_name.clone(), e));
                         }
                     }
                 }
                 FeatureNode::Boolean(bool_data) => {
                     let backup_bodies = bodies.clone();
-                    let backup_part_id = next_part_id;
-                    match solid_ops::apply_boolean_feature(&mut bodies, bool_data, &mut next_part_id) {
+                    match solid_ops::apply_boolean_feature(&mut bodies, bool_data, &mut part_ids) {
                         Ok(()) => {
                             for pid in &bool_data.targets {
                                 pre_computed_step_parts.remove(pid);
@@ -931,14 +981,12 @@ impl CadKernel for OcctKernel {
                         }
                         Err(e) => {
                             bodies = backup_bodies;
-                            next_part_id = backup_part_id;
                             feature_errors.push((node_id, node_name.clone(), e));
                         }
                     }
                 }
                 FeatureNode::Sweep(sweep) => {
                     let backup_bodies = bodies.clone();
-                    let backup_part_id = next_part_id;
                     let res = (|| -> Result<(), KernelError> {
                         let tools = solid_ops::build_sweep_tool_shapes(sweep, &sketch_cache, &bodies)?;
                         for tool in tools {
@@ -949,7 +997,7 @@ impl CadKernel for OcctKernel {
                                 &sweep.target_parts,
                                 sweep.merge_all,
                                 &is_hidden,
-                                &mut next_part_id,
+                                &mut part_ids,
                             )?;
                         }
                         Ok(())
@@ -969,7 +1017,6 @@ impl CadKernel for OcctKernel {
                         }
                         Err(e) => {
                             bodies = backup_bodies;
-                            next_part_id = backup_part_id;
                             feature_errors.push((node_id, node_name.clone(), e));
                         }
                     }
@@ -989,8 +1036,7 @@ impl CadKernel for OcctKernel {
                     let mut cache_lock = global_step_cache().lock().unwrap_or_else(|p| p.into_inner());
                     if let Some(cached) = cache_lock.get_mut(&cache_key) {
                         for s in cached.iter_mut() {
-                            let part_id = next_part_id;
-                            next_part_id += 1;
+                            let part_id = part_ids.next();
                             bodies.push((part_id, s.name.clone(), s.color_rgba, s.shape.clone()));
                             let stamped = if s.stamped.0 == part_id {
                                 s.stamped.1.clone()
@@ -1015,8 +1061,7 @@ impl CadKernel for OcctKernel {
                             .map(|s| s.to_string_lossy().into_owned())
                             .unwrap_or_else(|| "Part".to_string());
                         for (i, shape) in solids.into_iter().enumerate() {
-                            let part_id = next_part_id;
-                            next_part_id += 1;
+                            let part_id = part_ids.next();
                             let color_rgba = solid_ops::PART_COLORS[((part_id - 1) as usize) % solid_ops::PART_COLORS.len()];
                             let name = if i == 0 {
                                 base_stem.clone()
@@ -1055,14 +1100,13 @@ impl CadKernel for OcctKernel {
                 }
                 FeatureNode::CustomScript(fs) => {
                     let backup_bodies = bodies.clone();
-                    let backup_part_id = next_part_id;
                     let res: Result<(), KernelError> = (|| {
-                        let tools = solid_ops::build_custom_script_bodies(fs, &plane_frames)?;
+                        let tools = script_bodies(&mut self.script_runs, fs, &plane_frames)?;
                         for tool in tools {
                             // Script metadata names/colors the parts this feature creates; tools
                             // merged into or cut from existing parts leave those parts unchanged.
                             let all_new = fs.mode == ExtrudeMode::New || (fs.mode == ExtrudeMode::Add && bodies.is_empty());
-                            let first_new = next_part_id;
+                            let already = part_ids.made().len();
                             solid_ops::apply_solid_feature(
                                 &mut bodies,
                                 tool.shape,
@@ -1070,11 +1114,11 @@ impl CadKernel for OcctKernel {
                                 &fs.target_parts,
                                 fs.merge_all,
                                 &is_hidden,
-                                &mut next_part_id,
+                                &mut part_ids,
                             )?;
                             if all_new {
                                 let mut k = 0;
-                                for body in bodies.iter_mut().filter(|b| b.0 >= first_new) {
+                                for body in bodies.iter_mut().filter(|b| part_ids.made()[already..].contains(&b.0)) {
                                     k += 1;
                                     if let Some(n) = &tool.meta.name {
                                         body.1 = if k == 1 { n.clone() } else { format!("{n} ({k})") };
@@ -1103,8 +1147,7 @@ impl CadKernel for OcctKernel {
                         }
                         Err(e) => {
                             bodies = backup_bodies;
-                            next_part_id = backup_part_id;
-                            script_part_meta.retain(|pid, _| *pid < backup_part_id);
+                            script_part_meta.retain(|pid, _| !part_ids.made().contains(pid));
                             feature_errors.push((node_id, node_name.clone(), e));
                         }
                     }
@@ -1115,6 +1158,10 @@ impl CadKernel for OcctKernel {
                 duration_ms: t_feat.elapsed().as_secs_f64() * 1000.0,
             });
         }
+
+        self.part_ids = part_ids;
+        self.script_runs.retain(|id, _| features.iter().any(|f| f.id() == *id));
+        self.solved_sketches = features.iter().filter_map(|f| if let FeatureNode::Sketch(s) = f { Some((s.id, s.clone())) } else { None }).collect();
 
         if bodies.is_empty() && !feature_errors.is_empty() {
             // Nothing was built at all: report the first failure, and drop the previous rebuild's
@@ -1135,6 +1182,9 @@ impl CadKernel for OcctKernel {
         let mut combined_bounds = Aabb3::EMPTY;
         let mut new_cached_bodies = Vec::with_capacity(bodies.len());
 
+        let detail = if !use_adaptive { 0 } else if bodies.len() > 20 { 2 } else { 1 };
+        let part_meshes = std::mem::take(&mut self.part_meshes);
+
         for (part_id, name, default_color, shape) in &bodies {
             let visible = *overrides.visibility.get(part_id).unwrap_or(&true);
             let color_rgba = *overrides.colors.get(part_id).unwrap_or(default_color);
@@ -1146,6 +1196,8 @@ impl CadKernel for OcctKernel {
             let transparent = script_meta.and_then(|m| m.transparent).unwrap_or(false);
             let (mesh, mass_props) = if let Some((cached_mesh, cached_props)) = pre_computed_step_parts.remove(part_id) {
                 (cached_mesh, cached_props)
+            } else if let Some(known) = part_meshes.get(&(shape.tag(), *part_id, detail)) {
+                known.clone()
             } else {
                 let mass_props = shape.compute_mass_props().unwrap_or_default();
                 let mut mesh = if use_adaptive {
@@ -1156,6 +1208,8 @@ impl CadKernel for OcctKernel {
                 solid_ops::stamp_part_id_on_mesh(&mut mesh, *part_id);
                 (SharedMesh::new(mesh), mass_props)
             };
+
+            self.part_meshes.insert((shape.tag(), *part_id, detail), (mesh.clone(), mass_props));
 
             // `combined_scene` is bounds-only: the merged all-parts mesh was never sent to
             // clients (they draw per-part meshes), so it is no longer built.
@@ -1216,23 +1270,24 @@ impl CadKernel for OcctKernel {
                 .collect(),
         })
     }
+}
 
-    fn update_preview(&mut self, preview_feature: Option<&FeatureNode>) -> (Option<BRepSceneMesh>, bool) {
-        preview::evaluate_preview_feature(
-            &self.cached_bodies,
-            &self.cached_sketches,
-            &self.cached_plane_frames,
-            preview_feature,
-        )
+/// Bodies of a script feature; the script runs again only when it, its parameters or its plane
+/// changed.
+fn script_bodies(
+    runs: &mut HashMap<FeatureId, (inventia_protocol::CustomScriptData, PlaneFrame3, Vec<script_ops::ScriptBody>)>,
+    fs: &inventia_protocol::CustomScriptData,
+    plane_frames: &HashMap<FeatureId, PlaneFrame3>,
+) -> Result<Vec<script_ops::ScriptBody>, KernelError> {
+    let frame = solid_ops::script_frame(fs, plane_frames);
+    if let Some((of, at, bodies)) = runs.get(&fs.id)
+        && (&of.script_py, &of.param_values, at) == (&fs.script_py, &fs.param_values, &frame)
+    {
+        return Ok(bodies.clone());
     }
-
-    fn export_step(&self, path: &Path) -> Result<(), KernelError> {
-        if self.cached_bodies.is_empty() {
-            return Err(KernelError::EmptyScene);
-        }
-        // Every part (hidden ones too), each one STEP product with its metadata.
-        occt_ffi::export_parts_to_step(&self.step_parts(|_, _| true), path)
-    }
+    let bodies = script_ops::build_bodies(fs, frame)?;
+    runs.insert(fs.id, (fs.clone(), frame, bodies.clone()));
+    Ok(bodies)
 }
 
 #[cfg(test)]

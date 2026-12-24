@@ -19,6 +19,8 @@
 struct SubName {
     uint64_t key;
     uint32_t age;
+    /// The creating feature (all 64 bits: `age` is not unique across sessions); 0 = unknown.
+    uint64_t maker = 0;
 };
 
 inline bool sub_name_older(const SubName& a, const SubName& b) {

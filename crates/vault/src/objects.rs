@@ -127,5 +127,6 @@ pub(crate) fn tab_meta(tab: &SavedStudioTab) -> SavedStudioTab {
         part_names: tab.part_names.clone(),
         datum_display: tab.datum_display.clone(),
         hidden_connectors: tab.hidden_connectors.clone(),
+        part_ids: tab.part_ids.clone(),
     }
 }

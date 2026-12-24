@@ -3,7 +3,7 @@
 Headless parametric CAD engine, local node daemon, self-hosted collaboration hub and web gateway, shipped as one binary (`src/main.rs`) plus a library (`src/lib.rs`). Every module is `#![forbid(unsafe_code)]`.
 
 ## Parts
-- **[Part 1: Engine](./docs/engine/README.md)**: `lib.rs` (`ServerEngine`, `StudioTab`, `CollabHub`), `assembly.rs`, `datum_display.rs`, `drawing.rs`, `simulation.rs`, `mesh_ledger.rs`, `bench.rs`, `scale_fixture.rs`, `examples/scale_bench.rs`.
+- **[Part 1: Engine](./docs/engine/README.md)**: `lib.rs` (`ServerEngine`, `StudioTab`, `CollabHub`), `assembly.rs`, `datum_display.rs`, `drawing.rs`, `inspect.rs`, `simulation.rs`, `mesh_ledger.rs`, `bench.rs`, `scale_fixture.rs`, `examples/scale_bench.rs`.
 - **[Part 2: Node](./docs/node/README.md)**: `main.rs`, `config.rs`, `node.rs`, `remote_clients.rs` (hub sign-in of remote clients, shared with the gateway), `session.rs`, `sync.rs`, `xref.rs`, `util.rs`.
 - **[Part 3: Hub](./src/hub/README.md)**: `hub/mod.rs`, `hub/handlers.rs`, `hub/avatar.rs`, `hub/throttle.rs`, `hub/notices.rs`, `hub/admin.rs` (`inventia-server admin` tools and shell).
 - **[Part 4: Web gateway](./docs/gateway/README.md)**: `gateway.rs` (WebSocket front-end for browser tabs, one account node per hub account).

@@ -14,7 +14,7 @@ pub const DEFAULT_SERVER_ADDR: &str = "127.0.0.1:7878";
 /// Version of the client <-> node wire contract (`ClientRequest` / `ServerResponse`). Sent in
 /// `ServerResponse::Pong`; a client must refuse a node with a different value (bincode enums
 /// are positional: a mismatched build silently mis-decodes). Bump on ANY wire change.
-pub const WIRE_PROTOCOL_VERSION: u32 = 21;
+pub const WIRE_PROTOCOL_VERSION: u32 = 22;
 /// Largest frame payload any reader accepts (1 GiB). Checked on write and on read.
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024 * 1024;
 /// Largest frame payload accepted from a peer that has not authenticated yet (hub connections
@@ -109,8 +109,9 @@ pub enum ClientRequest {
     SetPreviewFeature {
         feature: Option<FeatureNode>,
     },
+    /// Shows / hides planes and sketches of the active tab. Display only: nothing is rebuilt.
     SetFeatureVisibility {
-        feature_id: FeatureId,
+        feature_ids: Vec<FeatureId>,
         visible: bool,
     },
     /// Shows / hides every part in `part_ids` of the active tab as ONE undo step / one
@@ -128,6 +129,18 @@ pub enum ClientRequest {
     },
     Undo,
     Redo,
+    /// Joins every undo step of the active tab above `depth` (`DocumentSnapshot::undo_depth`
+    /// before a group of edits) into one step.
+    JoinUndoSteps {
+        depth: u32,
+    },
+    /// Measures bodies of the active tab against each other: parts of a Part Studio, instances
+    /// of an Assembly (empty = every visible one). Answered with `BodiesInspected`.
+    InspectBodies {
+        ids: Vec<u64>,
+        /// Also list pairs that are apart, up to this distance. Negative = only overlaps.
+        clearance_mm: f64,
+    },
     ReorderFeature {
         feature_id: FeatureId,
         new_index: usize,
@@ -444,6 +457,19 @@ pub struct PartAppearance {
 /// `(instance_id, translation_mm, rotation_deg)` of one assembly instance.
 pub type InstancePose = (u64, [f64; 3], [f64; 3]);
 
+/// Two bodies of an [`ClientRequest::InspectBodies`] answer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BodyPair {
+    pub a: u64,
+    pub b: u64,
+    /// Smallest distance; 0 = touching or overlapping.
+    pub distance_mm: f64,
+    /// Closest point on each; the middle of the common volume when they overlap.
+    pub at_mm: [[f64; 3]; 2],
+    /// Common volume; 0 = they do not overlap.
+    pub overlap_mm3: f64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ServerResponse {
     Pong {
@@ -457,6 +483,12 @@ pub enum ServerResponse {
         preview_mesh: Option<BRepSceneMesh>,
         preview_is_cut: bool,
         eval_ms: f64,
+    },
+    /// Answer to `ClientRequest::InspectBodies`: the pairs that overlap or are close enough.
+    BodiesInspected {
+        pairs: Vec<BodyPair>,
+        /// Bodies that could not be measured (linked or configured instances), by name.
+        skipped: Vec<String>,
     },
     StepExported {
         path: String,

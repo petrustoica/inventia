@@ -102,7 +102,6 @@ pub fn orbit_camera(ui_state: &mut ClientUiState, camera: &mut OrbitCamera, curs
     let nav = &mut ui_state.orbit_nav;
     nav.last_cursor = Some(cursor_px);
     nav.last_step = Some(Instant::now());
-    ui_state.overlay_dirty = true;
 }
 
 /// Wheel zoom toward the model point under the cursor (or the target-depth plane).

@@ -17,7 +17,7 @@ Usage: inventia-mcp [--node <host:port>] [--allow-edits] [--allow-scripts] [--ex
   --allow-edits        Enable tools that change documents. Off by default.
   --allow-scripts      Let the agent run Python code it writes (add_script). Scripts are not
                        sandboxed: they can read and change your files. Off by default.
-  --export-dir <dir>   Enable export_step; files are written only inside <dir>. Off by default.
+  --export-dir <dir>   Enable export; files are written only inside <dir>. Off by default.
   --help               Print this text.
 ";
 

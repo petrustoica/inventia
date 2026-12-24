@@ -8,6 +8,7 @@ use inventia_protocol::{
 };
 
 use crate::KernelError;
+use crate::memo::PartIds;
 use crate::occt_ffi::{OcctShape, ProfileNaming};
 use crate::sketch_loops::{build_exact_wire_for_regions, profile_segment_tags};
 
@@ -17,6 +18,11 @@ pub const PART_COLORS: [[f32; 4]; 4] = [
     [0.62, 0.80, 0.74, 1.0], // Sage Teal
     [0.84, 0.79, 0.58, 1.0], // Slate Gold
 ];
+
+/// Face id of a tessellated face once its part has the id `part_id`.
+pub fn stamped_face_id(face_id: u32, part_id: PartId) -> u32 {
+    part_id * 10_000 + face_id % 10_000
+}
 
 pub fn stamp_part_id_on_mesh(mesh: &mut inventia_protocol::BRepSceneMesh, part_id: PartId) {
     let base = part_id * 10_000;
@@ -292,11 +298,10 @@ fn group_selected_regions(
 pub fn push_new_parts(
     bodies: &mut Vec<(PartId, String, [f32; 4], OcctShape)>,
     solids: Vec<OcctShape>,
-    next_part_id: &mut PartId,
+    part_ids: &mut PartIds,
 ) {
     for solid in solids {
-        let part_id = *next_part_id;
-        *next_part_id += 1;
+        let part_id = part_ids.next();
         let name = format!("Part {part_id}");
         let color = PART_COLORS[(part_id as usize - 1) % PART_COLORS.len()];
         bodies.push((part_id, name, color, solid));
@@ -634,19 +639,19 @@ pub fn apply_solid_feature(
     target_parts: &[PartId],
     merge_all: bool,
     hidden: &dyn Fn(PartId) -> bool,
-    next_part_id: &mut PartId,
+    part_ids: &mut PartIds,
 ) -> Result<(), KernelError> {
     match mode {
         ExtrudeMode::New => {
             let tool_solids = tool_shape.explode_solids()?;
             let solids = if tool_solids.is_empty() { vec![tool_shape] } else { tool_solids };
-            push_new_parts(bodies, solids, next_part_id);
+            push_new_parts(bodies, solids, part_ids);
         }
         ExtrudeMode::Add => {
             if bodies.is_empty() {
                 let tool_solids = tool_shape.explode_solids()?;
                 let solids = if tool_solids.is_empty() { vec![tool_shape] } else { tool_solids };
-                push_new_parts(bodies, solids, next_part_id);
+                push_new_parts(bodies, solids, part_ids);
                 return Ok(());
             }
 
@@ -665,8 +670,7 @@ pub fn apply_solid_feature(
                     .collect();
 
                 if touching_part_ids.is_empty() {
-                    let part_id = *next_part_id;
-                    *next_part_id += 1;
+                    let part_id = part_ids.next();
                     let name = format!("Part {part_id}");
                     let color = PART_COLORS[(part_id as usize - 1) % PART_COLORS.len()];
                     bodies.push((part_id, name, color, t_solid));
@@ -692,8 +696,7 @@ pub fn apply_solid_feature(
                     if hidden(primary_id) {
                         // Every touching body is hidden: the merged result is a new, visible part.
                         let p_idx = bodies.iter().position(|b| b.0 == primary_id).unwrap();
-                        let new_id = *next_part_id;
-                        *next_part_id += 1;
+                        let new_id = part_ids.next();
                         bodies[p_idx].0 = new_id;
                         for id in candidate_ids.iter_mut().filter(|id| **id == primary_id) {
                             *id = new_id;
@@ -707,7 +710,7 @@ pub fn apply_solid_feature(
                         bodies[p_idx].3 = fused;
                     } else {
                         bodies[p_idx].3 = exploded[0].clone();
-                        push_new_parts(bodies, exploded.into_iter().skip(1).collect(), next_part_id);
+                        push_new_parts(bodies, exploded.into_iter().skip(1).collect(), part_ids);
                     }
                 }
             }
@@ -726,7 +729,7 @@ pub fn apply_solid_feature(
                     bodies.remove(idx);
                 } else {
                     bodies[idx].3 = pieces[0].clone();
-                    push_new_parts(bodies, pieces.into_iter().skip(1).collect(), next_part_id);
+                    push_new_parts(bodies, pieces.into_iter().skip(1).collect(), part_ids);
                 }
             }
         }
@@ -789,7 +792,7 @@ pub fn apply_mirror_feature(
     bodies: &mut Vec<(PartId, String, [f32; 4], OcctShape)>,
     mirror: &MirrorData,
     plane_frames: &HashMap<FeatureId, PlaneFrame3>,
-    next_part_id: &mut PartId,
+    part_ids: &mut PartIds,
 ) -> Result<(), KernelError> {
     let frame = match &mirror.mirror_plane {
         SketchPlaneRef::Datum(d) => PlaneFrame3::from_datum(*d),
@@ -816,8 +819,7 @@ pub fn apply_mirror_feature(
             } else {
                 bodies[idx].3 = exploded[0].clone();
                 for extra in exploded.into_iter().skip(1) {
-                    let new_id = *next_part_id;
-                    *next_part_id += 1;
+                    let new_id = part_ids.next();
                     let new_name = format!("Part {new_id}");
                     let new_color = PART_COLORS[(new_id as usize - 1) % PART_COLORS.len()];
                     bodies.push((new_id, new_name, new_color, extra));
@@ -826,7 +828,7 @@ pub fn apply_mirror_feature(
         } else {
             let exploded = mirrored_shape.explode_solids()?;
             let pieces = if exploded.is_empty() { vec![mirrored_shape] } else { exploded };
-            push_new_parts(bodies, pieces, next_part_id);
+            push_new_parts(bodies, pieces, part_ids);
         }
     }
     Ok(())
@@ -835,7 +837,7 @@ pub fn apply_mirror_feature(
 pub fn apply_boolean_feature(
     bodies: &mut Vec<(PartId, String, [f32; 4], OcctShape)>,
     bool_data: &BooleanData,
-    next_part_id: &mut PartId,
+    part_ids: &mut PartIds,
 ) -> Result<(), KernelError> {
     match bool_data.op {
         BooleanOp::Union => {
@@ -872,7 +874,7 @@ pub fn apply_boolean_feature(
                     bodies[p_idx].3 = fused;
                 } else {
                     bodies[p_idx].3 = exploded[0].clone();
-                    push_new_parts(bodies, exploded.into_iter().skip(1).collect(), next_part_id);
+                    push_new_parts(bodies, exploded.into_iter().skip(1).collect(), part_ids);
                 }
             }
         }
@@ -898,7 +900,7 @@ pub fn apply_boolean_feature(
                     bodies.remove(idx);
                 } else {
                     bodies[idx].3 = pieces[0].clone();
-                    push_new_parts(bodies, pieces.into_iter().skip(1).collect(), next_part_id);
+                    push_new_parts(bodies, pieces.into_iter().skip(1).collect(), part_ids);
                 }
             }
 
@@ -993,15 +995,16 @@ pub fn build_custom_script_bodies(
     fs: &CustomScriptData,
     plane_frames: &HashMap<FeatureId, PlaneFrame3>,
 ) -> Result<Vec<crate::script_ops::ScriptBody>, KernelError> {
-    let frame = match &fs.plane {
-        SketchPlaneRef::Datum(d) => PlaneFrame3::from_datum(*d),
-        SketchPlaneRef::CustomPlane { plane_id, frame } => {
-            plane_frames.get(plane_id).copied().unwrap_or(*frame)
-        }
-        SketchPlaneRef::PlanarFace { frame, .. } => *frame,
-    };
-
     // Script runtime v2 (inventia_fs op-list) is the only path: no
     // built-in templates, no v1 output, no placeholder geometry.
-    crate::script_ops::build_bodies(fs, frame)
+    crate::script_ops::build_bodies(fs, script_frame(fs, plane_frames))
+}
+
+/// The plane a script draws on.
+pub fn script_frame(fs: &CustomScriptData, plane_frames: &HashMap<FeatureId, PlaneFrame3>) -> PlaneFrame3 {
+    match &fs.plane {
+        SketchPlaneRef::Datum(d) => PlaneFrame3::from_datum(*d),
+        SketchPlaneRef::CustomPlane { plane_id, frame } => plane_frames.get(plane_id).copied().unwrap_or(*frame),
+        SketchPlaneRef::PlanarFace { frame, .. } => *frame,
+    }
 }

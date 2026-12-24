@@ -51,6 +51,8 @@ use crate::{ServerConfig, ServerEngine, util};
 
 type SessionRef = Arc<Mutex<DocSession>>;
 
+/// Closed documents whose computed geometry is kept.
+const WARM_DOCUMENTS: usize = 3;
 const PRESENCE_INTERVAL: Duration = Duration::from_millis(50);
 const PRESENCE_EXPIRY_MS: i64 = 30_000;
 /// Certificate pins of self-signed hubs (TOFU), in the node data directory.
@@ -89,6 +91,9 @@ pub struct Node {
     pub sync: Arc<SyncManager>,
     pub node_id: String,
     sessions: Mutex<HashMap<SessionKey, SessionRef>>,
+    /// Computed geometry of the documents closed last (newest at the end), so that opening one
+    /// again does not compute it again.
+    warm: Mutex<Vec<(String, crate::Kernels)>>,
     conns: Mutex<HashMap<u64, ConnEntry>>,
     next_client_id: AtomicU64,
     events: Mutex<Option<mpsc::Sender<NodeEvent>>>,
@@ -294,6 +299,7 @@ impl Node {
             sync,
             node_id,
             sessions: Mutex::new(HashMap::new()),
+            warm: Mutex::new(Vec::new()),
             conns: Mutex::new(HashMap::new()),
             next_client_id: AtomicU64::new(1),
             events: Mutex::new(None),
@@ -417,6 +423,7 @@ fn is_mutating(req: &ClientRequest) -> bool {
             | ClientRequest::ExportSelectedStep { .. }
             | ClientRequest::ExportFaceDxf { .. }
             | ClientRequest::ExportDrawing { .. }
+            | ClientRequest::InspectBodies { .. }
             | ClientRequest::RequestPeersList
             | ClientRequest::SpectatePeer { .. }
             | ClientRequest::SendViewportState { .. }
@@ -1217,6 +1224,7 @@ impl Node {
             self.sync.send_presence(&remote_id, &key.doc_id, self.left_presence(conn, branch.as_deref()));
         }
         if remaining == 0 {
+            let mut closed = None;
             let mut reg = lock(&self.sessions);
             if let Some(x) = reg.get(&key)
                 && Arc::ptr_eq(x, &sess)
@@ -1224,12 +1232,38 @@ impl Node {
                 && s.clients.client_count() == 0
             {
                 drop(s);
-                reg.remove(&key);
+                closed = reg.remove(&key);
             }
             let still_open = reg.keys().any(|k| k.doc_id == key.doc_id);
             drop(reg);
+            drop(sess);
+            if let Some(s) = closed {
+                self.keep_warm(&key.doc_id, s);
+            }
             self.sync.doc_closed(&key.doc_id, branch.as_deref(), still_open);
         }
+    }
+
+    /// Keeps what a closed session computed, unless somebody still holds the session.
+    fn keep_warm(&self, doc_id: &str, session: SessionRef) {
+        let Ok(session) = Arc::try_unwrap(session) else { return };
+        let kernels = session.into_inner().unwrap_or_else(|e| e.into_inner()).engine.take_kernels();
+        let mut warm = lock(&self.warm);
+        let mut old: Vec<_> = warm.extract_if(.., |(id, _)| id == doc_id).collect();
+        warm.push((doc_id.to_string(), kernels));
+        if warm.len() > WARM_DOCUMENTS {
+            old.push(warm.remove(0));
+        }
+        // Freeing the shapes of a large document takes a while: not under the lock.
+        drop(warm);
+        drop(old);
+    }
+
+    /// What the document's last session computed (nothing when it was not open recently).
+    pub(crate) fn take_warm(&self, doc_id: &str) -> crate::Kernels {
+        let mut warm = lock(&self.warm);
+        let at = warm.iter().position(|(id, _)| id == doc_id);
+        at.map(|i| warm.remove(i).1).unwrap_or_default()
     }
 
     fn left_presence(&self, conn: &Conn, branch: Option<&str>) -> PresenceInfo {
@@ -1259,11 +1293,12 @@ impl Node {
             .filter(|(_, s)| s.try_lock().map(|s| s.clients.client_count() == 0).unwrap_or(false))
             .map(|(k, _)| k.clone())
             .collect();
-        for k in empty {
-            reg.remove(&k);
-        }
+        let closed: Vec<_> = empty.into_iter().filter_map(|k| reg.remove(&k).map(|s| (k.doc_id, s))).collect();
         let all: Vec<SessionRef> = reg.values().cloned().collect();
         drop(reg);
+        for (doc_id, s) in closed {
+            self.keep_warm(&doc_id, s);
+        }
         let now = util::now_ms();
         for s in all {
             let mut s = lock(&s);

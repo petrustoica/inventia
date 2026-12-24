@@ -275,6 +275,7 @@ fn empty_tab(id: StudioTabId, meta: &TabMetaItem) -> SavedStudioTab {
         part_names: Vec::new(),
         datum_display: meta.datum_display.clone(),
         hidden_connectors: meta.hidden_connectors.clone(),
+        part_ids: Vec::new(),
     }
 }
 
@@ -300,6 +301,10 @@ fn merge_tab(ctx: &mut Ctx<'_>, b: Option<&SavedStudioTab>, t: &SavedStudioTab, 
     let tab_name = meta.name.clone();
     let prefix = |s: &str| format!("{tab_name} / {s}");
     let mut out = empty_tab(tab_id, &meta);
+    // Bookkeeping, never a conflict: the target's ids stay, the source adds those of its own new
+    // features. An id both sides gave out is settled on load (`PartIds::from_entries`).
+    out.part_ids = t.part_ids.clone();
+    out.part_ids.extend(s.part_ids.iter().filter(|e| !t.part_ids.iter().any(|x| (x.feature_id, x.index) == (e.feature_id, e.index))));
 
     let empty: Vec<FeatureNode> = Vec::new();
     let bf = b.map_or(&empty[..], |b| &b.features[..]);

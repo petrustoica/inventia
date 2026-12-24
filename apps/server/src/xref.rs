@@ -204,7 +204,7 @@ impl Resolver {
             return Err(format!("\"{}\" contains a Python script that is not trusted on this computer; open that document to review it", tab.name));
         }
         let mut volatile = false;
-        let mut parts = evaluate_part_studio(&tab.features, &tab.variables, overrides, |d: &DerivedData| {
+        let mut parts = evaluate_part_studio(&tab.features, &tab.part_ids, &tab.variables, overrides, |d: &DerivedData| {
             let nested = match &d.external_doc_path {
                 None => ExternalDocRef { doc_id: doc_id.to_string(), commit: commit.to_string(), follow_branch: None },
                 Some(p) => match ExternalDocRef::parse(p) {
@@ -406,6 +406,7 @@ pub fn refs_in_request(req: &ClientRequest) -> Vec<ExternalDocRef> {
 /// `ids::derived_part_id`). Nested errors are logged and skipped.
 pub fn evaluate_part_studio(
     features: &[FeatureNode],
+    part_ids: &[inventia_protocol::PartIdEntry],
     variables: &[inventia_math::StudioVariable],
     overrides: &[(String, f64)],
     mut derived: impl FnMut(&DerivedData) -> Result<Vec<PartBody>, String>,
@@ -417,6 +418,7 @@ pub fn evaluate_part_studio(
 
     let mut feats = features.to_vec();
     let mut temp_kernel = OcctKernel::new(0.15, 0.25);
+    temp_kernel.part_ids = inventia_kernel::PartIds::from_entries(part_ids);
     let snap = temp_kernel.rebuild_with_variables(&mut feats, None, &variables);
     let mut parts = snap.parts;
     for f in features {

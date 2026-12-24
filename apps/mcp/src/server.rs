@@ -87,7 +87,7 @@ impl McpServer {
                     let data = base64::engine::general_purpose::STANDARD.encode(png);
                     content.push(json!({ "type": "image", "data": data, "mimeType": "image/png" }));
                 }
-                json!({ "content": content, "structuredContent": out.json, "isError": false })
+                json!({ "content": content, "isError": false })
             }
             Err(message) => json!({ "content": [{ "type": "text", "text": message }], "isError": true }),
         })

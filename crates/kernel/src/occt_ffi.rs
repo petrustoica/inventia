@@ -12,6 +12,7 @@ use inventia_protocol::{
 };
 
 use crate::KernelError;
+use crate::memo::{self, Key, Op};
 
 #[repr(C)]
 struct OcctShapeHandle {
@@ -110,6 +111,7 @@ struct OcctFaceInfoC {
     param0: [f64; 3],
     param1: [f64; 3],
     radius_mm: f64,
+    maker: u64,
 }
 
 #[repr(C)]
@@ -123,6 +125,7 @@ struct OcctMeshBufferC {
     faces: *mut OcctFaceInfoC,
     num_faces: usize,
     edge_ids: *mut u32,
+    edge_makers: *mut u64,
     edge_offsets: *mut u32,
     edge_points_xyz: *mut f32,
     num_edges: usize,
@@ -192,6 +195,10 @@ unsafe extern "C" {
     ) -> c_int;
 
     fn occt_free_shape_array(arr: *mut *mut OcctShapeHandle, count: usize);
+
+    fn occt_shape_distance(
+        a: *const OcctShapeHandle, b: *const OcctShapeHandle, out: *mut f64, out_error: *mut *mut c_char,
+    ) -> c_int;
 
     fn occt_shapes_intersect_or_touch(
         a: *const OcctShapeHandle, b: *const OcctShapeHandle,
@@ -364,12 +371,29 @@ impl ProfileNaming<'_> {
     }
 }
 
+fn wire_key(k: Key, wire: &crate::sketch_loops::ExactClassifiedWire, naming: ProfileNaming<'_>) -> Key {
+    segs_key(k, &wire.segs)
+        .list(wire.wire_seg_offsets.iter().map(|&o| u64::from(o)))
+        .list(wire.parent_loop.iter().map(|&p| p as u64))
+        .int(naming.feature_id)
+        .list(naming.seg_tags.iter().copied())
+}
+
+fn segs_key(k: Key, segs: &[OcctWireSegC]) -> Key {
+    segs.iter().fold(k.int(segs.len() as u64), |k, s| k.int(u64::from(s.kind)).nums(&s.p0).nums(&s.pmid).nums(&s.p1))
+}
+
+fn spine_key(k: Key, segs: &[OcctSpineSeg3DC]) -> Key {
+    segs.iter().fold(k.int(segs.len() as u64), |k, s| k.int(s.is_arc as u64).nums(&s.p0).nums(&s.p1).nums(&s.mid))
+}
+
 /// Safe RAII handle around an OpenCASCADE `TopoDS_Shape`.
 ///
 /// Every face carries a persistent name (`csrc/occt_naming.h`) carried through OCCT's
 /// operation history, so the face / edge ids of [`OcctShape::tessellate`] survive upstream edits.
 pub struct OcctShape {
     ptr: NonNull<OcctShapeHandle>,
+    tag: u64,
 }
 
 unsafe impl Send for OcctShape {}
@@ -377,7 +401,7 @@ unsafe impl Send for OcctShape {}
 impl Clone for OcctShape {
     fn clone(&self) -> Self {
         let raw = unsafe { occt_copy_shape(self.ptr.as_ptr()) };
-        Self { ptr: NonNull::new(raw).expect("occt_copy_shape returned null") }
+        Self { ptr: NonNull::new(raw).expect("occt_copy_shape returned null"), tag: self.tag }
     }
 }
 
@@ -388,6 +412,16 @@ impl Drop for OcctShape {
 }
 
 impl OcctShape {
+    fn own(ptr: NonNull<OcctShapeHandle>) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self { ptr, tag: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
+    }
+
+    /// Equal for clones, different for every shape built separately.
+    pub(crate) fn tag(&self) -> u64 {
+        self.tag
+    }
+
     pub fn extrude_wire(
         frame: PlaneFrame3,
         wire: &crate::sketch_loops::ExactClassifiedWire,
@@ -405,24 +439,26 @@ impl OcctShape {
         symmetric: bool,
         naming: ProfileNaming<'_>,
     ) -> Result<Self, KernelError> {
-        let (org, u, v, n) = (
-            frame.origin.to_array(),
-            frame.u_axis.to_array(),
-            frame.v_axis.to_array(),
-            frame.normal.to_array(),
-        );
-        let mut err_ptr: *mut c_char = std::ptr::null_mut();
-        let raw = unsafe {
-            occt_extrude_planar_loops(
-                org.as_ptr(), u.as_ptr(), v.as_ptr(), n.as_ptr(),
-                wire.segs.as_ptr(), wire.wire_seg_offsets.as_ptr(), wire.parent_loop.as_ptr(),
-                wire.num_loops(), depth_mm, i32::from(symmetric),
-                naming.feature_id, naming.tags_ptr(wire.segs.len()), &mut err_ptr,
-            )
-        };
-        NonNull::new(raw)
-            .map(|ptr| Self { ptr })
-            .ok_or_else(|| take_c_error(err_ptr, "occt_extrude_planar_loops returned null"))
+        memo::shape(wire_key(Key::new(Op::Extrude).frame(&frame).num(depth_mm).int(u64::from(symmetric)), wire, naming), || {
+            let (org, u, v, n) = (
+                frame.origin.to_array(),
+                frame.u_axis.to_array(),
+                frame.v_axis.to_array(),
+                frame.normal.to_array(),
+            );
+            let mut err_ptr: *mut c_char = std::ptr::null_mut();
+            let raw = unsafe {
+                occt_extrude_planar_loops(
+                    org.as_ptr(), u.as_ptr(), v.as_ptr(), n.as_ptr(),
+                    wire.segs.as_ptr(), wire.wire_seg_offsets.as_ptr(), wire.parent_loop.as_ptr(),
+                    wire.num_loops(), depth_mm, i32::from(symmetric),
+                    naming.feature_id, naming.tags_ptr(wire.segs.len()), &mut err_ptr,
+                )
+            };
+            NonNull::new(raw)
+                .map(Self::own)
+                .ok_or_else(|| take_c_error(err_ptr, "occt_extrude_planar_loops returned null"))
+        })
     }
 
     pub fn revolve_wire(
@@ -446,26 +482,28 @@ impl OcctShape {
         symmetric: bool,
         naming: ProfileNaming<'_>,
     ) -> Result<Self, KernelError> {
-        let (org, u, v, n) = (
-            frame.origin.to_array(),
-            frame.u_axis.to_array(),
-            frame.v_axis.to_array(),
-            frame.normal.to_array(),
-        );
-        let (ax_org, ax_d) = (axis_origin.to_array(), axis_dir.to_array());
-        let mut err_ptr: *mut c_char = std::ptr::null_mut();
-        let raw = unsafe {
-            occt_revolve_planar_loops(
-                org.as_ptr(), u.as_ptr(), v.as_ptr(), n.as_ptr(),
-                wire.segs.as_ptr(), wire.wire_seg_offsets.as_ptr(), wire.parent_loop.as_ptr(),
-                wire.num_loops(), ax_org.as_ptr(), ax_d.as_ptr(),
-                angle_rad, i32::from(symmetric),
-                naming.feature_id, naming.tags_ptr(wire.segs.len()), &mut err_ptr,
-            )
-        };
-        NonNull::new(raw)
-            .map(|ptr| Self { ptr })
-            .ok_or_else(|| take_c_error(err_ptr, "occt_revolve_planar_loops returned null"))
+        memo::shape(wire_key(Key::new(Op::Revolve).frame(&frame).vec(axis_origin).vec(axis_dir).num(angle_rad).int(u64::from(symmetric)), wire, naming), || {
+            let (org, u, v, n) = (
+                frame.origin.to_array(),
+                frame.u_axis.to_array(),
+                frame.v_axis.to_array(),
+                frame.normal.to_array(),
+            );
+            let (ax_org, ax_d) = (axis_origin.to_array(), axis_dir.to_array());
+            let mut err_ptr: *mut c_char = std::ptr::null_mut();
+            let raw = unsafe {
+                occt_revolve_planar_loops(
+                    org.as_ptr(), u.as_ptr(), v.as_ptr(), n.as_ptr(),
+                    wire.segs.as_ptr(), wire.wire_seg_offsets.as_ptr(), wire.parent_loop.as_ptr(),
+                    wire.num_loops(), ax_org.as_ptr(), ax_d.as_ptr(),
+                    angle_rad, i32::from(symmetric),
+                    naming.feature_id, naming.tags_ptr(wire.segs.len()), &mut err_ptr,
+                )
+            };
+            NonNull::new(raw)
+                .map(Self::own)
+                .ok_or_else(|| take_c_error(err_ptr, "occt_revolve_planar_loops returned null"))
+        })
     }
 
     pub fn sweep_wire_2d(
@@ -485,58 +523,60 @@ impl OcctShape {
         path_segs: &[OcctWireSegC],
         naming: ProfileNaming<'_>,
     ) -> Result<Self, KernelError> {
-        let (p_org, p_u, p_v, p_n) = (
-            profile_frame.origin.to_array(),
-            profile_frame.u_axis.to_array(),
-            profile_frame.v_axis.to_array(),
-            profile_frame.normal.to_array(),
-        );
-        let (path_org, path_u, path_v) = (
-            path_frame.origin.to_array(),
-            path_frame.u_axis.to_array(),
-            path_frame.v_axis.to_array(),
-        );
+        memo::shape(segs_key(wire_key(Key::new(Op::Sweep2d).frame(&profile_frame).frame(&path_frame), profile_wire, naming), path_segs), || {
+            let (p_org, p_u, p_v, p_n) = (
+                profile_frame.origin.to_array(),
+                profile_frame.u_axis.to_array(),
+                profile_frame.v_axis.to_array(),
+                profile_frame.normal.to_array(),
+            );
+            let (path_org, path_u, path_v) = (
+                path_frame.origin.to_array(),
+                path_frame.u_axis.to_array(),
+                path_frame.v_axis.to_array(),
+            );
 
-        let num_loops = profile_wire.num_loops();
-        let mut loops = Vec::with_capacity(num_loops);
-        for i in 0..num_loops {
-            let s = profile_wire.wire_seg_offsets[i] as usize;
-            let e = profile_wire.wire_seg_offsets[i + 1] as usize;
-            let count = e.saturating_sub(s);
-            loops.push(OcctWireLoopC {
-                segs: unsafe { profile_wire.segs.as_ptr().add(s) },
-                num_segs: count,
-                parent_loop: profile_wire.parent_loop[i],
-            });
-        }
+            let num_loops = profile_wire.num_loops();
+            let mut loops = Vec::with_capacity(num_loops);
+            for i in 0..num_loops {
+                let s = profile_wire.wire_seg_offsets[i] as usize;
+                let e = profile_wire.wire_seg_offsets[i + 1] as usize;
+                let count = e.saturating_sub(s);
+                loops.push(OcctWireLoopC {
+                    segs: unsafe { profile_wire.segs.as_ptr().add(s) },
+                    num_segs: count,
+                    parent_loop: profile_wire.parent_loop[i],
+                });
+            }
 
-        let mut err_buf = [0i8; 512];
-        let raw = unsafe {
-            occt_sweep_wire_segments(
-                loops.as_ptr(),
-                loops.len(),
-                p_org.as_ptr(),
-                p_u.as_ptr(),
-                p_v.as_ptr(),
-                p_n.as_ptr(),
-                path_segs.as_ptr(),
-                path_segs.len(),
-                path_org.as_ptr(),
-                path_u.as_ptr(),
-                path_v.as_ptr(),
-                naming.feature_id,
-                naming.tags_ptr(profile_wire.segs.len()),
-                err_buf.as_mut_ptr() as *mut c_char,
-                err_buf.len(),
-            )
-        };
-        if let Some(ptr) = NonNull::new(raw) {
-            Ok(Self { ptr })
-        } else {
-            let msg = unsafe { CStr::from_ptr(err_buf.as_ptr() as *const c_char).to_string_lossy().into_owned() };
-            let err_msg = if msg.is_empty() { "occt_sweep_wire_segments failed".into() } else { msg };
-            Err(KernelError::Occt(err_msg))
-        }
+            let mut err_buf = [0i8; 512];
+            let raw = unsafe {
+                occt_sweep_wire_segments(
+                    loops.as_ptr(),
+                    loops.len(),
+                    p_org.as_ptr(),
+                    p_u.as_ptr(),
+                    p_v.as_ptr(),
+                    p_n.as_ptr(),
+                    path_segs.as_ptr(),
+                    path_segs.len(),
+                    path_org.as_ptr(),
+                    path_u.as_ptr(),
+                    path_v.as_ptr(),
+                    naming.feature_id,
+                    naming.tags_ptr(profile_wire.segs.len()),
+                    err_buf.as_mut_ptr() as *mut c_char,
+                    err_buf.len(),
+                )
+            };
+            if let Some(ptr) = NonNull::new(raw) {
+                Ok(Self::own(ptr))
+            } else {
+                let msg = unsafe { CStr::from_ptr(err_buf.as_ptr() as *const c_char).to_string_lossy().into_owned() };
+                let err_msg = if msg.is_empty() { "occt_sweep_wire_segments failed".into() } else { msg };
+                Err(KernelError::Occt(err_msg))
+            }
+        })
     }
 
     pub fn sweep_wire_along_3d_points(
@@ -544,48 +584,50 @@ impl OcctShape {
         profile_wire: &crate::sketch_loops::ExactClassifiedWire,
         spine_segs: &[OcctSpineSeg3DC],
     ) -> Result<Self, KernelError> {
-        let (p_org, p_u, p_v, p_n) = (
-            profile_frame.origin.to_array(),
-            profile_frame.u_axis.to_array(),
-            profile_frame.v_axis.to_array(),
-            profile_frame.normal.to_array(),
-        );
+        memo::shape(spine_key(wire_key(Key::new(Op::SweepPoints).frame(&profile_frame), profile_wire, ProfileNaming::NONE), spine_segs), || {
+            let (p_org, p_u, p_v, p_n) = (
+                profile_frame.origin.to_array(),
+                profile_frame.u_axis.to_array(),
+                profile_frame.v_axis.to_array(),
+                profile_frame.normal.to_array(),
+            );
 
-        let num_loops = profile_wire.num_loops();
-        let mut loops = Vec::with_capacity(num_loops);
-        for i in 0..num_loops {
-            let s = profile_wire.wire_seg_offsets[i] as usize;
-            let e = profile_wire.wire_seg_offsets[i + 1] as usize;
-            let count = e.saturating_sub(s);
-            loops.push(OcctWireLoopC {
-                segs: unsafe { profile_wire.segs.as_ptr().add(s) },
-                num_segs: count,
-                parent_loop: profile_wire.parent_loop[i],
-            });
-        }
+            let num_loops = profile_wire.num_loops();
+            let mut loops = Vec::with_capacity(num_loops);
+            for i in 0..num_loops {
+                let s = profile_wire.wire_seg_offsets[i] as usize;
+                let e = profile_wire.wire_seg_offsets[i + 1] as usize;
+                let count = e.saturating_sub(s);
+                loops.push(OcctWireLoopC {
+                    segs: unsafe { profile_wire.segs.as_ptr().add(s) },
+                    num_segs: count,
+                    parent_loop: profile_wire.parent_loop[i],
+                });
+            }
 
-        let mut err_buf = [0i8; 512];
-        let raw = unsafe {
-            occt_sweep_wire_along_3d_points(
-                loops.as_ptr(),
-                loops.len(),
-                p_org.as_ptr(),
-                p_u.as_ptr(),
-                p_v.as_ptr(),
-                p_n.as_ptr(),
-                spine_segs.as_ptr(),
-                spine_segs.len(),
-                err_buf.as_mut_ptr() as *mut c_char,
-                err_buf.len(),
-            )
-        };
-        if let Some(ptr) = NonNull::new(raw) {
-            Ok(Self { ptr })
-        } else {
-            let msg = unsafe { CStr::from_ptr(err_buf.as_ptr() as *const c_char).to_string_lossy().into_owned() };
-            let err_msg = if msg.is_empty() { "occt_sweep_wire_along_3d_points failed".into() } else { msg };
-            Err(KernelError::Occt(err_msg))
-        }
+            let mut err_buf = [0i8; 512];
+            let raw = unsafe {
+                occt_sweep_wire_along_3d_points(
+                    loops.as_ptr(),
+                    loops.len(),
+                    p_org.as_ptr(),
+                    p_u.as_ptr(),
+                    p_v.as_ptr(),
+                    p_n.as_ptr(),
+                    spine_segs.as_ptr(),
+                    spine_segs.len(),
+                    err_buf.as_mut_ptr() as *mut c_char,
+                    err_buf.len(),
+                )
+            };
+            if let Some(ptr) = NonNull::new(raw) {
+                Ok(Self::own(ptr))
+            } else {
+                let msg = unsafe { CStr::from_ptr(err_buf.as_ptr() as *const c_char).to_string_lossy().into_owned() };
+                let err_msg = if msg.is_empty() { "occt_sweep_wire_along_3d_points failed".into() } else { msg };
+                Err(KernelError::Occt(err_msg))
+            }
+        })
     }
 
     pub fn sweep_wire_along_3d_spine(
@@ -603,53 +645,59 @@ impl OcctShape {
         spine_segs: &[OcctSpineSeg3DC],
         naming: ProfileNaming<'_>,
     ) -> Result<Self, KernelError> {
-        let (p_org, p_u, p_v, p_n) = (
-            profile_frame.origin.to_array(),
-            profile_frame.u_axis.to_array(),
-            profile_frame.v_axis.to_array(),
-            profile_frame.normal.to_array(),
-        );
+        memo::shape(spine_key(wire_key(Key::new(Op::SweepSpine).frame(&profile_frame), profile_wire, naming), spine_segs), || {
+            let (p_org, p_u, p_v, p_n) = (
+                profile_frame.origin.to_array(),
+                profile_frame.u_axis.to_array(),
+                profile_frame.v_axis.to_array(),
+                profile_frame.normal.to_array(),
+            );
 
-        let mut err_ptr: *mut c_char = std::ptr::null_mut();
-        let raw = unsafe {
-            occt_sweep_planar_loops(
-                p_org.as_ptr(),
-                p_u.as_ptr(),
-                p_v.as_ptr(),
-                p_n.as_ptr(),
-                profile_wire.segs.as_ptr(),
-                profile_wire.wire_seg_offsets.as_ptr(),
-                profile_wire.parent_loop.as_ptr(),
-                profile_wire.num_loops(),
-                spine_segs.as_ptr(),
-                spine_segs.len(),
-                naming.feature_id,
-                naming.tags_ptr(profile_wire.segs.len()),
-                &mut err_ptr,
-            )
-        };
-        NonNull::new(raw)
-            .map(|ptr| Self { ptr })
-            .ok_or_else(|| take_c_error(err_ptr, "occt_sweep_planar_loops failed"))
+            let mut err_ptr: *mut c_char = std::ptr::null_mut();
+            let raw = unsafe {
+                occt_sweep_planar_loops(
+                    p_org.as_ptr(),
+                    p_u.as_ptr(),
+                    p_v.as_ptr(),
+                    p_n.as_ptr(),
+                    profile_wire.segs.as_ptr(),
+                    profile_wire.wire_seg_offsets.as_ptr(),
+                    profile_wire.parent_loop.as_ptr(),
+                    profile_wire.num_loops(),
+                    spine_segs.as_ptr(),
+                    spine_segs.len(),
+                    naming.feature_id,
+                    naming.tags_ptr(profile_wire.segs.len()),
+                    &mut err_ptr,
+                )
+            };
+            NonNull::new(raw)
+                .map(Self::own)
+                .ok_or_else(|| take_c_error(err_ptr, "occt_sweep_planar_loops failed"))
+        })
     }
 
     pub fn revolve_around_axis(&self, axis_origin: DVec3, axis_dir: DVec3, angle_rad: f64) -> Result<Self, KernelError> {
-        let (ax_org, ax_d) = (axis_origin.to_array(), axis_dir.to_array());
-        let mut err_ptr: *mut c_char = std::ptr::null_mut();
-        let raw = unsafe {
-            occt_revolve_shape(self.ptr.as_ptr(), ax_org.as_ptr(), ax_d.as_ptr(), angle_rad, &mut err_ptr)
-        };
-        NonNull::new(raw).map(|ptr| Self { ptr }).ok_or_else(|| take_c_error(err_ptr, "occt_revolve_shape failed"))
+        memo::shape(Key::new(Op::RevolveShape).shape(self).vec(axis_origin).vec(axis_dir).num(angle_rad), || {
+            let (ax_org, ax_d) = (axis_origin.to_array(), axis_dir.to_array());
+            let mut err_ptr: *mut c_char = std::ptr::null_mut();
+            let raw = unsafe {
+                occt_revolve_shape(self.ptr.as_ptr(), ax_org.as_ptr(), ax_d.as_ptr(), angle_rad, &mut err_ptr)
+            };
+            NonNull::new(raw).map(Self::own).ok_or_else(|| take_c_error(err_ptr, "occt_revolve_shape failed"))
+        })
     }
 
     fn combine_internal(&self, tool: &Self, op_code: c_int) -> Result<Self, KernelError> {
-        let mut err_ptr: *mut c_char = std::ptr::null_mut();
-        let raw = unsafe {
-            occt_combine_shapes(self.ptr.as_ptr(), tool.ptr.as_ptr(), op_code, &mut err_ptr)
-        };
-        NonNull::new(raw)
-            .map(|ptr| Self { ptr })
-            .ok_or_else(|| take_c_error(err_ptr, "occt_combine_shapes returned null"))
+        memo::shape(Key::new(Op::Combine).shape(self).shape(tool).int(op_code as u64), || {
+            let mut err_ptr: *mut c_char = std::ptr::null_mut();
+            let raw = unsafe {
+                occt_combine_shapes(self.ptr.as_ptr(), tool.ptr.as_ptr(), op_code, &mut err_ptr)
+            };
+            NonNull::new(raw)
+                .map(Self::own)
+                .ok_or_else(|| take_c_error(err_ptr, "occt_combine_shapes returned null"))
+        })
     }
 
     pub fn combine(&self, tool: &Self, mode: ExtrudeMode) -> Result<Self, KernelError> {
@@ -663,55 +711,72 @@ impl OcctShape {
     }
 
     pub fn explode_solids(&self) -> Result<Vec<Self>, KernelError> {
-        let mut out_solids: *mut *mut OcctShapeHandle = std::ptr::null_mut();
-        let mut out_count: usize = 0;
-        let mut err_ptr: *mut c_char = std::ptr::null_mut();
-        let ok = unsafe {
-            occt_explode_solids(self.ptr.as_ptr(), &mut out_solids, &mut out_count, &mut err_ptr)
-        };
-        if ok == 0 {
-            return Err(take_c_error(err_ptr, "occt_explode_solids failed"));
-        }
-        if out_count == 0 || out_solids.is_null() {
-            return Ok(Vec::new());
-        }
-        let raw_slice = unsafe { slice::from_raw_parts(out_solids, out_count) };
-        let mut result = Vec::with_capacity(out_count);
-        for &h in raw_slice {
-            if let Some(ptr) = NonNull::new(h) {
-                result.push(Self { ptr });
+        memo::shapes(Key::new(Op::Explode).shape(self), || {
+            let mut out_solids: *mut *mut OcctShapeHandle = std::ptr::null_mut();
+            let mut out_count: usize = 0;
+            let mut err_ptr: *mut c_char = std::ptr::null_mut();
+            let ok = unsafe {
+                occt_explode_solids(self.ptr.as_ptr(), &mut out_solids, &mut out_count, &mut err_ptr)
+            };
+            if ok == 0 {
+                return Err(take_c_error(err_ptr, "occt_explode_solids failed"));
             }
+            if out_count == 0 || out_solids.is_null() {
+                return Ok(Vec::new());
+            }
+            let raw_slice = unsafe { slice::from_raw_parts(out_solids, out_count) };
+            let mut result = Vec::with_capacity(out_count);
+            for &h in raw_slice {
+                if let Some(ptr) = NonNull::new(h) {
+                    result.push(Self::own(ptr));
+                }
+            }
+            unsafe {
+                // Free the outer array container; handles have been moved into OcctShape RAII instances
+                delete_raw_array(out_solids);
+            }
+            Ok(result)
+        })
+    }
+
+    /// Smallest distance to `other` (0 = touching or overlapping) and the closest point on each.
+    pub fn distance(&self, other: &Self) -> Result<(f64, DVec3, DVec3), KernelError> {
+        let mut out = [0.0; 7];
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let ok = unsafe { occt_shape_distance(self.ptr.as_ptr(), other.ptr.as_ptr(), out.as_mut_ptr(), &mut err_ptr) };
+        if ok == 0 {
+            return Err(take_c_error(err_ptr, "occt_shape_distance failed"));
         }
-        unsafe {
-            // Free the outer array container; handles have been moved into OcctShape RAII instances
-            delete_raw_array(out_solids);
-        }
-        Ok(result)
+        Ok((out[0], DVec3::from_slice(&out[1..4]), DVec3::from_slice(&out[4..7])))
     }
 
     pub fn intersects_or_touches(&self, other: &Self) -> bool {
-        let ok = unsafe {
-            occt_shapes_intersect_or_touch(self.ptr.as_ptr(), other.ptr.as_ptr())
-        };
-        ok != 0
+        memo::flag(Key::new(Op::Touches).shape(self).shape(other), || {
+            let ok = unsafe {
+                occt_shapes_intersect_or_touch(self.ptr.as_ptr(), other.ptr.as_ptr())
+            };
+            ok != 0
+        })
     }
 
     /// Fillets the referenced edges (stable local id first, recorded midpoint as fallback).
     /// `feature_id` names the blend faces (0 = unnamed).
     /// The filleted shape, plus what could not be done when only some edges were rounded.
     pub fn fillet_edges(&self, edges: &[EdgeRef], radius_mm: f64, feature_id: u64) -> Result<(Self, Option<KernelError>), KernelError> {
-        let c_edges: Vec<OcctEdgeRefC> = edges.iter().map(|e| OcctEdgeRefC {
-            local_edge_index: e.local_edge_index,
-            midpoint_mm: e.midpoint_mm,
-        }).collect();
-        let mut err_ptr: *mut c_char = std::ptr::null_mut();
-        let raw = unsafe {
-            occt_fillet_edges(self.ptr.as_ptr(), c_edges.as_ptr(), c_edges.len(), radius_mm, feature_id, &mut err_ptr)
-        };
-        match NonNull::new(raw) {
-            Some(ptr) => Ok((Self { ptr }, take_c_note(err_ptr))),
-            None => Err(take_c_error(err_ptr, "occt_fillet_edges failed")),
-        }
+        memo::shape_with_note(Key::new(Op::Fillet).shape(self).edges(edges).num(radius_mm).int(feature_id), || {
+            let c_edges: Vec<OcctEdgeRefC> = edges.iter().map(|e| OcctEdgeRefC {
+                local_edge_index: e.local_edge_index,
+                midpoint_mm: e.midpoint_mm,
+            }).collect();
+            let mut err_ptr: *mut c_char = std::ptr::null_mut();
+            let raw = unsafe {
+                occt_fillet_edges(self.ptr.as_ptr(), c_edges.as_ptr(), c_edges.len(), radius_mm, feature_id, &mut err_ptr)
+            };
+            match NonNull::new(raw) {
+                Some(ptr) => Ok((Self::own(ptr), take_c_note(err_ptr))),
+                None => Err(take_c_error(err_ptr, "occt_fillet_edges failed")),
+            }
+        })
     }
 
     /// The chamfered shape, plus what could not be done when only some edges were cut.
@@ -724,44 +789,52 @@ impl OcctShape {
         flip_direction: bool,
         feature_id: u64,
     ) -> Result<(Self, Option<KernelError>), KernelError> {
-        let c_edges: Vec<OcctEdgeRefC> = edges.iter().map(|e| OcctEdgeRefC {
-            local_edge_index: e.local_edge_index,
-            midpoint_mm: e.midpoint_mm,
-        }).collect();
-        let m_code = match mode { ChamferMode::EqualDistance => 0, ChamferMode::TwoDistances => 1 };
-        let mut err_ptr: *mut c_char = std::ptr::null_mut();
-        let raw = unsafe {
-            occt_chamfer_edges(self.ptr.as_ptr(), c_edges.as_ptr(), c_edges.len(), m_code, dist1_mm, dist2_mm, i32::from(flip_direction), feature_id, &mut err_ptr)
-        };
-        match NonNull::new(raw) {
-            Some(ptr) => Ok((Self { ptr }, take_c_note(err_ptr))),
-            None => Err(take_c_error(err_ptr, "occt_chamfer_edges failed")),
-        }
+        memo::shape_with_note(Key::new(Op::Chamfer).shape(self).edges(edges).int(mode as u64).num(dist1_mm).num(dist2_mm).int(u64::from(flip_direction)).int(feature_id), || {
+            let c_edges: Vec<OcctEdgeRefC> = edges.iter().map(|e| OcctEdgeRefC {
+                local_edge_index: e.local_edge_index,
+                midpoint_mm: e.midpoint_mm,
+            }).collect();
+            let m_code = match mode { ChamferMode::EqualDistance => 0, ChamferMode::TwoDistances => 1 };
+            let mut err_ptr: *mut c_char = std::ptr::null_mut();
+            let raw = unsafe {
+                occt_chamfer_edges(self.ptr.as_ptr(), c_edges.as_ptr(), c_edges.len(), m_code, dist1_mm, dist2_mm, i32::from(flip_direction), feature_id, &mut err_ptr)
+            };
+            match NonNull::new(raw) {
+                Some(ptr) => Ok((Self::own(ptr), take_c_note(err_ptr))),
+                None => Err(take_c_error(err_ptr, "occt_chamfer_edges failed")),
+            }
+        })
     }
 
     pub fn mirror(&self, frame: PlaneFrame3) -> Result<Self, KernelError> {
-        let (org, n, u) = (frame.origin.to_array(), frame.normal.to_array(), frame.u_axis.to_array());
-        let mut err_ptr: *mut c_char = std::ptr::null_mut();
-        let raw = unsafe { occt_mirror_shape(self.ptr.as_ptr(), org.as_ptr(), n.as_ptr(), u.as_ptr(), &mut err_ptr) };
-        NonNull::new(raw).map(|ptr| Self { ptr }).ok_or_else(|| take_c_error(err_ptr, "occt_mirror_shape failed"))
+        memo::shape(Key::new(Op::Mirror).shape(self).frame(&frame), || {
+            let (org, n, u) = (frame.origin.to_array(), frame.normal.to_array(), frame.u_axis.to_array());
+            let mut err_ptr: *mut c_char = std::ptr::null_mut();
+            let raw = unsafe { occt_mirror_shape(self.ptr.as_ptr(), org.as_ptr(), n.as_ptr(), u.as_ptr(), &mut err_ptr) };
+            NonNull::new(raw).map(Self::own).ok_or_else(|| take_c_error(err_ptr, "occt_mirror_shape failed"))
+        })
     }
 
     pub fn make_compound(shapes: &[&OcctShape]) -> Result<Self, KernelError> {
-        let raw_ptrs: Vec<*const OcctShapeHandle> = shapes.iter().map(|s| s.ptr.as_ptr() as *const _).collect();
-        let mut err_ptr: *mut c_char = std::ptr::null_mut();
-        let raw = unsafe { occt_make_compound(raw_ptrs.as_ptr(), raw_ptrs.len(), &mut err_ptr) };
-        NonNull::new(raw).map(|ptr| Self { ptr }).ok_or_else(|| take_c_error(err_ptr, "occt_make_compound failed"))
+        memo::shape(Key::new(Op::Compound).list(shapes.iter().map(|s| s.tag)), || {
+            let raw_ptrs: Vec<*const OcctShapeHandle> = shapes.iter().map(|s| s.ptr.as_ptr() as *const _).collect();
+            let mut err_ptr: *mut c_char = std::ptr::null_mut();
+            let raw = unsafe { occt_make_compound(raw_ptrs.as_ptr(), raw_ptrs.len(), &mut err_ptr) };
+            NonNull::new(raw).map(Self::own).ok_or_else(|| take_c_error(err_ptr, "occt_make_compound failed"))
+        })
     }
 
     pub fn transform(&self, translation: DVec3, rotation_rad: DVec3) -> Result<Self, KernelError> {
-        let (t, r) = (translation.to_array(), rotation_rad.to_array());
-        let mut err_ptr: *mut c_char = std::ptr::null_mut();
-        let raw = unsafe {
-            occt_transform_solid(self.ptr.as_ptr(), t.as_ptr(), r.as_ptr(), &mut err_ptr)
-        };
-        NonNull::new(raw)
-            .map(|ptr| Self { ptr })
-            .ok_or_else(|| take_c_error(err_ptr, "occt_transform_solid failed"))
+        memo::shape(Key::new(Op::Transform).shape(self).vec(translation).vec(rotation_rad), || {
+            let (t, r) = (translation.to_array(), rotation_rad.to_array());
+            let mut err_ptr: *mut c_char = std::ptr::null_mut();
+            let raw = unsafe {
+                occt_transform_solid(self.ptr.as_ptr(), t.as_ptr(), r.as_ptr(), &mut err_ptr)
+            };
+            NonNull::new(raw)
+                .map(Self::own)
+                .ok_or_else(|| take_c_error(err_ptr, "occt_transform_solid failed"))
+        })
     }
 
     /// Instance of this shape under an extra location (shared geometry, like a STEP assembly
@@ -770,7 +843,7 @@ impl OcctShape {
         let (t, r) = (translation.to_array(), rotation_rad.to_array());
         let mut err_ptr: *mut c_char = std::ptr::null_mut();
         let raw = unsafe { occt_locate_shape(self.ptr.as_ptr(), t.as_ptr(), r.as_ptr(), &mut err_ptr) };
-        NonNull::new(raw).map(|ptr| Self { ptr }).ok_or_else(|| take_c_error(err_ptr, "occt_locate_shape failed"))
+        NonNull::new(raw).map(Self::own).ok_or_else(|| take_c_error(err_ptr, "occt_locate_shape failed"))
     }
 
     pub fn translate(&self, translation: DVec3) -> Result<Self, KernelError> {
@@ -778,41 +851,56 @@ impl OcctShape {
     }
 
     pub fn tessellate(&self, linear_deflection_mm: f64, angular_deflection_rad: f64) -> Result<BRepSceneMesh, KernelError> {
-        let mut c_mesh = OcctMeshBufferC {
-            positions_xyz: std::ptr::null_mut(), normals_xyz: std::ptr::null_mut(),
-            vertex_face_ids: std::ptr::null_mut(), num_vertices: 0,
-            indices: std::ptr::null_mut(), num_indices: 0,
-            faces: std::ptr::null_mut(), num_faces: 0,
-            edge_ids: std::ptr::null_mut(), edge_offsets: std::ptr::null_mut(),
-            edge_points_xyz: std::ptr::null_mut(), num_edges: 0, total_edge_points: 0,
-        };
-        let mut err_ptr: *mut c_char = std::ptr::null_mut();
-        let ok = unsafe {
-            occt_tessellate_shape(self.ptr.as_ptr(), linear_deflection_mm, angular_deflection_rad, &mut c_mesh, &mut err_ptr)
-        };
-        if ok == 0 { return Err(take_c_error(err_ptr, "occt_tessellate_shape failed")); }
-        let scene = unsafe { convert_c_mesh(&c_mesh) };
-        unsafe { occt_free_mesh(&mut c_mesh) };
-        Ok(scene)
+        self.tessellate_shared(linear_deflection_mm, angular_deflection_rad).map(std::sync::Arc::unwrap_or_clone)
+    }
+
+    /// [`OcctShape::tessellate`] without a copy of the mesh.
+    pub fn tessellate_shared(&self, linear_deflection_mm: f64, angular_deflection_rad: f64) -> Result<std::sync::Arc<BRepSceneMesh>, KernelError> {
+        memo::mesh(Key::new(Op::Tessellate).shape(self).num(linear_deflection_mm).num(angular_deflection_rad), || {
+            let mut c_mesh = OcctMeshBufferC {
+                positions_xyz: std::ptr::null_mut(), normals_xyz: std::ptr::null_mut(),
+                vertex_face_ids: std::ptr::null_mut(), num_vertices: 0,
+                indices: std::ptr::null_mut(), num_indices: 0,
+                faces: std::ptr::null_mut(), num_faces: 0,
+                edge_ids: std::ptr::null_mut(), edge_makers: std::ptr::null_mut(), edge_offsets: std::ptr::null_mut(),
+                edge_points_xyz: std::ptr::null_mut(), num_edges: 0, total_edge_points: 0,
+            };
+            let mut err_ptr: *mut c_char = std::ptr::null_mut();
+            let ok = unsafe {
+                occt_tessellate_shape(self.ptr.as_ptr(), linear_deflection_mm, angular_deflection_rad, &mut c_mesh, &mut err_ptr)
+            };
+            if ok == 0 { return Err(take_c_error(err_ptr, "occt_tessellate_shape failed")); }
+            let scene = unsafe { convert_c_mesh(&c_mesh) };
+            unsafe { occt_free_mesh(&mut c_mesh) };
+            Ok(scene)
+        })
     }
 
     pub fn tessellate_adaptive(&self, num_parts_hint: usize) -> Result<BRepSceneMesh, KernelError> {
-        let mut c_mesh = OcctMeshBufferC {
-            positions_xyz: std::ptr::null_mut(), normals_xyz: std::ptr::null_mut(),
-            vertex_face_ids: std::ptr::null_mut(), num_vertices: 0,
-            indices: std::ptr::null_mut(), num_indices: 0,
-            faces: std::ptr::null_mut(), num_faces: 0,
-            edge_ids: std::ptr::null_mut(), edge_offsets: std::ptr::null_mut(),
-            edge_points_xyz: std::ptr::null_mut(), num_edges: 0, total_edge_points: 0,
-        };
-        let mut err_ptr: *mut c_char = std::ptr::null_mut();
-        let ok = unsafe {
-            occt_tessellate_shape_adaptive(self.ptr.as_ptr(), num_parts_hint, &mut c_mesh, &mut err_ptr)
-        };
-        if ok == 0 { return Err(take_c_error(err_ptr, "occt_tessellate_shape_adaptive failed")); }
-        let scene = unsafe { convert_c_mesh(&c_mesh) };
-        unsafe { occt_free_mesh(&mut c_mesh) };
-        Ok(scene)
+        // The hint only separates few parts from many (`occt_tessellate_shape_adaptive`).
+        let num_parts_hint = if num_parts_hint > 20 { 21 } else { 1 };
+        self.tessellate_adaptive_shared(num_parts_hint).map(std::sync::Arc::unwrap_or_clone)
+    }
+
+    fn tessellate_adaptive_shared(&self, num_parts_hint: usize) -> Result<std::sync::Arc<BRepSceneMesh>, KernelError> {
+        memo::mesh(Key::new(Op::TessellateAdaptive).shape(self).int(num_parts_hint as u64), || {
+            let mut c_mesh = OcctMeshBufferC {
+                positions_xyz: std::ptr::null_mut(), normals_xyz: std::ptr::null_mut(),
+                vertex_face_ids: std::ptr::null_mut(), num_vertices: 0,
+                indices: std::ptr::null_mut(), num_indices: 0,
+                faces: std::ptr::null_mut(), num_faces: 0,
+                edge_ids: std::ptr::null_mut(), edge_makers: std::ptr::null_mut(), edge_offsets: std::ptr::null_mut(),
+                edge_points_xyz: std::ptr::null_mut(), num_edges: 0, total_edge_points: 0,
+            };
+            let mut err_ptr: *mut c_char = std::ptr::null_mut();
+            let ok = unsafe {
+                occt_tessellate_shape_adaptive(self.ptr.as_ptr(), num_parts_hint, &mut c_mesh, &mut err_ptr)
+            };
+            if ok == 0 { return Err(take_c_error(err_ptr, "occt_tessellate_shape_adaptive failed")); }
+            let scene = unsafe { convert_c_mesh(&c_mesh) };
+            unsafe { occt_free_mesh(&mut c_mesh) };
+            Ok(scene)
+        })
     }
 
     /// This shape as one unnamed STEP product (no colour, no material); see [`export_parts_to_step`].
@@ -821,19 +909,21 @@ impl OcctShape {
     }
 
     pub fn compute_mass_props(&self) -> Result<inventia_protocol::PartMassProps, KernelError> {
-        let mut props = OcctMassPropsC::default();
-        let mut err_ptr: *mut c_char = std::ptr::null_mut();
-        let ok = unsafe {
-            occt_compute_mass_props(self.ptr.as_ptr(), &mut props, &mut err_ptr)
-        };
-        if ok == 0 {
-            return Err(take_c_error(err_ptr, "occt_compute_mass_props failed"));
-        }
-        Ok(inventia_protocol::PartMassProps {
-            volume_mm3: props.volume_mm3,
-            surface_area_mm2: props.surface_area_mm2,
-            center_of_mass_mm: props.center_of_mass_mm,
-            inertia_at_com_mm5: props.inertia_at_com_mm5,
+        memo::props(Key::new(Op::MassProps).shape(self), || {
+            let mut props = OcctMassPropsC::default();
+            let mut err_ptr: *mut c_char = std::ptr::null_mut();
+            let ok = unsafe {
+                occt_compute_mass_props(self.ptr.as_ptr(), &mut props, &mut err_ptr)
+            };
+            if ok == 0 {
+                return Err(take_c_error(err_ptr, "occt_compute_mass_props failed"));
+            }
+            Ok(inventia_protocol::PartMassProps {
+                volume_mm3: props.volume_mm3,
+                surface_area_mm2: props.surface_area_mm2,
+                center_of_mass_mm: props.center_of_mass_mm,
+                inertia_at_com_mm5: props.inertia_at_com_mm5,
+            })
         })
     }
 
@@ -846,22 +936,24 @@ impl OcctShape {
         symmetric: bool,
         feature_id: u64,
     ) -> Result<Self, KernelError> {
-        let mut err_ptr: *mut c_char = std::ptr::null_mut();
-        let raw = unsafe {
-            occt_extrude_face_ref(
-                self.ptr.as_ptr(),
-                local_face_index,
-                centroid_mm.as_ptr(),
-                normal_hint.as_ptr(),
-                depth_mm,
-                i32::from(symmetric),
-                feature_id,
-                &mut err_ptr,
-            )
-        };
-        NonNull::new(raw)
-            .map(|ptr| Self { ptr })
-            .ok_or_else(|| take_c_error(err_ptr, "occt_extrude_face_ref failed"))
+        memo::shape(Key::new(Op::ExtrudeFace).shape(self).int(u64::from(local_face_index)).nums(&centroid_mm).nums(&normal_hint).num(depth_mm).int(u64::from(symmetric)).int(feature_id), || {
+            let mut err_ptr: *mut c_char = std::ptr::null_mut();
+            let raw = unsafe {
+                occt_extrude_face_ref(
+                    self.ptr.as_ptr(),
+                    local_face_index,
+                    centroid_mm.as_ptr(),
+                    normal_hint.as_ptr(),
+                    depth_mm,
+                    i32::from(symmetric),
+                    feature_id,
+                    &mut err_ptr,
+                )
+            };
+            NonNull::new(raw)
+                .map(Self::own)
+                .ok_or_else(|| take_c_error(err_ptr, "occt_extrude_face_ref failed"))
+        })
     }
 
     pub fn import_step(path: &Path) -> Result<Self, KernelError> {
@@ -871,7 +963,7 @@ impl OcctShape {
         let mut err_ptr: *mut c_char = std::ptr::null_mut();
         let raw = unsafe { occt_import_step(c_path.as_ptr(), &mut err_ptr) };
         NonNull::new(raw)
-            .map(|ptr| Self { ptr })
+            .map(Self::own)
             .ok_or_else(|| take_c_error(err_ptr, "occt_import_step failed"))
     }
 }
@@ -1078,6 +1170,9 @@ unsafe fn convert_c_mesh(m: &OcctMeshBufferC) -> BRepSceneMesh {
         };
         FaceDescriptor { face_id: f.face_id, kind, area_mm2: f.area_mm2 }
     }).collect();
+    let mut face_makers: Vec<(u32, u64)> = raw_faces.iter().filter(|f| f.maker != 0).map(|f| (f.face_id, f.maker)).collect();
+    face_makers.sort_unstable();
+    let mut edge_makers = Vec::new();
     faces.sort_by(|a, b| canonical_face_sort_key(a).cmp(&canonical_face_sort_key(b)).then(a.face_id.cmp(&b.face_id)));
 
     let v_fids = if nv > 0 { unsafe { slice::from_raw_parts(m.vertex_face_ids, nv) }.to_vec() } else { Vec::new() };
@@ -1085,6 +1180,9 @@ unsafe fn convert_c_mesh(m: &OcctMeshBufferC) -> BRepSceneMesh {
     let mut edges = Vec::with_capacity(m.num_edges);
     if m.num_edges > 0 && m.total_edge_points > 0 {
         let e_ids = unsafe { slice::from_raw_parts(m.edge_ids, m.num_edges) };
+        let makers = unsafe { slice::from_raw_parts(m.edge_makers, 2 * m.num_edges) };
+        edge_makers.extend(e_ids.iter().zip(makers.chunks_exact(2)).flat_map(|(id, by)| by.iter().filter(|m| **m != 0).map(|m| (*id, *m))));
+        edge_makers.sort_unstable();
         let e_offs = unsafe { slice::from_raw_parts(m.edge_offsets, m.num_edges + 1) };
         let e_pts = unsafe { slice::from_raw_parts(m.edge_points_xyz, m.total_edge_points * 3) };
         let quantize = |val: f64| -> i64 { (val * 100.0).round() as i64 };
@@ -1112,7 +1210,7 @@ unsafe fn convert_c_mesh(m: &OcctMeshBufferC) -> BRepSceneMesh {
     }
 
     BRepSceneMesh {
-        positions_mm, normals, vertex_face_ids: v_fids, indices, faces, edges,
+        positions_mm, normals, vertex_face_ids: v_fids, indices, faces, edges, face_makers, edge_makers,
         bounds: aabb.is_valid().then_some(aabb),
     }
 }

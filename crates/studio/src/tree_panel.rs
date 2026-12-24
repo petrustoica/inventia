@@ -868,10 +868,10 @@ fn draw_part_studio_tree_panel(
                 if toggle_vis {
                     match node {
                         FeatureNode::Plane(pl) => {
-                            rpc.send(ClientRequest::SetFeatureVisibility { feature_id: pl.id, visible: !pl.visible });
+                            rpc.send(ClientRequest::SetFeatureVisibility { feature_ids: vec![pl.id], visible: !pl.visible });
                         }
                         FeatureNode::Sketch(sk) => {
-                            rpc.send(ClientRequest::SetFeatureVisibility { feature_id: sk.id, visible: !sk.visible });
+                            rpc.send(ClientRequest::SetFeatureVisibility { feature_ids: vec![sk.id], visible: !sk.visible });
                         }
                         _ => {}
                     }
@@ -920,7 +920,7 @@ fn draw_part_studio_tree_panel(
                         FeatureNode::Plane(pl) => {
                             if ui.button(if pl.visible { "Hide Plane" } else { "Show Plane" }).clicked() {
                                 rpc.send(ClientRequest::SetFeatureVisibility {
-                                    feature_id: pl.id,
+                                    feature_ids: vec![pl.id],
                                     visible: !pl.visible,
                                 });
                                 ui.close_menu();
@@ -940,30 +940,14 @@ fn draw_part_studio_tree_panel(
                             }
                         }
                         FeatureNode::Sketch(sk) => {
-                            if ui.button(if sk.visible { "Hide Sketch" } else { "Show Sketch" }).clicked() {
-                                rpc.send(ClientRequest::SetFeatureVisibility {
-                                    feature_id: sk.id,
-                                    visible: !sk.visible,
-                                });
-                                ui.close_menu();
-                            }
-                            if ui.button("Hide Other Sketches").clicked() {
-                                for r in crate::connector_tree::sketch_hide_requests(&features_clone, Some(sk.id)) {
-                                    rpc.send(r);
-                                }
-                                ui.close_menu();
-                            }
-                            if ui.button("Hide All Sketches").clicked() {
-                                for r in crate::connector_tree::sketch_hide_requests(&features_clone, None) {
-                                    rpc.send(r);
-                                }
+                            if crate::connector_tree::sketch_menu_items(ui, &features_clone, Some(sk.id), rpc) {
                                 ui.close_menu();
                             }
                         }
                         _ => {
                             if ui.add_enabled(!read_only, egui::Button::new("Toggle Visibility")).clicked() {
                                 rpc.send(ClientRequest::SetFeatureVisibility {
-                                    feature_id: node.id(),
+                                    feature_ids: vec![node.id()],
                                     visible: false,
                                 });
                                 ui.close_menu();
@@ -2020,10 +2004,14 @@ mod tests {
 
         // Sketches.
         let feats = vec![sketch(10), sketch(11), sketch(12)];
-        let others = sketch_hide_requests(&feats, Some(11));
-        assert_eq!(others.len(), 2);
-        assert!(others.iter().all(|r| matches!(r, ClientRequest::SetFeatureVisibility { feature_id, visible: false } if *feature_id != 11)));
-        assert_eq!(sketch_hide_requests(&feats, None).len(), 3);
+        // One request however many sketches: each one is a full answer from the node.
+        let ids = |r: Option<ClientRequest>| match r {
+            Some(ClientRequest::SetFeatureVisibility { feature_ids, visible: false }) => feature_ids,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(ids(sketch_hide_request(&feats, Some(11))), [10, 12]);
+        assert_eq!(ids(sketch_hide_request(&feats, None)), [10, 11, 12]);
+        assert!(sketch_hide_request(&[], None).is_none());
 
         // Planes: datum planes via ONE SetDatumDisplay, custom planes per feature.
         let mut ui = state_with_features(&[]);
@@ -2032,7 +2020,7 @@ mod tests {
         let others = plane_hide_requests(&ui, &feats, Some(KeepPlane::Datum(inventia_protocol::DatumKind::Front)));
         assert!(matches!(&others[0], ClientRequest::SetDatumDisplay { datums, visible: Some(false), .. }
             if *datums == vec![inventia_protocol::DatumKind::Top, inventia_protocol::DatumKind::Right]));
-        assert!(matches!(&others[1], ClientRequest::SetFeatureVisibility { feature_id: 20, visible: false }));
+        assert!(matches!(&others[1], ClientRequest::SetFeatureVisibility { feature_ids, visible: false } if feature_ids == &[20]));
         let all = plane_hide_requests(&ui, &feats, None);
         assert!(matches!(&all[0], ClientRequest::SetDatumDisplay { datums, .. } if datums.len() == 3));
         let from_custom = plane_hide_requests(&ui, &feats, Some(KeepPlane::Feature(20)));
@@ -2219,7 +2207,7 @@ mod tests {
             .0
             .into_iter()
             .filter_map(|r| match r {
-                ClientRequest::SetFeatureVisibility { feature_id, visible } => Some((feature_id, visible)),
+                ClientRequest::SetFeatureVisibility { feature_ids, visible } => Some((feature_ids[0], visible)),
                 _ => None,
             })
             .collect()

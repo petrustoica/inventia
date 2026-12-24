@@ -64,11 +64,35 @@ pub fn point_in_polygon(pt: DVec2, poly: &[DVec2]) -> bool {
     inside
 }
 
+/// What pass 1 of [`triangulate_ccw_polygon`] knows about the ear at a vertex.
+#[derive(Clone, Copy, PartialEq)]
+enum Ear {
+    Unknown,
+    Flat,
+    Blocked,
+    /// Can be clipped; its score (smallest first).
+    Free(f64),
+}
+
 pub fn triangulate_ccw_polygon(poly: &[DVec2]) -> Vec<[DVec2; 3]> {
     let mut tris = Vec::new();
     if poly.len() < 3 { return tris; }
     let mut indices: Vec<usize> = (0..poly.len()).collect();
     let mut guard = poly.len() * poly.len() + 16;
+    // Clipping a vertex changes the ears of its two neighbours, and frees those it was inside of.
+    let mut ears = vec![Ear::Unknown; poly.len()];
+    let clip = |indices: &mut Vec<usize>, ears: &mut [Ear], k: usize| {
+        let gone = poly[indices.remove(k)];
+        let m = indices.len();
+        ears[indices[(k + m - 1) % m]] = Ear::Unknown;
+        ears[indices[k % m]] = Ear::Unknown;
+        for k in 0..m {
+            let (a, b, c) = (poly[indices[(k + m - 1) % m]], poly[indices[k]], poly[indices[(k + 1) % m]]);
+            if ears[indices[k]] == Ear::Blocked && point_in_triangle(gone, a, b, c) {
+                ears[indices[k]] = Ear::Unknown;
+            }
+        }
+    };
     while indices.len() > 3 && guard > 0 {
         guard -= 1;
         let m = indices.len();
@@ -84,27 +108,34 @@ pub fn triangulate_ccw_polygon(poly: &[DVec2]) -> Vec<[DVec2; 3]> {
 
         // Pass 1: Strict convex ear (area > 1e-7 => cross > 2e-7) with no vertices inside.
         // Select the ear with the best score: shortest diagonal / best min angle to avoid long skinny triangles.
-        let mut best_pass1: Option<(usize, f64)> = None;
         for k in 0..m {
             let (ia, ib, ic, a, b, c, cross) = get_tri(k);
-            if cross <= 2e-7 { continue; }
-            let any_inside = indices.iter().any(|&ip| {
-                ip != ia && ip != ib && ip != ic && point_in_triangle(poly[ip], a, b, c)
-            });
-            if !any_inside {
-                let diag_sq = (c - a).length_squared();
-                let min_ang = triangle_min_angle(a, b, c);
-                let score = diag_sq / (min_ang + 1e-3);
-                if best_pass1.is_none_or(|(_, best_s)| score < best_s) {
-                    best_pass1 = Some((k, score));
-                }
+            if ears[ib] != Ear::Unknown {
+                continue;
+            }
+            let free = cross > 2e-7
+                && !indices.iter().any(|&ip| ip != ia && ip != ib && ip != ic && point_in_triangle(poly[ip], a, b, c));
+            ears[ib] = if cross <= 2e-7 {
+                Ear::Flat
+            } else if free {
+                Ear::Free((c - a).length_squared() / (triangle_min_angle(a, b, c) + 1e-3))
+            } else {
+                Ear::Blocked
+            };
+        }
+        let mut best_pass1: Option<(usize, f64)> = None;
+        for (k, ib) in indices.iter().enumerate() {
+            if let Ear::Free(score) = ears[*ib]
+                && best_pass1.is_none_or(|(_, best_s)| score < best_s)
+            {
+                best_pass1 = Some((k, score));
             }
         }
 
         if let Some((best_k, _)) = best_pass1 {
             let (_, _, _, a, b, c, _) = get_tri(best_k);
             tris.push([a, b, c]);
-            indices.remove(best_k);
+            clip(&mut indices, &mut ears, best_k);
             continue;
         }
 
@@ -138,7 +169,7 @@ pub fn triangulate_ccw_polygon(poly: &[DVec2]) -> Vec<[DVec2; 3]> {
         if let Some((best_k, _)) = best_pass2 {
             let (_, _, _, a, b, c, _) = get_tri(best_k);
             tris.push([a, b, c]);
-            indices.remove(best_k);
+            clip(&mut indices, &mut ears, best_k);
             continue;
         }
 
@@ -168,13 +199,13 @@ pub fn triangulate_ccw_polygon(poly: &[DVec2]) -> Vec<[DVec2; 3]> {
         if let Some((best_k, _, _)) = best_pass3 {
             let (_, _, _, a, b, c, _) = get_tri(best_k);
             tris.push([a, b, c]);
-            indices.remove(best_k);
+            clip(&mut indices, &mut ears, best_k);
             continue;
         }
 
         // Every remaining vertex is collinear or reflex: drop one without emitting a
         // (zero-area or clockwise) triangle.
-        indices.remove(0);
+        clip(&mut indices, &mut ears, 0);
     }
     if indices.len() == 3 {
         let (a, b, c) = (poly[indices[0]], poly[indices[1]], poly[indices[2]]);

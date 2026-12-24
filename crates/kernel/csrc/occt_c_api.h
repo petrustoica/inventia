@@ -38,6 +38,7 @@ typedef struct OcctFaceInfoC {
     double param0[3];      // Plane: origin | Cylinder: axis_origin
     double param1[3];      // Plane: outward normal | Cylinder: axis_dir
     double radius_mm;      // Cylinder: radius
+    uint64_t maker;        // feature that made it; 0 = unknown
 } OcctFaceInfoC;
 
 typedef struct OcctMeshBufferC {
@@ -53,6 +54,7 @@ typedef struct OcctMeshBufferC {
     size_t num_faces;
 
     uint32_t* edge_ids;         // num_edges (local_edge_index)
+    uint64_t* edge_makers;      // 2 * num_edges (features of the adjacent faces, 0 = none)
     uint32_t* edge_offsets;     // num_edges + 1 (offsets into edge_points_xyz / 3)
     float* edge_points_xyz;     // 3 * total_edge_points
     size_t num_edges;
@@ -146,6 +148,10 @@ int occt_explode_solids(
 );
 
 void occt_free_shape_array(OcctShapeHandle** arr, size_t count);
+
+/// Smallest distance between two shapes (0 = they touch or overlap) and where it is:
+/// out = distance, point on a (3), point on b (3). Returns 1 on success.
+int occt_shape_distance(const OcctShapeHandle* a, const OcctShapeHandle* b, double out[7], char** out_error);
 
 int occt_shapes_intersect_or_touch(
     const OcctShapeHandle* a,

@@ -405,6 +405,7 @@ pub fn is_mutating_request(req: &ClientRequest) -> bool {
             | ClientRequest::ExportSelectedStep { .. }
             | ClientRequest::ExportFaceDxf { .. }
             | ClientRequest::ExportDrawing { .. }
+            | ClientRequest::InspectBodies { .. }
             | ClientRequest::RequestPeersList
             | ClientRequest::SpectatePeer { .. }
             | ClientRequest::SendViewportState { .. }

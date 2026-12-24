@@ -807,6 +807,17 @@ impl ServerEngine {
         h.finish()
     }
 
+    /// The exact shape of an instance where it stands. `None` for linked, configured or derived
+    /// parts: only their meshes are known.
+    pub(crate) fn placed_shape(&self, inst: &AssemblyInstance) -> Option<inventia_kernel::occt_ffi::OcctShape> {
+        if inst.external_doc_path.is_some() || !inst.config_overrides.is_empty() {
+            return None;
+        }
+        let tab = self.tabs.iter().find(|t| t.id == inst.source_tab_id && t.is_part_studio())?;
+        let body = tab.kernel.cached_bodies.iter().find(|b| b.0 == inst.source_part_id)?;
+        body.3.transform(DVec3::from_array(inst.translation_mm), instance_rotation_rad(inst.rotation_deg)).ok()
+    }
+
     fn evaluate_drawing_view(&self, view: &DrawingView) -> EvaluatedView {
         let mut geometry = DrawingViewGeometry { view_id: view.id, ..Default::default() };
         let fail = |mut g: DrawingViewGeometry, e: String| {
@@ -835,15 +846,7 @@ impl ServerEngine {
                 let mut shapes = Vec::new();
                 let mut skipped = 0usize;
                 for inst in tab.assembly_instances.iter().filter(|i| i.visible) {
-                    let local = inst.external_doc_path.is_none() && inst.config_overrides.is_empty();
-                    let body = local
-                        .then(|| self.tabs.iter().find(|t| t.id == inst.source_tab_id && t.is_part_studio()))
-                        .flatten()
-                        .and_then(|t| t.kernel.cached_bodies.iter().find(|b| b.0 == inst.source_part_id));
-                    let placed = body.and_then(|b| {
-                        b.3.transform(DVec3::from_array(inst.translation_mm), instance_rotation_rad(inst.rotation_deg)).ok()
-                    });
-                    match placed {
+                    match self.placed_shape(inst) {
                         Some(s) => shapes.push(s),
                         None => skipped += 1,
                     }

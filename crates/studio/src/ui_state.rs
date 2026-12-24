@@ -424,6 +424,8 @@ pub struct ClientUiState {
     pub creating_mate_reference: bool,
     /// Viewport context menu position in egui logical points (not physical pixels).
     pub viewport_context_menu_pos: Option<[f32; 2]>,
+    /// The sketch the viewport menu was opened on.
+    pub context_menu_sketch: Option<FeatureId>,
     /// egui points per physical pixel of the window (DPI scale), set by the shell; converts
     /// physical cursor positions to egui points.
     pub pixels_per_point: f32,
@@ -702,6 +704,7 @@ impl ClientUiState {
             new_mc_locked: None,
             creating_mate_reference: false,
             viewport_context_menu_pos: None,
+            context_menu_sketch: None,
             pixels_per_point: 1.0,
             viewport_rect: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -2360,6 +2363,7 @@ impl ClientUiState {
             folders: self.snapshot.folders.clone(),
             mate_references: self.snapshot.mate_references.clone(),
             hidden_connectors: self.snapshot.hidden_connector_ids.clone(),
+            part_ids: Vec::new(),
         };
         self.cached_saved_tabs.insert(active_id, saved);
     }
