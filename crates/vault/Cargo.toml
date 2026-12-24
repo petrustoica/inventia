@@ -1,0 +1,20 @@
+[package]
+name = "inventia-vault"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+inventia-math.workspace = true
+inventia-protocol.workspace = true
+serde.workspace = true
+# float_roundtrip: f64 values must survive JSON round-trips bit-exactly (stable hashes).
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+thiserror.workspace = true
+log.workspace = true
+rusqlite = { version = "0.43", features = ["bundled"] }
+blake3 = "1.5"
+argon2 = "0.5"
+getrandom = "0.2"
+hex = "0.4"

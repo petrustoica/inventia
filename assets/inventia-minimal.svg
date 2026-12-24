@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" shape-rendering="geometricPrecision">
+  <defs>
+    <clipPath id="clip-inner">
+      <path d="M20.6,34.61 A0.8,0.8 0 0 1 21.3,33.42 L98.7,33.42 A0.8,0.8 0 0 1 99.4,34.61 L60.7,105.09 A0.8,0.8 0 0 1 59.3,105.09 Z" />
+    </clipPath>
+  </defs>
+  <g>
+    <!-- Outer Blueprint Plates (Unclipped Uniform Stroke) -->
+    <path d="M61.35,10.68 A3,3 0 0 0 58.65,10.68 L21.85,29.22 A0.37,0.37 0 0 0 22.01,29.92 L97.99,29.92 A0.37,0.37 0 0 0 98.15,29.22 Z" fill="#E2E8F0" fill-opacity="0.150" stroke="#E2E8F0" stroke-width="1.7" stroke-linejoin="round" />
+    <path d="M21.79,82.49 A3,3 0 0 1 20.55,80.27 L17.42,37.55 A0.37,0.37 0 0 1 18.11,37.35 L55.91,106.2 A0.37,0.37 0 0 1 55.38,106.67 Z" fill="#E2E8F0" fill-opacity="0.080" stroke="#E2E8F0" stroke-width="1.7" stroke-linejoin="round" />
+    <path d="M98.21,82.49 A3,3 0 0 0 99.45,80.27 L102.58,37.55 A0.37,0.37 0 0 0 101.89,37.35 L64.09,106.2 A0.37,0.37 0 0 0 64.62,106.67 Z" fill="#E2E8F0" fill-opacity="0.035" stroke="#E2E8F0" stroke-width="1.7" stroke-linejoin="round" />
+    <!-- Inner Isometric Core -->
+    <g clip-path="url(#clip-inner)">
+      <polygon points="60,57.78 16.99,31.67 103.01,31.67" fill="#E2E8F0" fill-opacity="0.280" />
+      <polygon points="60,57.78 16.99,31.67 60,110" fill="#E2E8F0" fill-opacity="0.160" />
+      <polygon points="60,57.78 103.01,31.67 60,110" fill="#E2E8F0" fill-opacity="0.070" />
+      <line x1="60" y1="57.78" x2="16.99" y2="31.67" stroke="#E2E8F0" stroke-width="1.35" stroke-opacity="0.92" stroke-linecap="round" />
+      <line x1="60" y1="57.78" x2="103.01" y2="31.67" stroke="#E2E8F0" stroke-width="1.35" stroke-opacity="0.92" stroke-linecap="round" />
+      <line x1="60" y1="57.78" x2="60" y2="110" stroke="#E2E8F0" stroke-width="1.15" stroke-opacity="0.58" stroke-linecap="round" />
+    </g>
+    <path d="M20.6,34.61 A0.8,0.8 0 0 1 21.3,33.42 L98.7,33.42 A0.8,0.8 0 0 1 99.4,34.61 L60.7,105.09 A0.8,0.8 0 0 1 59.3,105.09 Z" fill="none" stroke="#E2E8F0" stroke-width="1.95" stroke-linejoin="round" />
+  </g>
+</svg>

@@ -1,0 +1,21 @@
+[package]
+name = "inventia-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Inventia MCP server (stdio): AI tools over the local node's wire protocol, off by default"
+
+[[bin]]
+name = "inventia-mcp"
+path = "src/main.rs"
+
+[dependencies]
+inventia-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+# Test node only (`start_node` on 127.0.0.1:0); the binary never links the server.
+inventia-server = { path = "../server" }
+inventia-math.workspace = true

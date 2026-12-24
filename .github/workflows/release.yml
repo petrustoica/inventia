@@ -1,0 +1,120 @@
+name: Release Build & Packaging
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-release-windows:
+    name: Build & Release Windows (x64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install NSIS
+        run: |
+          choco install nsis --no-progress
+          echo "C:\Program Files (x86)\NSIS" >> $env:GITHUB_PATH
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Stage Prebuilt OpenCASCADE SDK
+        run: python deploy/setup_occt.py
+
+      - name: Build Release & Compile Windows Installer
+        run: python deploy/build_installer.py
+
+      - name: Publish GitHub Release Assets
+        uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        with:
+          name: Inventia ${{ github.ref_name }} (alpha)
+          draft: false
+          # Not marked "pre-release": the update check reads releases/latest, which skips those.
+          prerelease: false
+          body: |
+            Alpha: expect bugs, and no migration of documents between versions. The Linux packages are experimental.
+          generate_release_notes: true
+          files: |
+            dist/Inventia-Setup-x64.exe
+            dist/Inventia-Portable-win64.zip
+            dist/version.json
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  build-release-linux:
+    name: Build & Release Linux (x64 AppImage + tar.gz)
+    runs-on: ubuntu-latest
+    # manylinux_2_28 (glibc 2.28) so the package runs on current Debian/Ubuntu, Fedora and Arch.
+    container:
+      image: quay.io/pypa/manylinux_2_28_x86_64
+    timeout-minutes: 240
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Use Python 3.12 from the image
+        run: echo "/opt/python/cp312-cp312/bin" >> "$GITHUB_PATH"
+
+      - name: Linux package recipe tests
+        run: python -I deploy/test_package_linux.py
+
+      - name: Cache OpenCASCADE build
+        id: occt-cache
+        uses: actions/cache@v4
+        with:
+          path: vendor/occt/opencascade-8.0.2-linux-x64
+          key: occt-8.0.2-manylinux_2_28-${{ hashFiles('deploy/setup_occt.py', 'deploy/_common.py') }}
+
+      - name: Build OpenCASCADE 8.0.2 from source
+        if: steps.occt-cache.outputs.cache-hit != 'true'
+        run: python deploy/setup_occt.py --jobs "$(nproc)"
+
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build tar.gz, AppImage and version.json
+        # Downloads the pinned appimagetool and checks its SHA-256 (APPIMAGETOOL_SHA256 in
+        # deploy/package_linux.py); the tool runs with --appimage-extract-and-run (no FUSE here).
+        run: python deploy/build_installer.py --download-appimagetool
+
+      - name: Publish GitHub Release Assets
+        uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        with:
+          name: Inventia ${{ github.ref_name }} (alpha)
+          draft: false
+          prerelease: false
+          files: |
+            dist/Inventia-x86_64.AppImage
+            dist/Inventia-Portable-linux-x64.tar.gz
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

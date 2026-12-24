@@ -1,0 +1,75 @@
+#pragma once
+
+#include <TopoDS_Shape.hxx>
+#include <BRepGProp.hxx>
+#include <GProp_GProps.hxx>
+#include <ShapeUpgrade_UnifySameDomain.hxx>
+#include <TopTools_ShapeMapHasher.hxx>
+#include <memory>
+#include <string>
+#include <cstdint>
+#include <cstring>
+#include <unordered_map>
+#include <vector>
+
+/// Persistent face name: `key` identifies the face across rebuilds (derived from the
+/// creating feature id, the generating sketch entity / sub-shape and a role, then carried through
+/// OCCT's own operation history). `age` orders names oldest-first when local ids are allocated
+/// (the creating feature id's counter), so newer geometry never takes an older face's id.
+struct SubName {
+    uint64_t key;
+    uint32_t age;
+};
+
+inline bool sub_name_older(const SubName& a, const SubName& b) {
+    return a.age != b.age ? a.age < b.age : a.key < b.key;
+}
+
+/// Face -> persistent name, keyed by `IsSame` (TShape + location, orientation ignored).
+using NameMap = std::unordered_map<TopoDS_Shape, SubName, TopTools_ShapeMapHasher, TopTools_ShapeMapHasher>;
+
+/// Inserts `n` for `s`; when two names land on one face the older name wins (order-independent).
+inline void put_name(NameMap& m, const TopoDS_Shape& s, const SubName& n) {
+    auto it = m.find(s);
+    if (it == m.end()) m.emplace(s, n);
+    else if (sub_name_older(n, it->second)) it->second = n;
+}
+
+struct OcctShapeHandle {
+    TopoDS_Shape shape;
+    /// Persistent names of every face of `shape` (see occt_naming.h; always complete for handles
+    /// built by `naming::make_handle`). Null = never named: ids then use geometric fallback names.
+    std::shared_ptr<const NameMap> names;
+};
+
+inline char* dup_cstr(const std::string& s) {
+    char* out = new char[s.size() + 1];
+    std::memcpy(out, s.c_str(), s.size() + 1);
+    return out;
+}
+
+inline void set_err(char** out_error, const std::string& msg) {
+    if (out_error) *out_error = dup_cstr(msg);
+}
+
+template<typename T>
+inline void copy_buf(const std::vector<T>& v, T*& out) {
+    out = new T[v.size()];
+    std::memcpy(out, v.data(), v.size() * sizeof(T));
+}
+
+inline void fix_volume_orientation(TopoDS_Shape& solid) {
+    GProp_GProps vprops;
+    BRepGProp::VolumeProperties(solid, vprops);
+    if (vprops.Mass() < 0.0) solid.Reverse();
+}
+
+inline TopoDS_Shape unify_same_domain(const TopoDS_Shape& s) {
+    if (s.IsNull()) return s;
+    try {
+        ShapeUpgrade_UnifySameDomain up(s, Standard_True, Standard_True, Standard_True);
+        up.Build();
+        if (!up.Shape().IsNull()) return up.Shape();
+    } catch (...) {}
+    return s;
+}

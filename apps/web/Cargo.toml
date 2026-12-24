@@ -1,0 +1,46 @@
+[package]
+name = "inventia-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Inventia browser client (wasm32): one instance and one gateway WebSocket per browser tab"
+
+[lib]
+# cdylib: the wasm module wasm-bindgen turns into the static web app (build.py).
+# rlib: native unit tests of the platform-neutral modules (`wire`, `client`, `scene`).
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+inventia-client-core = { path = "../../crates/client" }
+inventia-math.workspace = true
+# Without `net` (rustls / ring / sockets): does not build for wasm32-unknown-unknown.
+inventia-protocol = { path = "../../crates/protocol", default-features = false }
+inventia-render.workspace = true
+glam.workspace = true
+log.workspace = true
+
+# The browser shell only exists on wasm32; native builds compile (and test) the platform-neutral
+# modules without eframe / web-sys.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+egui.workspace = true
+# eframe 0.31 (MIT OR Apache-2.0): egui web runner on a <canvas>, wgpu renderer only (no glow).
+eframe = { version = "0.31", default-features = false, features = ["wgpu", "default_fonts"] }
+# WebGPU where the browser has it, WebGL2 otherwise (Firefox without WebGPU, older Chromium).
+wgpu = { workspace = true, features = ["webgpu", "webgl"] }
+# MIT OR Apache-2.0 (rustwasm).
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "BinaryType",
+    "CloseEvent",
+    "Document",
+    "Event",
+    "HtmlCanvasElement",
+    "Location",
+    "MessageEvent",
+    "Storage",
+    "WebSocket",
+    "Window",
+] }

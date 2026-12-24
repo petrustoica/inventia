@@ -1,0 +1,1105 @@
+#![allow(unsafe_code)]
+
+use std::ffi::{CStr, CString, c_char, c_int};
+use std::path::Path;
+use std::ptr::NonNull;
+use std::slice;
+
+use inventia_math::{Aabb3, DVec3, PlaneFrame3, Vec3};
+use inventia_protocol::{
+    BRepSceneMesh, BooleanOp, ChamferMode, EdgePolyline, EdgeRef, ExtrudeMode, FaceDescriptor,
+    FaceSurfaceKind,
+};
+
+use crate::KernelError;
+
+#[repr(C)]
+struct OcctShapeHandle {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct OcctWireSegC {
+    pub kind: u32,
+    pub p0: [f64; 2],
+    pub pmid: [f64; 2],
+    pub p1: [f64; 2],
+}
+
+pub type OcctWireSeg2DC = OcctWireSegC;
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct OcctWireLoopC {
+    pub segs: *const OcctWireSegC,
+    pub num_segs: usize,
+    pub parent_loop: i32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct OcctSpineSeg3DC {
+    pub p0: [f64; 3],
+    pub p1: [f64; 3],
+    pub is_arc: c_int,
+    pub mid: [f64; 3],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct OcctEdgeRefC {
+    pub local_edge_index: u32,
+    pub midpoint_mm: [f64; 3],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct OcctMassPropsC {
+    pub volume_mm3: f64,
+    pub surface_area_mm2: f64,
+    pub center_of_mass_mm: [f64; 3],
+    pub inertia_at_com_mm5: [[f64; 3]; 3],
+}
+
+#[repr(C)]
+struct OcctStepPartC {
+    shape: *const OcctShapeHandle,
+    name_utf8: *const c_char,
+    has_color: c_int,
+    color_rgba: [f32; 4],
+    material_name_utf8: *const c_char,
+    density_g_cm3: f64,
+}
+
+#[repr(C)]
+struct OcctStepPartMetaC {
+    name_utf8: *mut c_char,
+    has_color: c_int,
+    color_rgba: [f32; 4],
+    material_name_utf8: *mut c_char,
+    density_g_cm3: f64,
+}
+
+/// One part of a STEP export: a product named `name`, coloured `color_rgba` (sRGB 0..1)
+/// and tagged with a material name + density (g/cm^3). `None` fields are left out of the file.
+#[derive(Clone, Copy)]
+pub struct StepPart<'a> {
+    pub shape: &'a OcctShape,
+    pub name: Option<&'a str>,
+    pub color_rgba: Option<[f32; 4]>,
+    /// `(material name, density g/cm^3)`.
+    pub material: Option<(&'a str, f64)>,
+}
+
+/// Part metadata read back from a STEP file (one entry per top-level product, in file order).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StepPartMeta {
+    pub name: Option<String>,
+    pub color_rgba: Option<[f32; 4]>,
+    /// `(material name, density g/cm^3)`.
+    pub material: Option<(String, f64)>,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct OcctFaceInfoC {
+    face_id: u32,
+    surface_kind: u32,
+    area_mm2: f64,
+    param0: [f64; 3],
+    param1: [f64; 3],
+    radius_mm: f64,
+}
+
+#[repr(C)]
+struct OcctMeshBufferC {
+    positions_xyz: *mut f32,
+    normals_xyz: *mut f32,
+    vertex_face_ids: *mut u32,
+    num_vertices: usize,
+    indices: *mut u32,
+    num_indices: usize,
+    faces: *mut OcctFaceInfoC,
+    num_faces: usize,
+    edge_ids: *mut u32,
+    edge_offsets: *mut u32,
+    edge_points_xyz: *mut f32,
+    num_edges: usize,
+    total_edge_points: usize,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct OcctProjCurveC {
+    kind: u32,
+    visible: u32,
+    p0: [f64; 2],
+    p1: [f64; 2],
+    center: [f64; 2],
+    radius: f64,
+    a0: f64,
+    a1: f64,
+    pts_offset: u32,
+    pts_count: u32,
+}
+
+#[repr(C)]
+struct OcctProjResultC {
+    curves: *mut OcctProjCurveC,
+    num_curves: usize,
+    points_xy: *mut f64,
+    num_points: usize,
+}
+
+unsafe extern "C" {
+    fn occt_project_hlr(
+        shapes: *const *const OcctShapeHandle, num_shapes: usize,
+        toward_viewer: *const f64, up: *const f64, deflection_mm: f64,
+        out: *mut OcctProjResultC, out_error: *mut *mut c_char,
+    ) -> c_int;
+    fn occt_free_projection(result: *mut OcctProjResultC);
+
+    fn occt_get_version() -> *const c_char;
+    fn occt_copy_shape(handle: *const OcctShapeHandle) -> *mut OcctShapeHandle;
+    fn occt_free_shape(handle: *mut OcctShapeHandle);
+    fn occt_free_error(err_str: *mut c_char);
+    fn occt_free_mesh(mesh: *mut OcctMeshBufferC);
+
+    fn occt_extrude_planar_loops(
+        origin: *const f64, u_axis: *const f64, v_axis: *const f64, normal: *const f64,
+        segs: *const OcctWireSegC, wire_seg_offsets: *const u32, parent_loop: *const i32,
+        num_loops: usize, depth_mm: f64, symmetric: c_int, feature_id: u64, seg_tags: *const u64,
+        out_error: *mut *mut c_char,
+    ) -> *mut OcctShapeHandle;
+
+    fn occt_revolve_planar_loops(
+        origin: *const f64, u_axis: *const f64, v_axis: *const f64, normal: *const f64,
+        segs: *const OcctWireSegC, wire_seg_offsets: *const u32, parent_loop: *const i32,
+        num_loops: usize, axis_origin: *const f64, axis_dir: *const f64,
+        angle_rad: f64, symmetric: c_int, feature_id: u64, seg_tags: *const u64,
+        out_error: *mut *mut c_char,
+    ) -> *mut OcctShapeHandle;
+
+    fn occt_combine_shapes(
+        base: *const OcctShapeHandle, tool: *const OcctShapeHandle, op_mode: c_int,
+        out_error: *mut *mut c_char,
+    ) -> *mut OcctShapeHandle;
+
+    fn occt_explode_solids(
+        handle: *const OcctShapeHandle, out_solids: *mut *mut *mut OcctShapeHandle,
+        out_count: *mut usize, out_error: *mut *mut c_char,
+    ) -> c_int;
+
+    fn occt_free_shape_array(arr: *mut *mut OcctShapeHandle, count: usize);
+
+    fn occt_shapes_intersect_or_touch(
+        a: *const OcctShapeHandle, b: *const OcctShapeHandle,
+    ) -> c_int;
+
+    fn occt_fillet_edges(
+        shape: *const OcctShapeHandle, edges: *const OcctEdgeRefC, num_edges: usize,
+        radius_mm: f64, feature_id: u64, out_error: *mut *mut c_char,
+    ) -> *mut OcctShapeHandle;
+
+    fn occt_chamfer_edges(
+        shape: *const OcctShapeHandle, edges: *const OcctEdgeRefC, num_edges: usize,
+        mode: c_int, dist1_mm: f64, dist2_mm: f64, flip_direction: c_int,
+        feature_id: u64, out_error: *mut *mut c_char,
+    ) -> *mut OcctShapeHandle;
+
+    fn occt_mirror_shape(
+        shape: *const OcctShapeHandle, plane_origin: *const f64,
+        plane_normal: *const f64, plane_u_axis: *const f64,
+        out_error: *mut *mut c_char,
+    ) -> *mut OcctShapeHandle;
+
+    fn occt_make_compound(
+        shapes: *const *const OcctShapeHandle, num_shapes: usize,
+        out_error: *mut *mut c_char,
+    ) -> *mut OcctShapeHandle;
+
+    fn occt_transform_solid(
+        shape: *const OcctShapeHandle, translation: *const f64,
+        rotation_rad: *const f64, out_error: *mut *mut c_char,
+    ) -> *mut OcctShapeHandle;
+
+    fn occt_locate_shape(
+        shape: *const OcctShapeHandle, translation: *const f64,
+        rotation_rad: *const f64, out_error: *mut *mut c_char,
+    ) -> *mut OcctShapeHandle;
+
+    fn occt_tessellate_shape(
+        shape: *const OcctShapeHandle, linear_deflection_mm: f64,
+        angular_deflection_rad: f64, out_mesh: *mut OcctMeshBufferC,
+        out_error: *mut *mut c_char,
+    ) -> c_int;
+
+    fn occt_tessellate_shape_adaptive(
+        shape: *const OcctShapeHandle, num_parts_hint: usize,
+        out_mesh: *mut OcctMeshBufferC, out_error: *mut *mut c_char,
+    ) -> c_int;
+
+    fn occt_export_step_parts(
+        parts: *const OcctStepPartC, num_parts: usize, utf8_path: *const c_char, out_error: *mut *mut c_char,
+    ) -> c_int;
+
+    fn occt_read_step_part_meta(
+        utf8_path: *const c_char, out_parts: *mut *mut OcctStepPartMetaC, out_count: *mut usize,
+        out_error: *mut *mut c_char,
+    ) -> c_int;
+
+    fn occt_free_step_part_meta(parts: *mut OcctStepPartMetaC, count: usize);
+
+    fn occt_compute_mass_props(
+        handle: *const OcctShapeHandle, out_props: *mut OcctMassPropsC, out_error: *mut *mut c_char,
+    ) -> c_int;
+
+    fn occt_extrude_face_ref(
+        part_shape: *const OcctShapeHandle, local_face_index: u32,
+        centroid_mm: *const f64, normal_hint: *const f64,
+        depth_mm: f64, symmetric: c_int, feature_id: u64, out_error: *mut *mut c_char,
+    ) -> *mut OcctShapeHandle;
+
+    fn occt_import_step(
+        utf8_path: *const c_char, out_error: *mut *mut c_char,
+    ) -> *mut OcctShapeHandle;
+
+    fn occt_sweep_wire_segments(
+        profile_loops: *const OcctWireLoopC,
+        num_profile_loops: usize,
+        profile_origin: *const f64,
+        profile_u: *const f64,
+        profile_v: *const f64,
+        profile_normal: *const f64,
+        path_segs: *const OcctWireSeg2DC,
+        num_path_segs: usize,
+        path_origin: *const f64,
+        path_u: *const f64,
+        path_v: *const f64,
+        feature_id: u64,
+        seg_tags: *const u64,
+        out_error: *mut c_char,
+        err_cap: usize,
+    ) -> *mut OcctShapeHandle;
+
+    fn occt_sweep_wire_along_3d_points(
+        profile_loops: *const OcctWireLoopC,
+        num_profile_loops: usize,
+        profile_origin: *const f64,
+        profile_u: *const f64,
+        profile_v: *const f64,
+        profile_normal: *const f64,
+        spine_segs: *const OcctSpineSeg3DC,
+        num_spine_segs: usize,
+        out_error: *mut c_char,
+        err_cap: usize,
+    ) -> *mut OcctShapeHandle;
+
+    fn occt_sweep_planar_loops(
+        profile_origin: *const f64,
+        profile_u_axis: *const f64,
+        profile_v_axis: *const f64,
+        profile_normal: *const f64,
+        profile_segs: *const OcctWireSegC,
+        profile_wire_seg_offsets: *const u32,
+        profile_parent_loop: *const i32,
+        num_profile_loops: usize,
+        spine_segs: *const OcctSpineSeg3DC,
+        num_spine_segs: usize,
+        feature_id: u64,
+        seg_tags: *const u64,
+        out_error: *mut *mut c_char,
+    ) -> *mut OcctShapeHandle;
+
+    fn occt_revolve_shape(
+        shape: *const OcctShapeHandle,
+        axis_origin: *const f64,
+        axis_dir: *const f64,
+        angle_rad: f64,
+        out_error: *mut *mut c_char,
+    ) -> *mut OcctShapeHandle;
+}
+
+fn take_c_error(err_ptr: *mut c_char, fallback: &str) -> KernelError {
+    if err_ptr.is_null() {
+        return KernelError::Occt(fallback.to_string());
+    }
+    let msg = unsafe { CStr::from_ptr(err_ptr).to_string_lossy().into_owned() };
+    unsafe { occt_free_error(err_ptr) };
+    KernelError::Occt(msg)
+}
+
+pub fn occt_version() -> String {
+    unsafe {
+        let ptr = occt_get_version();
+        if ptr.is_null() {
+            "unknown".to_string()
+        } else {
+            format!("OCCT {}", CStr::from_ptr(ptr).to_string_lossy())
+        }
+    }
+}
+
+/// Persistent-naming input of a profile sweep: the creating feature and one sketch entity
+/// tag per profile segment (`seg_tags.len() == wire.segs.len()`, or empty = untagged).
+/// See [`crate::sketch_loops::profile_segment_tags`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProfileNaming<'a> {
+    pub feature_id: u64,
+    pub seg_tags: &'a [u64],
+}
+
+impl ProfileNaming<'_> {
+    /// No naming input: faces get deterministic geometric names.
+    pub const NONE: ProfileNaming<'static> = ProfileNaming { feature_id: 0, seg_tags: &[] };
+
+    fn tags_ptr(&self, num_segs: usize) -> *const u64 {
+        if self.seg_tags.len() == num_segs && num_segs > 0 { self.seg_tags.as_ptr() } else { std::ptr::null() }
+    }
+}
+
+/// Safe RAII handle around an OpenCASCADE `TopoDS_Shape`.
+///
+/// Every face carries a persistent name (`csrc/occt_naming.h`) carried through OCCT's
+/// operation history, so the face / edge ids of [`OcctShape::tessellate`] survive upstream edits.
+pub struct OcctShape {
+    ptr: NonNull<OcctShapeHandle>,
+}
+
+unsafe impl Send for OcctShape {}
+
+impl Clone for OcctShape {
+    fn clone(&self) -> Self {
+        let raw = unsafe { occt_copy_shape(self.ptr.as_ptr()) };
+        Self { ptr: NonNull::new(raw).expect("occt_copy_shape returned null") }
+    }
+}
+
+impl Drop for OcctShape {
+    fn drop(&mut self) {
+        unsafe { occt_free_shape(self.ptr.as_ptr()) };
+    }
+}
+
+impl OcctShape {
+    pub fn extrude_wire(
+        frame: PlaneFrame3,
+        wire: &crate::sketch_loops::ExactClassifiedWire,
+        depth_mm: f64,
+        symmetric: bool,
+    ) -> Result<Self, KernelError> {
+        Self::extrude_wire_named(frame, wire, depth_mm, symmetric, ProfileNaming::NONE)
+    }
+
+    /// [`OcctShape::extrude_wire`] with persistent face names from `naming`.
+    pub fn extrude_wire_named(
+        frame: PlaneFrame3,
+        wire: &crate::sketch_loops::ExactClassifiedWire,
+        depth_mm: f64,
+        symmetric: bool,
+        naming: ProfileNaming<'_>,
+    ) -> Result<Self, KernelError> {
+        let (org, u, v, n) = (
+            frame.origin.to_array(),
+            frame.u_axis.to_array(),
+            frame.v_axis.to_array(),
+            frame.normal.to_array(),
+        );
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let raw = unsafe {
+            occt_extrude_planar_loops(
+                org.as_ptr(), u.as_ptr(), v.as_ptr(), n.as_ptr(),
+                wire.segs.as_ptr(), wire.wire_seg_offsets.as_ptr(), wire.parent_loop.as_ptr(),
+                wire.num_loops(), depth_mm, i32::from(symmetric),
+                naming.feature_id, naming.tags_ptr(wire.segs.len()), &mut err_ptr,
+            )
+        };
+        NonNull::new(raw)
+            .map(|ptr| Self { ptr })
+            .ok_or_else(|| take_c_error(err_ptr, "occt_extrude_planar_loops returned null"))
+    }
+
+    pub fn revolve_wire(
+        frame: PlaneFrame3,
+        wire: &crate::sketch_loops::ExactClassifiedWire,
+        axis_origin: DVec3,
+        axis_dir: DVec3,
+        angle_rad: f64,
+        symmetric: bool,
+    ) -> Result<Self, KernelError> {
+        Self::revolve_wire_named(frame, wire, axis_origin, axis_dir, angle_rad, symmetric, ProfileNaming::NONE)
+    }
+
+    /// [`OcctShape::revolve_wire`] with persistent face names from `naming`.
+    pub fn revolve_wire_named(
+        frame: PlaneFrame3,
+        wire: &crate::sketch_loops::ExactClassifiedWire,
+        axis_origin: DVec3,
+        axis_dir: DVec3,
+        angle_rad: f64,
+        symmetric: bool,
+        naming: ProfileNaming<'_>,
+    ) -> Result<Self, KernelError> {
+        let (org, u, v, n) = (
+            frame.origin.to_array(),
+            frame.u_axis.to_array(),
+            frame.v_axis.to_array(),
+            frame.normal.to_array(),
+        );
+        let (ax_org, ax_d) = (axis_origin.to_array(), axis_dir.to_array());
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let raw = unsafe {
+            occt_revolve_planar_loops(
+                org.as_ptr(), u.as_ptr(), v.as_ptr(), n.as_ptr(),
+                wire.segs.as_ptr(), wire.wire_seg_offsets.as_ptr(), wire.parent_loop.as_ptr(),
+                wire.num_loops(), ax_org.as_ptr(), ax_d.as_ptr(),
+                angle_rad, i32::from(symmetric),
+                naming.feature_id, naming.tags_ptr(wire.segs.len()), &mut err_ptr,
+            )
+        };
+        NonNull::new(raw)
+            .map(|ptr| Self { ptr })
+            .ok_or_else(|| take_c_error(err_ptr, "occt_revolve_planar_loops returned null"))
+    }
+
+    pub fn sweep_wire_2d(
+        profile_frame: PlaneFrame3,
+        profile_wire: &crate::sketch_loops::ExactClassifiedWire,
+        path_frame: PlaneFrame3,
+        path_segs: &[OcctWireSegC],
+    ) -> Result<Self, KernelError> {
+        Self::sweep_wire_2d_named(profile_frame, profile_wire, path_frame, path_segs, ProfileNaming::NONE)
+    }
+
+    /// [`OcctShape::sweep_wire_2d`] with persistent face names from `naming`.
+    pub fn sweep_wire_2d_named(
+        profile_frame: PlaneFrame3,
+        profile_wire: &crate::sketch_loops::ExactClassifiedWire,
+        path_frame: PlaneFrame3,
+        path_segs: &[OcctWireSegC],
+        naming: ProfileNaming<'_>,
+    ) -> Result<Self, KernelError> {
+        let (p_org, p_u, p_v, p_n) = (
+            profile_frame.origin.to_array(),
+            profile_frame.u_axis.to_array(),
+            profile_frame.v_axis.to_array(),
+            profile_frame.normal.to_array(),
+        );
+        let (path_org, path_u, path_v) = (
+            path_frame.origin.to_array(),
+            path_frame.u_axis.to_array(),
+            path_frame.v_axis.to_array(),
+        );
+
+        let num_loops = profile_wire.num_loops();
+        let mut loops = Vec::with_capacity(num_loops);
+        for i in 0..num_loops {
+            let s = profile_wire.wire_seg_offsets[i] as usize;
+            let e = profile_wire.wire_seg_offsets[i + 1] as usize;
+            let count = e.saturating_sub(s);
+            loops.push(OcctWireLoopC {
+                segs: unsafe { profile_wire.segs.as_ptr().add(s) },
+                num_segs: count,
+                parent_loop: profile_wire.parent_loop[i],
+            });
+        }
+
+        let mut err_buf = [0i8; 512];
+        let raw = unsafe {
+            occt_sweep_wire_segments(
+                loops.as_ptr(),
+                loops.len(),
+                p_org.as_ptr(),
+                p_u.as_ptr(),
+                p_v.as_ptr(),
+                p_n.as_ptr(),
+                path_segs.as_ptr(),
+                path_segs.len(),
+                path_org.as_ptr(),
+                path_u.as_ptr(),
+                path_v.as_ptr(),
+                naming.feature_id,
+                naming.tags_ptr(profile_wire.segs.len()),
+                err_buf.as_mut_ptr() as *mut c_char,
+                err_buf.len(),
+            )
+        };
+        if let Some(ptr) = NonNull::new(raw) {
+            Ok(Self { ptr })
+        } else {
+            let msg = unsafe { CStr::from_ptr(err_buf.as_ptr() as *const c_char).to_string_lossy().into_owned() };
+            let err_msg = if msg.is_empty() { "occt_sweep_wire_segments failed".into() } else { msg };
+            Err(KernelError::Occt(err_msg))
+        }
+    }
+
+    pub fn sweep_wire_along_3d_points(
+        profile_frame: PlaneFrame3,
+        profile_wire: &crate::sketch_loops::ExactClassifiedWire,
+        spine_segs: &[OcctSpineSeg3DC],
+    ) -> Result<Self, KernelError> {
+        let (p_org, p_u, p_v, p_n) = (
+            profile_frame.origin.to_array(),
+            profile_frame.u_axis.to_array(),
+            profile_frame.v_axis.to_array(),
+            profile_frame.normal.to_array(),
+        );
+
+        let num_loops = profile_wire.num_loops();
+        let mut loops = Vec::with_capacity(num_loops);
+        for i in 0..num_loops {
+            let s = profile_wire.wire_seg_offsets[i] as usize;
+            let e = profile_wire.wire_seg_offsets[i + 1] as usize;
+            let count = e.saturating_sub(s);
+            loops.push(OcctWireLoopC {
+                segs: unsafe { profile_wire.segs.as_ptr().add(s) },
+                num_segs: count,
+                parent_loop: profile_wire.parent_loop[i],
+            });
+        }
+
+        let mut err_buf = [0i8; 512];
+        let raw = unsafe {
+            occt_sweep_wire_along_3d_points(
+                loops.as_ptr(),
+                loops.len(),
+                p_org.as_ptr(),
+                p_u.as_ptr(),
+                p_v.as_ptr(),
+                p_n.as_ptr(),
+                spine_segs.as_ptr(),
+                spine_segs.len(),
+                err_buf.as_mut_ptr() as *mut c_char,
+                err_buf.len(),
+            )
+        };
+        if let Some(ptr) = NonNull::new(raw) {
+            Ok(Self { ptr })
+        } else {
+            let msg = unsafe { CStr::from_ptr(err_buf.as_ptr() as *const c_char).to_string_lossy().into_owned() };
+            let err_msg = if msg.is_empty() { "occt_sweep_wire_along_3d_points failed".into() } else { msg };
+            Err(KernelError::Occt(err_msg))
+        }
+    }
+
+    pub fn sweep_wire_along_3d_spine(
+        profile_frame: PlaneFrame3,
+        profile_wire: &crate::sketch_loops::ExactClassifiedWire,
+        spine_segs: &[OcctSpineSeg3DC],
+    ) -> Result<Self, KernelError> {
+        Self::sweep_wire_along_3d_spine_named(profile_frame, profile_wire, spine_segs, ProfileNaming::NONE)
+    }
+
+    /// [`OcctShape::sweep_wire_along_3d_spine`] with persistent face names from `naming`.
+    pub fn sweep_wire_along_3d_spine_named(
+        profile_frame: PlaneFrame3,
+        profile_wire: &crate::sketch_loops::ExactClassifiedWire,
+        spine_segs: &[OcctSpineSeg3DC],
+        naming: ProfileNaming<'_>,
+    ) -> Result<Self, KernelError> {
+        let (p_org, p_u, p_v, p_n) = (
+            profile_frame.origin.to_array(),
+            profile_frame.u_axis.to_array(),
+            profile_frame.v_axis.to_array(),
+            profile_frame.normal.to_array(),
+        );
+
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let raw = unsafe {
+            occt_sweep_planar_loops(
+                p_org.as_ptr(),
+                p_u.as_ptr(),
+                p_v.as_ptr(),
+                p_n.as_ptr(),
+                profile_wire.segs.as_ptr(),
+                profile_wire.wire_seg_offsets.as_ptr(),
+                profile_wire.parent_loop.as_ptr(),
+                profile_wire.num_loops(),
+                spine_segs.as_ptr(),
+                spine_segs.len(),
+                naming.feature_id,
+                naming.tags_ptr(profile_wire.segs.len()),
+                &mut err_ptr,
+            )
+        };
+        NonNull::new(raw)
+            .map(|ptr| Self { ptr })
+            .ok_or_else(|| take_c_error(err_ptr, "occt_sweep_planar_loops failed"))
+    }
+
+    pub fn revolve_around_axis(&self, axis_origin: DVec3, axis_dir: DVec3, angle_rad: f64) -> Result<Self, KernelError> {
+        let (ax_org, ax_d) = (axis_origin.to_array(), axis_dir.to_array());
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let raw = unsafe {
+            occt_revolve_shape(self.ptr.as_ptr(), ax_org.as_ptr(), ax_d.as_ptr(), angle_rad, &mut err_ptr)
+        };
+        NonNull::new(raw).map(|ptr| Self { ptr }).ok_or_else(|| take_c_error(err_ptr, "occt_revolve_shape failed"))
+    }
+
+    fn combine_internal(&self, tool: &Self, op_code: c_int) -> Result<Self, KernelError> {
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let raw = unsafe {
+            occt_combine_shapes(self.ptr.as_ptr(), tool.ptr.as_ptr(), op_code, &mut err_ptr)
+        };
+        NonNull::new(raw)
+            .map(|ptr| Self { ptr })
+            .ok_or_else(|| take_c_error(err_ptr, "occt_combine_shapes returned null"))
+    }
+
+    pub fn combine(&self, tool: &Self, mode: ExtrudeMode) -> Result<Self, KernelError> {
+        let op_code = match mode { ExtrudeMode::New => 0, ExtrudeMode::Add => 1, ExtrudeMode::Remove => 2 };
+        self.combine_internal(tool, op_code)
+    }
+
+    pub fn combine_op(&self, tool: &Self, op: BooleanOp) -> Result<Self, KernelError> {
+        let op_code = match op { BooleanOp::Union => 1, BooleanOp::Subtract => 2, BooleanOp::Intersect => 3 };
+        self.combine_internal(tool, op_code)
+    }
+
+    pub fn explode_solids(&self) -> Result<Vec<Self>, KernelError> {
+        let mut out_solids: *mut *mut OcctShapeHandle = std::ptr::null_mut();
+        let mut out_count: usize = 0;
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let ok = unsafe {
+            occt_explode_solids(self.ptr.as_ptr(), &mut out_solids, &mut out_count, &mut err_ptr)
+        };
+        if ok == 0 {
+            return Err(take_c_error(err_ptr, "occt_explode_solids failed"));
+        }
+        if out_count == 0 || out_solids.is_null() {
+            return Ok(Vec::new());
+        }
+        let raw_slice = unsafe { slice::from_raw_parts(out_solids, out_count) };
+        let mut result = Vec::with_capacity(out_count);
+        for &h in raw_slice {
+            if let Some(ptr) = NonNull::new(h) {
+                result.push(Self { ptr });
+            }
+        }
+        unsafe {
+            // Free the outer array container; handles have been moved into OcctShape RAII instances
+            delete_raw_array(out_solids);
+        }
+        Ok(result)
+    }
+
+    pub fn intersects_or_touches(&self, other: &Self) -> bool {
+        let ok = unsafe {
+            occt_shapes_intersect_or_touch(self.ptr.as_ptr(), other.ptr.as_ptr())
+        };
+        ok != 0
+    }
+
+    /// Fillets the referenced edges (stable local id first, recorded midpoint as fallback).
+    /// `feature_id` names the blend faces (0 = unnamed).
+    pub fn fillet_edges(&self, edges: &[EdgeRef], radius_mm: f64, feature_id: u64) -> Result<Self, KernelError> {
+        let c_edges: Vec<OcctEdgeRefC> = edges.iter().map(|e| OcctEdgeRefC {
+            local_edge_index: e.local_edge_index,
+            midpoint_mm: e.midpoint_mm,
+        }).collect();
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let raw = unsafe {
+            occt_fillet_edges(self.ptr.as_ptr(), c_edges.as_ptr(), c_edges.len(), radius_mm, feature_id, &mut err_ptr)
+        };
+        NonNull::new(raw).map(|ptr| Self { ptr }).ok_or_else(|| take_c_error(err_ptr, "occt_fillet_edges failed"))
+    }
+
+    pub fn chamfer_edges(
+        &self,
+        edges: &[EdgeRef],
+        mode: ChamferMode,
+        dist1_mm: f64,
+        dist2_mm: f64,
+        flip_direction: bool,
+        feature_id: u64,
+    ) -> Result<Self, KernelError> {
+        let c_edges: Vec<OcctEdgeRefC> = edges.iter().map(|e| OcctEdgeRefC {
+            local_edge_index: e.local_edge_index,
+            midpoint_mm: e.midpoint_mm,
+        }).collect();
+        let m_code = match mode { ChamferMode::EqualDistance => 0, ChamferMode::TwoDistances => 1 };
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let raw = unsafe {
+            occt_chamfer_edges(self.ptr.as_ptr(), c_edges.as_ptr(), c_edges.len(), m_code, dist1_mm, dist2_mm, i32::from(flip_direction), feature_id, &mut err_ptr)
+        };
+        NonNull::new(raw).map(|ptr| Self { ptr }).ok_or_else(|| take_c_error(err_ptr, "occt_chamfer_edges failed"))
+    }
+
+    pub fn mirror(&self, frame: PlaneFrame3) -> Result<Self, KernelError> {
+        let (org, n, u) = (frame.origin.to_array(), frame.normal.to_array(), frame.u_axis.to_array());
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let raw = unsafe { occt_mirror_shape(self.ptr.as_ptr(), org.as_ptr(), n.as_ptr(), u.as_ptr(), &mut err_ptr) };
+        NonNull::new(raw).map(|ptr| Self { ptr }).ok_or_else(|| take_c_error(err_ptr, "occt_mirror_shape failed"))
+    }
+
+    pub fn make_compound(shapes: &[&OcctShape]) -> Result<Self, KernelError> {
+        let raw_ptrs: Vec<*const OcctShapeHandle> = shapes.iter().map(|s| s.ptr.as_ptr() as *const _).collect();
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let raw = unsafe { occt_make_compound(raw_ptrs.as_ptr(), raw_ptrs.len(), &mut err_ptr) };
+        NonNull::new(raw).map(|ptr| Self { ptr }).ok_or_else(|| take_c_error(err_ptr, "occt_make_compound failed"))
+    }
+
+    pub fn transform(&self, translation: DVec3, rotation_rad: DVec3) -> Result<Self, KernelError> {
+        let (t, r) = (translation.to_array(), rotation_rad.to_array());
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let raw = unsafe {
+            occt_transform_solid(self.ptr.as_ptr(), t.as_ptr(), r.as_ptr(), &mut err_ptr)
+        };
+        NonNull::new(raw)
+            .map(|ptr| Self { ptr })
+            .ok_or_else(|| take_c_error(err_ptr, "occt_transform_solid failed"))
+    }
+
+    /// Instance of this shape under an extra location (shared geometry, like a STEP assembly
+    /// occurrence). Rotation `Rz * Ry * Rx` (radians), then translation.
+    pub fn located(&self, translation: DVec3, rotation_rad: DVec3) -> Result<Self, KernelError> {
+        let (t, r) = (translation.to_array(), rotation_rad.to_array());
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let raw = unsafe { occt_locate_shape(self.ptr.as_ptr(), t.as_ptr(), r.as_ptr(), &mut err_ptr) };
+        NonNull::new(raw).map(|ptr| Self { ptr }).ok_or_else(|| take_c_error(err_ptr, "occt_locate_shape failed"))
+    }
+
+    pub fn translate(&self, translation: DVec3) -> Result<Self, KernelError> {
+        self.transform(translation, DVec3::ZERO)
+    }
+
+    pub fn tessellate(&self, linear_deflection_mm: f64, angular_deflection_rad: f64) -> Result<BRepSceneMesh, KernelError> {
+        let mut c_mesh = OcctMeshBufferC {
+            positions_xyz: std::ptr::null_mut(), normals_xyz: std::ptr::null_mut(),
+            vertex_face_ids: std::ptr::null_mut(), num_vertices: 0,
+            indices: std::ptr::null_mut(), num_indices: 0,
+            faces: std::ptr::null_mut(), num_faces: 0,
+            edge_ids: std::ptr::null_mut(), edge_offsets: std::ptr::null_mut(),
+            edge_points_xyz: std::ptr::null_mut(), num_edges: 0, total_edge_points: 0,
+        };
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let ok = unsafe {
+            occt_tessellate_shape(self.ptr.as_ptr(), linear_deflection_mm, angular_deflection_rad, &mut c_mesh, &mut err_ptr)
+        };
+        if ok == 0 { return Err(take_c_error(err_ptr, "occt_tessellate_shape failed")); }
+        let scene = unsafe { convert_c_mesh(&c_mesh) };
+        unsafe { occt_free_mesh(&mut c_mesh) };
+        Ok(scene)
+    }
+
+    pub fn tessellate_adaptive(&self, num_parts_hint: usize) -> Result<BRepSceneMesh, KernelError> {
+        let mut c_mesh = OcctMeshBufferC {
+            positions_xyz: std::ptr::null_mut(), normals_xyz: std::ptr::null_mut(),
+            vertex_face_ids: std::ptr::null_mut(), num_vertices: 0,
+            indices: std::ptr::null_mut(), num_indices: 0,
+            faces: std::ptr::null_mut(), num_faces: 0,
+            edge_ids: std::ptr::null_mut(), edge_offsets: std::ptr::null_mut(),
+            edge_points_xyz: std::ptr::null_mut(), num_edges: 0, total_edge_points: 0,
+        };
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let ok = unsafe {
+            occt_tessellate_shape_adaptive(self.ptr.as_ptr(), num_parts_hint, &mut c_mesh, &mut err_ptr)
+        };
+        if ok == 0 { return Err(take_c_error(err_ptr, "occt_tessellate_shape_adaptive failed")); }
+        let scene = unsafe { convert_c_mesh(&c_mesh) };
+        unsafe { occt_free_mesh(&mut c_mesh) };
+        Ok(scene)
+    }
+
+    /// This shape as one unnamed STEP product (no colour, no material); see [`export_parts_to_step`].
+    pub fn export_step(&self, path: &Path) -> Result<(), KernelError> {
+        export_parts_to_step(&[StepPart { shape: self, name: None, color_rgba: None, material: None }], path)
+    }
+
+    pub fn compute_mass_props(&self) -> Result<inventia_protocol::PartMassProps, KernelError> {
+        let mut props = OcctMassPropsC::default();
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let ok = unsafe {
+            occt_compute_mass_props(self.ptr.as_ptr(), &mut props, &mut err_ptr)
+        };
+        if ok == 0 {
+            return Err(take_c_error(err_ptr, "occt_compute_mass_props failed"));
+        }
+        Ok(inventia_protocol::PartMassProps {
+            volume_mm3: props.volume_mm3,
+            surface_area_mm2: props.surface_area_mm2,
+            center_of_mass_mm: props.center_of_mass_mm,
+            inertia_at_com_mm5: props.inertia_at_com_mm5,
+        })
+    }
+
+    pub fn extrude_face_ref(
+        &self,
+        local_face_index: u32,
+        centroid_mm: [f64; 3],
+        normal_hint: [f64; 3],
+        depth_mm: f64,
+        symmetric: bool,
+        feature_id: u64,
+    ) -> Result<Self, KernelError> {
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let raw = unsafe {
+            occt_extrude_face_ref(
+                self.ptr.as_ptr(),
+                local_face_index,
+                centroid_mm.as_ptr(),
+                normal_hint.as_ptr(),
+                depth_mm,
+                i32::from(symmetric),
+                feature_id,
+                &mut err_ptr,
+            )
+        };
+        NonNull::new(raw)
+            .map(|ptr| Self { ptr })
+            .ok_or_else(|| take_c_error(err_ptr, "occt_extrude_face_ref failed"))
+    }
+
+    pub fn import_step(path: &Path) -> Result<Self, KernelError> {
+        let path_str = path.to_string_lossy();
+        let c_path = CString::new(path_str.as_bytes())
+            .map_err(|_| KernelError::Occt("Invalid STEP file path (contains interior NUL)".into()))?;
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let raw = unsafe { occt_import_step(c_path.as_ptr(), &mut err_ptr) };
+        NonNull::new(raw)
+            .map(|ptr| Self { ptr })
+            .ok_or_else(|| take_c_error(err_ptr, "occt_import_step failed"))
+    }
+}
+
+pub type OcctSolid = OcctShape;
+
+/// Exact hidden-line projection (OCCT `HLRBRep_Algo`) of `shapes` looking along `-toward_viewer`,
+/// in view coordinates (mm): `x = up x toward_viewer`, `y = up`, the world origin at `(0, 0)`.
+/// Face-on circles come back as exact circles / arcs, straight edges as lines, everything else as
+/// polylines within `deflection_mm`. Smooth (tangent) edges are not drawn.
+pub fn project_hlr(
+    shapes: &[&OcctShape],
+    toward_viewer: DVec3,
+    up: DVec3,
+    deflection_mm: f64,
+) -> Result<crate::drawing::ProjectedView, KernelError> {
+    use crate::drawing::{ProjectedView, ViewCurve};
+    use inventia_math::DVec2;
+    let raw_ptrs: Vec<*const OcctShapeHandle> = shapes.iter().map(|s| s.ptr.as_ptr() as *const _).collect();
+    let (t, u) = (toward_viewer.to_array(), up.to_array());
+    let mut res = OcctProjResultC { curves: std::ptr::null_mut(), num_curves: 0, points_xy: std::ptr::null_mut(), num_points: 0 };
+    let mut err_ptr: *mut c_char = std::ptr::null_mut();
+    let ok = unsafe {
+        occt_project_hlr(raw_ptrs.as_ptr(), raw_ptrs.len(), t.as_ptr(), u.as_ptr(), deflection_mm, &mut res, &mut err_ptr)
+    };
+    if ok == 0 {
+        return Err(take_c_error(err_ptr, "occt_project_hlr failed"));
+    }
+    let curves = if res.num_curves > 0 { unsafe { slice::from_raw_parts(res.curves, res.num_curves) } } else { &[] };
+    let pts = if res.num_points > 0 { unsafe { slice::from_raw_parts(res.points_xy, res.num_points * 2) } } else { &[] };
+    let mut view = ProjectedView::default();
+    for c in curves {
+        let curve = match c.kind {
+            0 => ViewCurve::Line { a: DVec2::from_array(c.p0), b: DVec2::from_array(c.p1) },
+            1 => ViewCurve::Circle { center: DVec2::from_array(c.center), radius: c.radius },
+            2 => {
+                let sweep = (c.a1 - c.a0).rem_euclid(std::f64::consts::TAU);
+                ViewCurve::Arc { center: DVec2::from_array(c.center), radius: c.radius, start_rad: c.a0, end_rad: c.a0 + sweep }
+            }
+            _ => {
+                let (o, n) = (c.pts_offset as usize, c.pts_count as usize);
+                let poly: Vec<DVec2> = (o..o + n).filter(|&k| 2 * k + 1 < pts.len()).map(|k| DVec2::new(pts[2 * k], pts[2 * k + 1])).collect();
+                if poly.len() < 2 {
+                    continue;
+                }
+                ViewCurve::Polyline(poly)
+            }
+        };
+        if c.visible != 0 { view.visible.push(curve) } else { view.hidden.push(curve) }
+    }
+    unsafe { occt_free_projection(&mut res) };
+    view.sort_canonical();
+    Ok(view)
+}
+
+pub fn tessellate_solid_adaptive(solid: &OcctSolid, num_parts_hint: usize) -> Result<BRepSceneMesh, String> {
+    solid.tessellate_adaptive(num_parts_hint).map_err(|e| e.to_string())
+}
+
+fn c_path(path: &Path) -> Result<CString, KernelError> {
+    CString::new(path.to_string_lossy().as_bytes())
+        .map_err(|_| KernelError::Occt("Invalid STEP file path (contains interior NUL)".into()))
+}
+
+fn c_text(s: &str, what: &str) -> Result<CString, KernelError> {
+    CString::new(s).map_err(|_| KernelError::Occt(format!("STEP {what} contains an interior NUL")))
+}
+
+/// Writes `parts` to one STEP file through an OCCT XCAF document (`STEPCAFControl_Writer`):
+/// each part is one top-level product carrying its name, colour and material (name + density).
+pub fn export_parts_to_step(parts: &[StepPart], path: &Path) -> Result<(), KernelError> {
+    if parts.is_empty() {
+        return Err(KernelError::Occt("No parts provided for STEP export".into()));
+    }
+    let c_path = c_path(path)?;
+    // Owned C strings outlive the FFI call below.
+    let mut texts: Vec<(Option<CString>, Option<CString>)> = Vec::with_capacity(parts.len());
+    for p in parts {
+        let name = p.name.map(|n| c_text(n, "part name")).transpose()?;
+        let mat = p.material.map(|(n, _)| c_text(n, "material name")).transpose()?;
+        texts.push((name, mat));
+    }
+    let c_parts: Vec<OcctStepPartC> = parts
+        .iter()
+        .zip(&texts)
+        .map(|(p, (name, mat))| OcctStepPartC {
+            shape: p.shape.ptr.as_ptr(),
+            name_utf8: name.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+            has_color: c_int::from(p.color_rgba.is_some()),
+            color_rgba: p.color_rgba.unwrap_or([0.0; 4]),
+            material_name_utf8: mat.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+            density_g_cm3: p.material.map_or(0.0, |(_, d)| d),
+        })
+        .collect();
+    let mut err_ptr: *mut c_char = std::ptr::null_mut();
+    let ok = unsafe { occt_export_step_parts(c_parts.as_ptr(), c_parts.len(), c_path.as_ptr(), &mut err_ptr) };
+    if ok == 0 {
+        return Err(take_c_error(err_ptr, "occt_export_step_parts failed"));
+    }
+    Ok(())
+}
+
+/// Reads the part metadata of a STEP file through an XCAF document (`STEPCAFControl_Reader`):
+/// one entry per top-level product, with its name, colour and material when the file has them.
+pub fn read_step_part_metadata(path: &Path) -> Result<Vec<StepPartMeta>, KernelError> {
+    let c_path = c_path(path)?;
+    let mut raw: *mut OcctStepPartMetaC = std::ptr::null_mut();
+    let mut count = 0usize;
+    let mut err_ptr: *mut c_char = std::ptr::null_mut();
+    let ok = unsafe { occt_read_step_part_meta(c_path.as_ptr(), &mut raw, &mut count, &mut err_ptr) };
+    if ok == 0 {
+        return Err(take_c_error(err_ptr, "occt_read_step_part_meta failed"));
+    }
+    let text = |p: *mut c_char| (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned());
+    let metas = if raw.is_null() {
+        Vec::new()
+    } else {
+        unsafe { slice::from_raw_parts(raw, count) }
+            .iter()
+            .map(|m| StepPartMeta {
+                name: text(m.name_utf8),
+                color_rgba: (m.has_color != 0).then_some(m.color_rgba),
+                material: text(m.material_name_utf8).map(|n| (n, m.density_g_cm3)),
+            })
+            .collect()
+    };
+    unsafe { occt_free_step_part_meta(raw, count) };
+    Ok(metas)
+}
+
+unsafe fn delete_raw_array(arr: *mut *mut OcctShapeHandle) {
+    unsafe {
+        occt_free_shape_array(arr, 0);
+    }
+}
+
+/// List order of faces (planes first, then cylinders, then others, by geometry). Only the order of
+/// `BRepSceneMesh::faces` / `edges` is canonical; the ids are the persistent ones.
+fn canonical_face_sort_key(
+    f: &FaceDescriptor,
+) -> (u8, (i64, i64, i64), i64, i64, i64, i64) {
+    let quantize = |val: f64| -> i64 { (val * 100.0).round() as i64 };
+    let quantize_vec = |v: DVec3| -> (i64, i64, i64) { (quantize(v.x), quantize(v.y), quantize(v.z)) };
+    match &f.kind {
+        FaceSurfaceKind::Plane { origin, normal } => {
+            let n = normal.normalize_or_zero();
+            (0u8, quantize_vec(n), quantize(origin.z), quantize(origin.y), quantize(origin.x), quantize(f.area_mm2))
+        }
+        FaceSurfaceKind::Cylinder { axis_origin, axis_dir, radius_mm } => {
+            let mut d = axis_dir.normalize_or_zero();
+            if d.z < -1e-6 || (d.z.abs() <= 1e-6 && (d.y < -1e-6 || (d.y.abs() <= 1e-6 && d.x < 0.0))) {
+                d = -d;
+            }
+            (1u8, quantize_vec(d), quantize(axis_origin.z), quantize(axis_origin.y), quantize(axis_origin.x), quantize(*radius_mm))
+        }
+        FaceSurfaceKind::Other => {
+            (2u8, (0, 0, 0), 0, 0, 0, quantize(f.area_mm2))
+        }
+    }
+}
+
+fn canonical_edge_sort_key(edge: &EdgePolyline) -> (i64, i64, i64, i64) {
+    let quantize = |val: f64| -> i64 { (val * 100.0).round() as i64 };
+    if edge.points_mm.is_empty() {
+        return (0, 0, 0, 0);
+    }
+    let p0 = DVec3::new(edge.points_mm.first().unwrap()[0] as f64, edge.points_mm.first().unwrap()[1] as f64, edge.points_mm.first().unwrap()[2] as f64);
+    let p1 = DVec3::new(edge.points_mm.last().unwrap()[0] as f64, edge.points_mm.last().unwrap()[1] as f64, edge.points_mm.last().unwrap()[2] as f64);
+    let mid = (p0 + p1) * 0.5;
+    let mut total_len = 0.0;
+    for pair in edge.points_mm.windows(2) {
+        let q0 = DVec3::new(pair[0][0] as f64, pair[0][1] as f64, pair[0][2] as f64);
+        let q1 = DVec3::new(pair[1][0] as f64, pair[1][1] as f64, pair[1][2] as f64);
+        total_len += (q1 - q0).length();
+    }
+    (quantize(mid.z), quantize(mid.y), quantize(mid.x), quantize(total_len))
+}
+
+unsafe fn convert_c_mesh(m: &OcctMeshBufferC) -> BRepSceneMesh {
+    let nv = m.num_vertices;
+    let raw_pos = if nv > 0 { unsafe { slice::from_raw_parts(m.positions_xyz, nv * 3) } } else { &[] };
+    let raw_nrm = if nv > 0 { unsafe { slice::from_raw_parts(m.normals_xyz, nv * 3) } } else { &[] };
+    let indices = if m.num_indices > 0 { unsafe { slice::from_raw_parts(m.indices, m.num_indices) }.to_vec() } else { Vec::new() };
+
+    let mut positions_mm = Vec::with_capacity(nv);
+    let mut normals = Vec::with_capacity(nv);
+    let mut aabb = Aabb3::EMPTY;
+    for i in 0..nv {
+        let p = [raw_pos[3 * i], raw_pos[3 * i + 1], raw_pos[3 * i + 2]];
+        let n = [raw_nrm[3 * i], raw_nrm[3 * i + 1], raw_nrm[3 * i + 2]];
+        aabb.include(Vec3::from_array(p));
+        positions_mm.push(p);
+        normals.push(n);
+    }
+
+    // Face and edge ids are the stable local ids assigned by the shim from persistent names:
+    // they are kept as-is; the lists are ordered canonically by geometry (ties by id).
+    let raw_faces = if m.num_faces > 0 { unsafe { slice::from_raw_parts(m.faces, m.num_faces) } } else { &[] };
+    let mut faces: Vec<FaceDescriptor> = raw_faces.iter().map(|f| {
+        let kind = match f.surface_kind {
+            0 => FaceSurfaceKind::Plane { origin: DVec3::from_array(f.param0), normal: DVec3::from_array(f.param1) },
+            1 => FaceSurfaceKind::Cylinder { axis_origin: DVec3::from_array(f.param0), axis_dir: DVec3::from_array(f.param1), radius_mm: f.radius_mm },
+            _ => FaceSurfaceKind::Other,
+        };
+        FaceDescriptor { face_id: f.face_id, kind, area_mm2: f.area_mm2 }
+    }).collect();
+    faces.sort_by(|a, b| canonical_face_sort_key(a).cmp(&canonical_face_sort_key(b)).then(a.face_id.cmp(&b.face_id)));
+
+    let v_fids = if nv > 0 { unsafe { slice::from_raw_parts(m.vertex_face_ids, nv) }.to_vec() } else { Vec::new() };
+
+    let mut edges = Vec::with_capacity(m.num_edges);
+    if m.num_edges > 0 && m.total_edge_points > 0 {
+        let e_ids = unsafe { slice::from_raw_parts(m.edge_ids, m.num_edges) };
+        let e_offs = unsafe { slice::from_raw_parts(m.edge_offsets, m.num_edges + 1) };
+        let e_pts = unsafe { slice::from_raw_parts(m.edge_points_xyz, m.total_edge_points * 3) };
+        let quantize = |val: f64| -> i64 { (val * 100.0).round() as i64 };
+        for i in 0..m.num_edges {
+            let (s, e) = (e_offs[i] as usize, e_offs[i + 1] as usize);
+            let mut pts = Vec::with_capacity(e.saturating_sub(s));
+            for k in s..e { pts.push([e_pts[3 * k], e_pts[3 * k + 1], e_pts[3 * k + 2]]); }
+            if pts.len() >= 2 {
+                let p0 = pts.first().unwrap();
+                let p1 = pts.last().unwrap();
+                let q0 = (quantize(p0[2] as f64), quantize(p0[1] as f64), quantize(p0[0] as f64));
+                let q1 = (quantize(p1[2] as f64), quantize(p1[1] as f64), quantize(p1[0] as f64));
+                if q0 > q1 {
+                    pts.reverse();
+                }
+            }
+            edges.push(EdgePolyline {
+                edge_id: e_ids[i],
+                part_id: 0,
+                local_edge_index: e_ids[i],
+                points_mm: pts,
+            });
+        }
+        edges.sort_by(|a, b| canonical_edge_sort_key(a).cmp(&canonical_edge_sort_key(b)).then(a.edge_id.cmp(&b.edge_id)));
+    }
+
+    BRepSceneMesh {
+        positions_mm, normals, vertex_face_ids: v_fids, indices, faces, edges,
+        bounds: aabb.is_valid().then_some(aabb),
+    }
+}

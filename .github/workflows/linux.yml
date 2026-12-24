@@ -1,0 +1,78 @@
+name: Linux Build & Test
+
+# Build OpenCASCADE 8.0.2 from source on an old-glibc
+# base (manylinux_2_28 = AlmaLinux 8, glibc 2.28) so the libraries run on current Debian/Ubuntu,
+# Fedora and Arch, then type-check and test the whole workspace against it.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-test-linux:
+    name: Linux x64 (manylinux_2_28) check + test
+    runs-on: ubuntu-latest
+    container:
+      image: quay.io/pypa/manylinux_2_28_x86_64
+    timeout-minutes: 240
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Use Python 3.12 from the image
+        run: echo "/opt/python/cp312-cp312/bin" >> "$GITHUB_PATH"
+
+      - name: Install build packages
+        # cmake, make and the gcc-toolset C++ compiler ship with the image. The headers below are
+        # only needed if an OCCT option in deploy/setup_occt.py is not honoured (X11 / GL /
+        # freetype stay off by default).
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            freetype-devel fontconfig-devel libX11-devel mesa-libGL-devel mesa-libEGL-devel
+          cmake --version
+          g++ --version
+          python --version
+
+      - name: Deploy script tests
+        run: |
+          python -I deploy/test_setup_occt.py
+          python -I deploy/test_build_installer.py
+          python -I deploy/test_package_linux.py
+
+      - name: Cache OpenCASCADE build
+        id: occt-cache
+        uses: actions/cache@v4
+        with:
+          path: vendor/occt/opencascade-8.0.2-linux-x64
+          key: occt-8.0.2-manylinux_2_28-${{ hashFiles('deploy/setup_occt.py', 'deploy/_common.py') }}
+
+      - name: Build OpenCASCADE 8.0.2 from source
+        if: steps.occt-cache.outputs.cache-hit != 'true'
+        run: python deploy/setup_occt.py --jobs "$(nproc)"
+
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: cargo check
+        run: cargo check --workspace --all-targets
+
+      - name: cargo test
+        run: cargo test --workspace --no-fail-fast
+
+      - name: Show shared-library dependencies of the server binary
+        if: always()
+        run: |
+          bin=$(ls target/debug/inventia-server 2>/dev/null || true)
+          if [ -n "$bin" ]; then ldd "$bin"; objdump -x "$bin" | grep -E 'RUNPATH|RPATH' || true; fi

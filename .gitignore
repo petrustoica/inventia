@@ -1,0 +1,58 @@
+# Build output (cargo) and packaging output (deploy/*.py)
+/target/
+/dist/
+**/*.rs.bk
+*.profraw
+*.profdata
+
+# Prebuilt OpenCASCADE SDK + 3rdparty DLLs fetched by deploy/setup_occt.py
+/vendor/
+
+# MSVC link / debug artefacts
+*.pdb
+*.ilk
+*.exp
+
+# Python (deploy/)
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Runtime data from local node/hub runs (default data dirs, SQLite + WAL files, logs)
+/inventia_hub/
+/inventia_data/
+/.inventia/
+/qa_node/
+tls-key.pem
+inventia-server.toml
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.log
+
+# Files exported from the app while testing (STEP / DXF / PDF drawings)
+*.step
+*.stp
+/*.dxf
+/*.pdf
+
+# Editors / OS
+.vs/
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# Local agent settings
+.claude/settings.local.json
+
+# Private working notes (backlog runs, prompts, audit logs): local only, never pushed
+/backlog/
+/tasks/
+/prompts/
+/RESTRUCTURE_PLAN.md
+/docs/AUDIT.md
+/docs/audit/

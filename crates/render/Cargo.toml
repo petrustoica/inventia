@@ -1,0 +1,22 @@
+[package]
+name = "inventia-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+inventia-math.workspace = true
+# Without the `net` feature (rustls / ring / sockets) so the crate builds for wasm32-unknown-unknown
+# (apps/web). The desktop still enables `net` through its own dependency.
+inventia-protocol = { path = "../protocol", default-features = false }
+glam.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+log.workspace = true
+# `Instant` that works in browsers (std's panics on wasm32-unknown-unknown); on native it is
+# `std::time::Instant`. MIT OR Apache-2.0.
+web-time = "1.1"
+
+[dev-dependencies]
+pollster.workspace = true

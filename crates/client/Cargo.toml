@@ -1,0 +1,16 @@
+[package]
+name = "inventia-client-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Platform-neutral client logic shared by the Inventia desktop and web apps"
+
+[dependencies]
+inventia-math.workspace = true
+# Without the `net` feature (rustls / ring / sockets): the crate must build for wasm32-unknown-unknown.
+inventia-protocol = { path = "../protocol", default-features = false }
+# egui compiles for wasm32; used only for `egui::Context` repaint requests in `collab`.
+egui.workspace = true
+# `Instant` that works in browsers; on native it is `std::time::Instant` (same type). MIT OR Apache-2.0.
+web-time = "1.1"

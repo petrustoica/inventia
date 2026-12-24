@@ -1,0 +1,29 @@
+[package]
+name = "inventia-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+inventia-math.workspace = true
+glam.workspace = true
+inventia-protocol.workspace = true
+inventia-kernel.workspace = true
+inventia-script.workspace = true
+inventia-vault.workspace = true
+inventia-fea.workspace = true
+log.workspace = true
+env_logger.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bincode.workspace = true
+toml = "1"
+rusqlite = { version = "0.43", features = ["bundled"] }
+# Hub: validates and re-encodes profile pictures (PNG / JPEG in, 128 px PNG out). MIT OR Apache-2.0.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# Web gateway (`gateway.rs`): sync WebSocket framing over `NetStream`. MIT OR Apache-2.0.
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+
+[dev-dependencies]
+inventia-render.workspace = true
