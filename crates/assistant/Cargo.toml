@@ -1,0 +1,42 @@
+[package]
+name = "inventia-assistant"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "AI access to Inventia: the CAD tools (shared with inventia-mcp) and the chat with a model the user connects"
+
+[dependencies]
+glam.workspace = true
+inventia-math.workspace = true
+inventia-protocol.workspace = true
+# Script API reference only (`runtime::SCRIPT_API_MD`); scripts run in the node.
+inventia-script.workspace = true
+# Pictures of `view`: PNG file format, and text form for requests and replies.
+png = "0.18"
+base64 = "0.22"
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+# The chat. TLS through the workspace's rustls (ring) + webpki-roots, like the update check.
+ureq = { version = "3.5", default-features = false, features = ["rustls"], optional = true }
+# Sign-in challenge (PKCE). MIT OR Apache-2.0.
+sha2 = { version = "0.10", optional = true }
+getrandom = { version = "0.3", optional = true }
+
+# API keys live in the system's credential store. MIT OR Apache-2.0.
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["windows-native"], optional = true }
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["apple-native"], optional = true }
+# Secret Service over D-Bus in pure Rust (no libdbus, no OpenSSL).
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["async-secret-service", "async-io", "crypto-rust"], optional = true }
+
+[features]
+# The chat with a model; `inventia-mcp` needs only the tools.
+chat = ["dep:ureq", "dep:sha2", "dep:getrandom", "dep:keyring"]
+
+[dev-dependencies]
+# Test node only (`start_node` on 127.0.0.1:0).
+inventia-server = { path = "../../apps/server" }

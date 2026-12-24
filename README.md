@@ -13,7 +13,8 @@ Inventia is a parametric CAD program for parts, assemblies and drawings, with bu
 - **Version control**: every edit is a commit. Undo, history, named versions, branches and merges are part of the document.
 - **Collaboration**: work offline by default, or run your own hub to sync documents between computers, edit together, manage teams and share by link or permission.
 - **Python scripts**: write custom features in Python. A script that came from somebody else stays blocked until you have looked at it and trusted it.
-- **MCP server**: lets an AI agent read documents and, if you allow it, edit features and export STEP files.
+- **AI chat** (desktop): connect Claude, OpenAI, Gemini, OpenRouter or a local model (Ollama, LM Studio) and describe what you want; it models, checks its work and writes Python scripts, which you approve.
+- **MCP server**: lets an AI agent read documents and, if you allow it, edit features, run Python scripts and export STEP files.
 
 ### Platforms
 

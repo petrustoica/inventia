@@ -99,6 +99,10 @@ pub struct AppSettings {
     /// camera target.
     #[serde(default = "default_true")]
     pub orbit_about_cursor: bool,
+    /// Model connected in the "AI chat" panel (its key is in the system's credential store).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[serde(default)]
+    pub assistant: Option<crate::assistant_panel::SavedAssistant>,
 }
 
 impl Default for AppSettings {
@@ -118,6 +122,8 @@ impl Default for AppSettings {
             window_height: default_window_height(),
             update_manifest_url: default_update_url(),
             orbit_about_cursor: true,
+            #[cfg(not(target_arch = "wasm32"))]
+            assistant: None,
         }
     }
 }

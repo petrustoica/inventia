@@ -127,6 +127,9 @@ pub fn draw_ui(
                     ui_state.tool_search_open = true;
                 }
 
+                #[cfg(not(target_arch = "wasm32"))]
+                crate::assistant_panel::draw_button(ui, &mut ui_state.assistant);
+
                 // Variables button
                 if ui
                     .selectable_label(ui_state.show_variables_panel, "Variables")
@@ -613,6 +616,9 @@ pub fn draw_ui(
             });
         });
     });
+
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::assistant_panel::draw_panel(ctx, ui_state, rpc, launcher);
 
     // Each kind of tab keeps its own width: an assembly's rows are longer.
     let panel = if ui_state.snapshot.is_assembly { "inventia_assembly_tree" } else { "inventia_feature_tree" };

@@ -19,6 +19,7 @@
 | `inventia-server` (`apps/server`) | Engine, local node daemon, `--hub` server | [`apps/server/README.md`](../apps/server/README.md) |
 | `inventia-studio` (`crates/studio`) | The user interface, shared by desktop and web | [`crates/studio/README.md`](../crates/studio/README.md) |
 | `inventia-client` (`apps/desktop`) | Desktop program (starts the interface in a window) | [`crates/studio/README.md`](../crates/studio/README.md) |
+| `inventia-assistant` (`crates/assistant`) | CAD tools for AI agents and the desktop's "AI chat" with a model the user connects | [`crates/assistant/README.md`](../crates/assistant/README.md) |
 | `inventia-mcp` (`apps/mcp`) | MCP server over stdio for AI agents: model, inspect, picture, assemble and export through the local node; off by default | [`apps/mcp/README.md`](../apps/mcp/README.md) |
 | `inventia-web` (`apps/web`) | Browser program (wasm32, WebGPU / WebGL2): the same interface over the hub's web gateway; one instance per tab; `deploy/build_web.py` | [`apps/web/README.md`](../apps/web/README.md) |
 
@@ -26,7 +27,7 @@
 
 ## §2. Safety
 
-- `#![forbid(unsafe_code)]` is at the crate root of every crate except the kernel: `crates/{math,protocol,vault,script,fea,render,client,studio}/src/lib.rs`, `apps/server/src/{lib,main}.rs`, `apps/desktop/src/main.rs` and `apps/mcp/src/{lib,main}.rs`.
+- `#![forbid(unsafe_code)]` is at the crate root of every crate except the kernel: `crates/{math,protocol,vault,script,fea,render,client,studio,assistant}/src/lib.rs`, `apps/server/src/{lib,main}.rs`, `apps/desktop/src/main.rs` and `apps/mcp/src/{lib,main}.rs`.
 - `crates/kernel/src/lib.rs` has `#![deny(unsafe_code)]`. Only `crates/kernel/src/occt_ffi.rs` has `#![allow(unsafe_code)]`.
 - Dependencies: `cargo audit` and `cargo deny check` (policy in `deny.toml`: crates.io only, no wildcard versions, permissive licences only, advisories fail) must pass. Workspace crates are `publish = false`.
 
@@ -57,7 +58,8 @@ Bump a version whenever its format changes. Old peers and databases are refused,
 - Sign-in throttling: the hub backs off failed sign-ins per account and per non-loopback peer address (`hub/throttle.rs`); the web gateway and an `--allow-remote` node apply the same per-address backoff with the real client address (`remote_clients.rs`), since the hub sees only their address.
 - Web gateway: `DEFAULT_GATEWAY_PORT` = `7880` (`crates/protocol/src/gateway.rs`), **off by default**; hub mode only (`--hub --gateway`, `[gateway]`). Browser tabs connect with `wss://` (plain `ws://` only from loopback), must come from an `[gateway] allowed_origins` origin (empty = no browser) and sign in with a hub account (`GatewayAuth`) before anything but `Ping`; at most `max_clients` = 64 WebSockets. Connections still signing in (gateway and `--allow-remote` node) are capped at 64 in total and 8 per non-loopback address and closed 60 s after the accept (`remote_clients::{PRE_AUTH_MAX_CONNECTIONS, PRE_AUTH_MAX_PER_IP, PRE_AUTH_DEADLINE}`). Starting it disables Python custom features and STEP imports by file path in that process.
 - TLS (D12, `crates/protocol/src/transport/`): loopback links may be plaintext; every non-loopback link (client -> node, node -> hub) must be TLS (rustls, `ring`), plaintext is refused. Servers use `[tls] cert_file` / `key_file` (e.g. Let's Encrypt) or a self-signed `tls-cert.pem` / `tls-key.pem` generated once in the data directory. Clients pin self-signed certificates on first use: desktop in `known_nodes.json` (client data dir), node in `<node data>/known_hubs.json`; node -> hub first tries the webpki roots. A changed pin is refused.
-- MCP server (`inventia-mcp`): stdio only, **no listener**; started by an MCP client, never by the node or desktop. Connects only to a loopback node (`--node`, default `DEFAULT_SERVER_ADDR`; non-loopback exits 2) as its signed-in user. Edits need `--allow-edits`, STEP exports `--export-dir <dir>` (plain file names inside it); Python and STEP-import features and every cloud request but `ListDocuments` / `OpenDocument` / local `CreateDocument` are refused.
+- AI chat (desktop): works only with a loopback node, in the open document, with that document's permissions. The user approves each new Python script. API keys: system credential store, sent only over HTTPS to their provider (or to this computer / local network).
+- MCP server (`inventia-mcp`): stdio only, **no listener**; started by an MCP client, never by the node or desktop. Connects only to a loopback node (`--node`, default `DEFAULT_SERVER_ADDR`; non-loopback exits 2) as its signed-in user. Edits need `--allow-edits`, new Python code also `--allow-scripts`, STEP exports `--export-dir <dir>` (plain file names inside it); STEP-import features and every cloud request but `ListDocuments` / `OpenDocument` / local `CreateDocument` are refused.
 - Cross-document references nest at most `MAX_REFERENCE_DEPTH` = 16 levels (`apps/server/src/xref.rs`).
 
 ## §6. GPU host-shared structs

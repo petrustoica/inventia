@@ -430,6 +430,9 @@ pub struct ClientUiState {
     /// The visible 3D viewport in egui points: the central rect left by the top bar, status
     /// bar and side panels (set by `draw_ui` every frame; `None` before the first frame).
     pub viewport_rect: Option<egui::Rect>,
+    /// The "AI chat" panel.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub assistant: crate::assistant_panel::AssistantState,
     /// World bounds of what the renderer draws (`CadViewportRenderer::scene_bounds`, set by
     /// `main.rs` every frame): the Fit fallback when the snapshot has no bounds.
     pub renderer_scene_bounds: Option<inventia_math::Aabb3>,
@@ -701,6 +704,8 @@ impl ClientUiState {
             viewport_context_menu_pos: None,
             pixels_per_point: 1.0,
             viewport_rect: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            assistant: crate::assistant_panel::AssistantState::new(server_addr),
             renderer_scene_bounds: None,
             hover_list: None,
             viewport_left_pressed: false,

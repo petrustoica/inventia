@@ -6,8 +6,7 @@ use std::io::{BufRead, Read, Write};
 use base64::Engine;
 use serde_json::{Value, json};
 
-use crate::config::McpConfig;
-use crate::tools::{Tools, tool_definitions};
+use inventia_assistant::tools::{Tools, ToolsConfig, tool_definitions};
 
 /// Protocol revisions this server speaks; the newest is offered when the client asks for an
 /// unknown one.
@@ -20,21 +19,20 @@ const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
-const INSTRUCTIONS: &str = "Inventia parametric CAD. Start with list_documents and open_document, or create_document. \
-A part is made of features: add_sketch draws closed shapes, upsert_feature extrudes or revolves them \
-and adds fillets and chamfers. Every edit answers with 'changes': check 'ok', 'warning' and the sizes, \
-and look at the result with view. When an edit went wrong, undo it instead of piling on fixes. \
-get_geometry gives the faces and edges that sketches, fillets and mates refer to; ask again after each \
-edit. Name features and parts for what they are, and use set_variables for sizes a person may want to \
-change. The person may be watching and editing the same document: do not touch what you were not asked \
-to change. Lengths are mm, +Z is up, *_deg fields are degrees. You act as the local node's signed-in user: documents you may only view are read-only, and edits / exports may be disabled by the operator.";
+fn instructions() -> String {
+    format!(
+        "Inventia parametric CAD. Start with list_documents and open_document, or create_document. {} You act as the local \
+         node's signed-in user: documents you may only view are read-only, and edits, scripts and exports may be disabled by the operator.",
+        inventia_assistant::GUIDE
+    )
+}
 
 pub struct McpServer {
     tools: Tools,
 }
 
 impl McpServer {
-    pub fn new(cfg: McpConfig) -> Self {
+    pub fn new(cfg: ToolsConfig) -> Self {
         Self { tools: Tools::new(cfg) }
     }
 
@@ -70,7 +68,7 @@ impl McpServer {
             "protocolVersion": version,
             "capabilities": { "tools": { "listChanged": false } },
             "serverInfo": { "name": "inventia-mcp", "title": "Inventia CAD", "version": env!("CARGO_PKG_VERSION") },
-            "instructions": INSTRUCTIONS,
+            "instructions": instructions(),
         })
     }
 

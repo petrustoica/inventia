@@ -153,7 +153,7 @@ fn tools_list_and_calls_against_a_test_node() {
 
     let list = mcp.request("tools/list", json!({}));
     let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, inventia_mcp::tools::TOOL_NAMES);
+    assert_eq!(names, inventia_assistant::tools::TOOL_NAMES);
     for t in list["result"]["tools"].as_array().unwrap() {
         assert_eq!(t["inputSchema"]["type"], "object", "{t}");
     }
@@ -478,7 +478,7 @@ fn without_a_node_tools_report_an_error_and_the_server_keeps_running() {
     let r = mcp.tool("get_snapshot", json!({}));
     assert!(is_error(&r) && text(&r).contains("node"), "{r}");
     let list = mcp.request("tools/list", json!({}));
-    assert_eq!(list["result"]["tools"].as_array().map(Vec::len), Some(inventia_mcp::tools::TOOL_NAMES.len()));
+    assert_eq!(list["result"]["tools"].as_array().map(Vec::len), Some(inventia_assistant::tools::TOOL_NAMES.len()));
 }
 
 /// The sketch region with the largest area, and its feature id, extruded by `depth`.
@@ -603,4 +603,51 @@ fn rims_of_holes_face_each_other() {
     assert_eq!((&moved["rotation_deg"][0], &moved["rotation_deg"][1]), (&json!(0.0), &json!(0.0)), "upright: {moved}");
     drop(mcp);
     node.shutdown();
+}
+
+#[test]
+fn python_scripts_make_parts_when_the_operator_allows_them() {
+    let code = "import inventia_fs as fs\nn = int(fs.param('count', 3))\npeg = fs.extrude(fs.Sketch().circle([0, 0], 2), 10)\nfs.pattern_linear(peg, [1, 0, 0], 10, n)\nfs.set_name(fs.bodies(), 'Peg')\n";
+    let (node, mut mcp, dir) = session("scripts-off");
+    let refused = mcp.tool("add_script", json!({ "name": "Pegs", "code": code }));
+    assert!(is_error(&refused) && text(&refused).contains("--allow-scripts"), "{refused}");
+    drop(mcp);
+    if inventia_script_python_missing() {
+        eprintln!("SKIPPED: no Python 3");
+        return;
+    }
+
+    let mut mcp = Mcp::spawn(&["--node", &node.local_addr.to_string(), "--allow-edits", "--allow-scripts"]);
+    mcp.initialize();
+    ok(&mut mcp, "create_document", json!({ "name": "Scripts" }));
+    let reference = ok(&mut mcp, "script_api", json!({}));
+    assert!(reference["reference"].as_str().unwrap().contains("pattern_linear"));
+
+    let made = ok(&mut mcp, "add_script", json!({ "name": "Pegs", "code": code, "params": [{ "name": "count", "value": 3, "label": "Number of pegs", "unit": "" }] }));
+    assert_eq!((&made["changes"]["ok"], &made["changes"]["part_count"]), (&json!(true), &json!(3)), "{made}");
+    let id = made["feature_id"].as_u64().unwrap();
+
+    // Only a setting changes: the code does not have to be sent again.
+    let more = ok(&mut mcp, "add_script", json!({ "feature_id": id, "params": [{ "name": "count", "value": 5 }] }));
+    assert_eq!(more["changes"]["part_count"], 5, "{more}");
+    // One undo takes exactly that back.
+    let back = ok(&mut mcp, "undo", json!({}));
+    assert_eq!(back["changes"]["part_count"], 3, "{back}");
+
+    // A mistake answers with the Python error and its line, and is fixed in place.
+    let broken = ok(&mut mcp, "add_script", json!({ "feature_id": id, "code": "import inventia_fs as fs\nfs.extrude(fs.Sketch().circle([0, 0], missing), 3)\n" }));
+    let error = broken["changes"]["error"].as_str().unwrap_or_default();
+    assert!(broken["changes"]["ok"] == false && error.contains("missing") && error.contains("line 2"), "{broken}");
+    let undone = ok(&mut mcp, "undo", json!({}));
+    assert_eq!((&undone["changes"]["ok"], &undone["changes"]["part_count"]), (&json!(true), &json!(3)), "{undone}");
+
+    let not_ours = mcp.tool("add_script", json!({ "name": "x", "code": "print('hello')" }));
+    assert!(text(&not_ours).contains("inventia_fs"), "{not_ours}");
+    drop(mcp);
+    drop(node);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn inventia_script_python_missing() -> bool {
+    !["python", "python3"].iter().any(|p| Command::new(p).arg("--version").output().is_ok_and(|o| o.status.success()))
 }

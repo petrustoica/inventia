@@ -27,6 +27,8 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 inventia-protocol.workspace = true
+# The "AI chat" panel (desktop: its tools use the node on this computer).
+inventia-assistant = { workspace = true, features = ["chat"] }
 egui-winit.workspace = true
 pollster.workspace = true
 rfd = { workspace = true }

@@ -15,3 +15,6 @@ pub fn is_v2_script(script: &str) -> bool {
         t.starts_with("import inventia_fs") || t.starts_with("from inventia_fs")
     })
 }
+
+/// Reference of the `inventia_fs` API for people and AI agents who write scripts.
+pub const SCRIPT_API_MD: &str = include_str!("python/API.md");

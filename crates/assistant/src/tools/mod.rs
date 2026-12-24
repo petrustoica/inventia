@@ -1,17 +1,18 @@
-//! MCP tools. Reading: `list_documents`, `open_document`, `get_snapshot`, `get_geometry`,
-//! `view`. Editing (`--allow-edits`): `create_document`, `create_tab`, `add_sketch`,
+//! The CAD tools an AI agent works with, used by `inventia-mcp` and by the chat. Reading: `list_documents`, `open_document`, `get_snapshot`, `get_geometry`,
+//! `view`, `script_api`. Editing (`--allow-edits`): `create_document`, `create_tab`, `add_sketch`,
 //! `upsert_feature`, `delete_items`, `undo`, `redo`, `set_variables`, `set_part`,
-//! `insert_part`, `add_mate`. Files (`--export-dir`): `export_step`.
+//! `insert_part`, `add_mate`, `add_script`. Files (`--export-dir`): `export_step`.
 //!
 //! The node checks permissions itself (view / edit / export, read-only versions,
 //! `validate()`); the gates here come first and never widen them: writes are off unless the
 //! operator enabled them, a view-only document refuses edits before they leave this process,
-//! Python and file-path features are never sent, and the only vault requests are
+//! file-path features are never sent, new Python code only when scripts are allowed, and the only vault requests are
 //! `ListDocuments`, `OpenDocument` and creating a local document.
 //!
 //! Every edit answers with what changed (`changes`): parts added / removed / resized, the
 //! rebuild error, and a warning when nothing changed, so an agent can tell success from failure.
 
+use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
 
 use inventia_math::{AssemblyMateKind, AssemblyMateSpec, DVec3};
@@ -20,19 +21,55 @@ use inventia_protocol::cloud::{
 };
 use inventia_protocol::mate_anchor::{circular_edge_anchor, circular_edge_frame_and_signature, face_frame_and_signature, infer_mate_anchor};
 use inventia_protocol::{
-    AssemblyInstance, ClientRequest, DocumentSnapshot, ExtrudeMode, FeatureNode, PartBody, PartMaterial, ServerResponse, SketchPlaneRef, StudioTabKind,
+    AssemblyInstance, ClientRequest, DEFAULT_SERVER_ADDR, DocumentSnapshot, ExtrudeMode, FeatureNode, PartBody, PartMaterial, ServerResponse, SketchPlaneRef, StudioTabKind,
 };
 use serde_json::{Map, Value, json};
 
-use crate::config::McpConfig;
-use crate::geometry::{self, GeomRef, parse_ref};
-use crate::node::NodeLink;
-use crate::{picture, sketch};
+mod geometry;
+mod node;
+mod picture;
+mod script;
+mod sketch;
+
+use geometry::{GeomRef, parse_ref};
+use node::NodeLink;
+
+/// What the tools may do. Everything that writes is off unless asked for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolsConfig {
+    /// Node address; loopback only ([`check_loopback`]).
+    pub node_addr: String,
+    /// Every tool that changes something is refused unless set.
+    pub allow_edits: bool,
+    /// `add_script` with code is refused unless set (scripts run without a sandbox).
+    pub allow_scripts: bool,
+    /// `export_step` is refused unless set; exports are written only inside this folder.
+    pub export_dir: Option<PathBuf>,
+}
+
+impl Default for ToolsConfig {
+    fn default() -> Self {
+        Self { node_addr: DEFAULT_SERVER_ADDR.to_string(), allow_edits: false, allow_scripts: false, export_dir: None }
+    }
+}
+
+/// The tools talk to a node on this computer only: every address `addr` resolves to must be
+/// loopback (a node on another machine would need TLS and a hub sign-in).
+pub fn check_loopback(addr: &str) -> Result<(), String> {
+    let addrs: Vec<_> = addr.to_socket_addrs().map_err(|e| format!("bad node address {addr:?}: {e}"))?.collect();
+    if addrs.is_empty() {
+        return Err(format!("node address {addr:?} resolves to nothing"));
+    }
+    if let Some(a) = addrs.iter().find(|a| !a.ip().is_loopback()) {
+        return Err(format!("node address {addr:?} ({a}) is not on this computer; only a local node is used"));
+    }
+    Ok(())
+}
 
 /// Names of the tools, in `tools/list` order.
-pub const TOOL_NAMES: [&str; 17] = [
+pub const TOOL_NAMES: [&str; 19] = [
     "list_documents", "create_document", "open_document", "create_tab", "get_snapshot", "get_geometry", "view", "add_sketch",
-    "upsert_feature", "delete_items", "undo", "redo", "set_variables", "set_part", "insert_part", "add_mate", "export_step",
+    "upsert_feature", "delete_items", "undo", "redo", "set_variables", "set_part", "insert_part", "add_mate", "script_api", "add_script", "export_step",
 ];
 
 /// Longest export file name accepted by `export_step`.
@@ -46,10 +83,10 @@ const FEATURE_HELP: &str = r##"Create (id 0 or no id) or change (existing id) on
 {"Revolve": {"sketch_id": 5, "axis": "SketchV", "angle_deg": 360}}: axis SketchU, SketchV (the sketch's own x / y axis), WorldX, WorldY, WorldZ or {"SketchLine": {"sketch_id": 5, "curve_id": 3}}. The profile must lie on one side of the axis. mode, target_parts and selected_regions as for Extrude.
 {"Fillet": {"edges": ["1/4/0"], "radius_mm": 2}}, {"Chamfer": {"edges": ["1/4/0"], "dist1_mm": 1}}: edges from get_geometry.
 {"Sweep": {"profile_sketch_id": 5, "path_sketch_id": 6}}, {"Mirror": {"target_parts": [1], "mirror_plane": "Right", "merge": true}}, {"Boolean": {"op": "Union", "targets": [1], "tools": [2]}} (Union, Subtract, Intersect), {"Plane": {"base": "Top", "offset_mm": 20}}.
-Planes (base, mirror_plane): "Top", "Front", "Right", a flat face "part/face", or a Plane feature's id. Python and STEP-import features are refused. One undo step."##;
+Planes (base, mirror_plane): "Top", "Front", "Right", a flat face "part/face", or a Plane feature's id. Python features are made with add_script; STEP-import features are refused. One undo step."##;
 
 /// The `tools` array of a `tools/list` reply.
-pub fn tool_definitions(cfg: &McpConfig) -> Value {
+pub fn tool_definitions(cfg: &ToolsConfig) -> Value {
     let edits = if cfg.allow_edits { "" } else { " Disabled: start inventia-mcp with --allow-edits to enable it." };
     let export = match &cfg.export_dir {
         Some(d) => format!(" Files are written to {}.", d.display()),
@@ -151,7 +188,7 @@ pub fn tool_definitions(cfg: &McpConfig) -> Value {
             format!("Create a sketch from simple shapes, or redraw the one with sketch_id. Answers with its closed regions, whose indexes Extrude and Revolve take: a shape inside another makes a region with a hole plus the inner region. {}{edits}", sketch::SHAPES_HELP),
             json!({
                 "name": text("Sketch name."),
-                "plane": { "type": ["string", "integer"], "description": format!("{PLANE_HELP}. On a face, x / y start at the face's plane origin, returned as 'frame'.") },
+                "plane": { "type": "string", "description": format!("{PLANE_HELP}. On a face, x / y start at the face's plane origin, returned as 'frame'.") },
                 "shapes": { "type": "array", "items": { "type": "object" }, "minItems": 1 },
                 "sketch_id": { "type": "integer", "description": "Existing sketch to replace (keeps its name and plane unless given)." }
             }),
@@ -228,6 +265,15 @@ pub fn tool_definitions(cfg: &McpConfig) -> Value {
             false,
         ),
         tool(
+            "script_api",
+            "Python script reference",
+            "How to write an Inventia Python script: every function, with examples. Read it before the first add_script.".into(),
+            json!({}),
+            &[],
+            true,
+        ),
+        tool("add_script", "Python script", format!("{}{edits}{}", script::HELP, if cfg.allow_scripts { "" } else { " New code is disabled: the operator must allow scripts (inventia-mcp --allow-scripts)." }), script::schema(), &[], false),
+        tool(
             "export_step",
             "Export STEP",
             format!("Save the active Part Studio as a STEP file.{export}"),
@@ -236,6 +282,12 @@ pub fn tool_definitions(cfg: &McpConfig) -> Value {
             false,
         ),
     ])
+}
+
+/// New Python code a call would run: its name and source. The chat shows it to the user first.
+pub fn script_to_review(tool: &str, args: &Value) -> Option<(String, String)> {
+    let code = args.get("code").and_then(Value::as_str).filter(|_| tool == "add_script")?;
+    Some((args.get("name").and_then(Value::as_str).unwrap_or("Python script").to_string(), code.to_string()))
 }
 
 /// Result of a tool: JSON, plus a PNG picture for `view`.
@@ -249,10 +301,12 @@ pub type ToolResult = Result<Value, String>;
 
 /// State of the tool runner across calls (one node connection, the open document).
 pub struct Tools {
-    cfg: McpConfig,
+    cfg: ToolsConfig,
     link: Option<NodeLink>,
     /// Document bound on the current connection (a new connection starts with none).
     open_doc: Option<String>,
+    /// Branch, version or commit of it that is open.
+    target: Option<OpenTarget>,
     /// View-only gate: the open document (or the target opened) may not be edited.
     read_only: bool,
     /// Last snapshot seen: what an edit is compared with.
@@ -260,12 +314,38 @@ pub struct Tools {
 }
 
 impl Tools {
-    pub fn new(cfg: McpConfig) -> Self {
-        Self { cfg, link: None, open_doc: None, read_only: false, last: None }
+    pub fn new(cfg: ToolsConfig) -> Self {
+        Self { cfg, link: None, open_doc: None, target: None, read_only: false, last: None }
     }
 
-    pub fn config(&self) -> &McpConfig {
+    pub fn config(&self) -> &ToolsConfig {
         &self.cfg
+    }
+
+    pub fn set_allow_edits(&mut self, allow: bool) {
+        self.cfg.allow_edits = allow;
+    }
+
+    pub fn set_allow_scripts(&mut self, allow: bool) {
+        self.cfg.allow_scripts = allow;
+    }
+
+    /// Work in this document and tab (the chat's document is the one on the user's screen).
+    /// Reconnects when the node was restarted.
+    pub fn bind(&mut self, doc_id: &str, target: &OpenTarget, tab_id: u64) -> Result<(), String> {
+        self.connect()?;
+        if self.open_doc.as_deref() != Some(doc_id) || self.target.as_ref() != Some(target) {
+            self.open_target(doc_id, target.clone())?;
+        }
+        if self.active_tab() != Some(tab_id) {
+            self.snapshot_of(&ClientRequest::SelectTab { tab_id })?;
+        }
+        Ok(())
+    }
+
+    /// Tab the tools work in.
+    pub fn active_tab(&self) -> Option<u64> {
+        self.last.as_ref().map(|s| s.active_tab_id)
     }
 
     /// Run tool `name`. `None` = no such tool.
@@ -287,6 +367,8 @@ impl Tools {
             "set_part" => self.set_part(args),
             "insert_part" => self.insert_part(args),
             "add_mate" => self.add_mate(args),
+            "script_api" => Ok(json!({ "reference": inventia_script::runtime::SCRIPT_API_MD })),
+            "add_script" => self.add_script(args),
             "export_step" => self.export_step(args),
             _ => return None,
         };
@@ -406,7 +488,12 @@ impl Tools {
             (None, None, Some(c)) => return Err(format!("{c:?} is not a 64-hex commit hash")),
             _ => return Err("give at most one of branch, version, commit".into()),
         };
-        let frames = self.node_call(&ClientRequest::Cloud(CloudRequest::OpenDocument { doc_id: doc_id.to_string(), target }))?;
+        self.open_target(doc_id, target)
+    }
+
+    fn open_target(&mut self, doc_id: &str, target: OpenTarget) -> ToolResult {
+        let frames = self.node_call(&ClientRequest::Cloud(CloudRequest::OpenDocument { doc_id: doc_id.to_string(), target: target.clone() }))?;
+        self.target = Some(target);
         let opened = frames.iter().find_map(|f| match f {
             ServerResponse::Cloud(CloudResponse::DocumentOpened { info, target, read_only }) => Some((info.clone(), target.clone(), *read_only)),
             _ => None,
@@ -587,8 +674,8 @@ impl Tools {
                 let vars: Vec<(String, f64)> = before.variables.iter().map(|v| (v.name.clone(), v.value_mm)).collect();
                 sketch::solve(s, &vars)?;
             }
-            FeatureNode::CustomScript(_) => return Err("Python custom-script features cannot be created through MCP".into()),
-            FeatureNode::ImportStep(_) => return Err("STEP import features read files on this computer and cannot be created through MCP".into()),
+            FeatureNode::CustomScript(_) => return Err("Python features are made and changed with add_script".into()),
+            FeatureNode::ImportStep(_) => return Err("STEP import features read files on this computer and cannot be created by an agent".into()),
             _ => {}
         }
         self.send_feature(&before, feature)

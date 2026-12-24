@@ -69,3 +69,46 @@ fs.fillet(hub, 0.5, fs.edges_in_plane([0, 0, 8], [0, 0, 1]))
     let (_, lo, hi) = volume_and_bounds(&shapes);
     assert!(hi[0] > 31.9 && hi[0] < 32.1 && (hi[2] - 12.0).abs() < 1e-3, "{lo:?} {hi:?}");
 }
+
+/// The reference that people and AI agents write scripts from: its examples build, and it
+/// names every function of the module.
+#[test]
+fn the_script_reference_is_complete_and_its_examples_build() {
+    let reference = inventia_script::runtime::SCRIPT_API_MD;
+    let source = inventia_script::runtime::INVENTIA_FS_PY;
+    let exported = source.split("__all__ = [").nth(1).and_then(|s| s.split(']').next()).expect("__all__");
+    for name in exported.split('"').skip(1).step_by(2) {
+        assert!(reference.contains(name), "{name} is missing in API.md");
+    }
+    if !python() {
+        return;
+    }
+    let mut built = Vec::new();
+    for block in reference.split("```python\n").skip(1) {
+        let script = block.split("```").next().unwrap_or_default();
+        runner::trust_script(script);
+        let fs = CustomScriptData {
+            id: 1,
+            name: "example".into(),
+            script_uuid: "example".into(),
+            script_name: "example".into(),
+            script_py: script.into(),
+            param_values: Vec::new(),
+            plane: SketchPlaneRef::Datum(DatumPlane::Top),
+            mode: ExtrudeMode::New,
+            target_parts: Vec::new(),
+            merge_all: true,
+        };
+        let shapes = build_custom_script_tool_shapes(&fs, &HashMap::new()).unwrap_or_else(|e| panic!("{e}\n{script}"));
+        assert_eq!(shapes.len(), 1, "{script}");
+        built.push(volume_and_bounds(&shapes));
+    }
+    let [plate, gear, hub] = built.as_slice() else { panic!("three examples expected") };
+    let near = |a: f64, b: f64, tol: f64| assert!((a - b).abs() < tol, "{a} is not {b}");
+    // 80 x 50 x 6 less four holes and four rounded corners.
+    near(plate.0, 6.0 * (4000.0 - 4.0 * std::f64::consts::PI * 6.25 - (4.0 - std::f64::consts::PI) * 16.0), 1.0);
+    // Module 2, 20 teeth: 44 mm over the tips; about the area of the pitch circle.
+    near(f64::from(gear.2[0] - gear.1[0]), 44.0, 0.1);
+    near(gear.0 / 10.0, std::f64::consts::PI * (400.0 - 16.0), 70.0);
+    near(hub.0, std::f64::consts::PI * (900.0 * 6.0 + 144.0 * 19.0 - 6.0 * 6.25 * 6.0), 1.0);
+}

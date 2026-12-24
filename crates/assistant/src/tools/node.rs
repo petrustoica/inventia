@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use inventia_protocol::{ClientRequest, DocumentSnapshot, MeshHash, ServerResponse, SharedMesh, WIRE_PROTOCOL_VERSION, read_frame, write_frame};
 
-use crate::config::check_loopback;
+use super::check_loopback;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longest wait for one frame (a heavy rebuild answers late).
@@ -52,7 +52,7 @@ impl NodeLink {
         match read_frame::<_, ServerResponse>(&mut link.stream).map_err(|e| e.to_string())? {
             ServerResponse::Pong { protocol_version, .. } if protocol_version == WIRE_PROTOCOL_VERSION => Ok(link),
             ServerResponse::Pong { protocol_version, .. } => Err(format!(
-                "the node at {addr} speaks wire protocol {protocol_version}, this inventia-mcp speaks {WIRE_PROTOCOL_VERSION}; use matching builds"
+                "the node at {addr} speaks wire protocol {protocol_version}, this program speaks {WIRE_PROTOCOL_VERSION}; use matching builds"
             )),
             other => Err(format!("unexpected first reply from the node: {}", short_kind(&other))),
         }

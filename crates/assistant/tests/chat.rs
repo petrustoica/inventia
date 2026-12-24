@@ -1,0 +1,456 @@
+//! The chat against stand-in providers that speak the real formats, and a real test node.
+#![cfg(feature = "chat")]
+
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use inventia_assistant::chat::{Chat, Decision, Event, Place, Question};
+use inventia_assistant::provider::{Connection, Kind, Model};
+use inventia_assistant::sign_in::SignIn;
+use inventia_assistant::tools::{Tools, ToolsConfig};
+use inventia_protocol::cloud::OpenTarget;
+use inventia_server::{NodeHandle, ServerConfig, start_node};
+use serde_json::{Value, json};
+
+const KEY: &str = "test-key-123";
+
+struct Seen {
+    path: String,
+    head: String,
+    body: Value,
+}
+
+/// A provider that gives prepared answers in order and remembers what it was asked.
+struct Provider {
+    url: String,
+    seen: Arc<Mutex<Vec<Seen>>>,
+}
+
+impl Provider {
+    /// Answers: status and body; the body "hang" sends one piece of text and then nothing.
+    fn new(answers: Vec<(u16, String)>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            let mut answers: VecDeque<_> = answers.into();
+            for stream in listener.incoming().flatten() {
+                serve(stream, &mut answers, &log);
+            }
+        });
+        Self { url, seen }
+    }
+
+    fn request(&self, i: usize) -> Value {
+        self.seen.lock().unwrap()[i].body.clone()
+    }
+
+    fn count(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+}
+
+fn serve(mut stream: TcpStream, answers: &mut VecDeque<(u16, String)>, log: &Mutex<Vec<Seen>>) {
+    let mut r = BufReader::new(stream.try_clone().unwrap());
+    let (mut head, mut length) = (String::new(), 0);
+    loop {
+        let mut l = String::new();
+        if r.read_line(&mut l).unwrap_or(0) == 0 || l == "\r\n" {
+            break;
+        }
+        if let Some(n) = l.to_lowercase().strip_prefix("content-length:") {
+            length = n.trim().parse().unwrap();
+        }
+        head += &l;
+    }
+    let mut body = vec![0; length];
+    r.read_exact(&mut body).unwrap();
+    let path = head.split(' ').nth(1).unwrap_or_default().to_string();
+    log.lock().unwrap().push(Seen { path, head, body: serde_json::from_slice(&body).unwrap_or(Value::Null) });
+    let (status, body) = answers.pop_front().unwrap_or((500, "{}".into()));
+    if body == "hang" {
+        let part = "data: {\"choices\":[{\"delta\":{\"content\":\"Let me think\"}}]}\n\n";
+        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n{part}");
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(20));
+            drop(stream);
+        });
+        return;
+    }
+    let _ = write!(stream, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+}
+
+fn events(list: &[Value]) -> String {
+    list.iter().map(|v| format!("event: x\ndata: {v}\n\n")).collect()
+}
+
+struct Bench {
+    node: Option<NodeHandle>,
+    dir: PathBuf,
+    tools: Tools,
+    place: Place,
+}
+
+impl Bench {
+    /// A node with an empty document, as the interface has it open.
+    fn new(tag: &str) -> Self {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("inventia-chat-{tag}-{stamp}"));
+        let node = start_node(ServerConfig { bind_addr: "127.0.0.1".into(), port: 0, data_dir: Some(dir.to_string_lossy().into_owned()), ..ServerConfig::default() }).unwrap();
+        let mut tools = Tools::new(ToolsConfig { node_addr: node.local_addr.to_string(), allow_edits: true, ..ToolsConfig::default() });
+        let made = tools.call("create_document", &json!({ "name": "Chat" })).unwrap().unwrap().json;
+        let place = Place {
+            doc_id: made["document"]["doc_id"].as_str().unwrap().to_string(),
+            target: OpenTarget::Branch("main".into()),
+            tab_id: made["snapshot"]["active_tab_id"].as_u64().unwrap(),
+            read_only: false,
+        };
+        Self { node: Some(node), dir, tools, place }
+    }
+
+    fn chat(&self, conn: Connection) -> Chat {
+        let model = Model { id: "test-model".into(), name: "Test".into(), sees: true, context: None, max_output: Some(9000), adaptive_thinking: true };
+        Chat::start(conn, model, &self.node.as_ref().unwrap().local_addr.to_string()).unwrap()
+    }
+
+    fn question(&self, text: &str) -> Question {
+        Question { text: text.into(), place: self.place.clone(), screen: "Part Studio 1".into() }
+    }
+
+    fn snapshot(&mut self) -> Value {
+        self.tools.call("get_snapshot", &json!({})).unwrap().unwrap().json
+    }
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        self.node.take();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Everything until the answer ends, or a script waits for a decision.
+fn wait(chat: &Chat) -> Vec<Event> {
+    let start = Instant::now();
+    let mut out = Vec::new();
+    while start.elapsed() < Duration::from_secs(60) {
+        let Some(e) = chat.poll() else {
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        };
+        let end = matches!(e, Event::Done | Event::Stopped | Event::Failed { .. } | Event::Review { .. });
+        out.push(e);
+        if end {
+            return out;
+        }
+    }
+    panic!("no end: {out:?}");
+}
+
+fn said(events: &[Event]) -> String {
+    events.iter().filter_map(|e| if let Event::Text(t) = e { Some(t.as_str()) } else { None }).collect()
+}
+
+fn failed(events: &[Event]) -> (&str, bool) {
+    match events.last() {
+        Some(Event::Failed { message, again }) => (message, *again),
+        other => panic!("not failed: {other:?}"),
+    }
+}
+
+/// Arguments of a call that draws a circle, in two pieces as a stream would cut them.
+fn sketch_args() -> (String, String, String) {
+    let whole = json!({ "name": "Disc", "plane": "Top", "shapes": [{ "circle": { "center": [0, 0], "diameter": 20 } }] }).to_string();
+    let (a, b) = whole.split_at(17);
+    (a.to_string(), b.to_string(), whole.clone())
+}
+
+/// (kind, answer that calls add_sketch, answer that calls view, final answer, what must come back untouched)
+fn formats() -> Vec<(Kind, String, String, String, &'static str)> {
+    let (a, b, whole) = sketch_args();
+    let claude = |blocks: Vec<Value>, stop: &str| {
+        let mut l = vec![json!({ "type": "message_start", "message": { "usage": { "input_tokens": 90, "cache_read_input_tokens": 10 } } })];
+        l.extend(blocks);
+        l.push(json!({ "type": "message_delta", "delta": { "stop_reason": stop }, "usage": { "output_tokens": 7 } }));
+        l.push(json!({ "type": "message_stop" }));
+        events(&l)
+    };
+    let d = |i: usize, delta: Value| json!({ "type": "content_block_delta", "index": i, "delta": delta });
+    let openai = |items: Vec<Value>, text: &str| {
+        let mut l = vec![json!({ "type": "response.created" })];
+        if !text.is_empty() {
+            l.push(json!({ "type": "response.output_text.delta", "delta": text }));
+        }
+        l.extend(items.into_iter().map(|i| json!({ "type": "response.output_item.done", "item": i })));
+        l.push(json!({ "type": "response.completed", "response": { "usage": { "input_tokens": 100, "output_tokens": 7 } } }));
+        events(&l)
+    };
+    let chat = |deltas: Vec<Value>, finish: &str| {
+        let mut l: Vec<Value> = deltas.into_iter().map(|d| json!({ "choices": [{ "delta": d }] })).collect();
+        l.push(json!({ "choices": [{ "delta": {}, "finish_reason": finish }] }));
+        l.push(json!({ "choices": [], "usage": { "prompt_tokens": 100, "completion_tokens": 7 } }));
+        events(&l) + "data: [DONE]\n\n"
+    };
+    let lines = |l: Vec<Value>| l.iter().map(|v| format!("{v}\n")).collect::<String>();
+    let end = json!({ "message": { "content": "" }, "done": true, "done_reason": "stop", "prompt_eval_count": 100, "eval_count": 7 });
+    let whole_v: Value = serde_json::from_str(&whole).unwrap();
+    vec![
+        (
+            Kind::Claude,
+            claude(
+                vec![
+                    json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "thinking", "thinking": "", "signature": "" } }),
+                    d(0, json!({ "type": "signature_delta", "signature": "SIGNED" })),
+                    json!({ "type": "content_block_start", "index": 1, "content_block": { "type": "tool_use", "id": "t1", "name": "add_sketch", "input": {} } }),
+                    d(1, json!({ "type": "input_json_delta", "partial_json": a })),
+                    d(1, json!({ "type": "input_json_delta", "partial_json": b })),
+                ],
+                "tool_use",
+            ),
+            claude(vec![json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "tool_use", "id": "t2", "name": "view", "input": {} } })], "tool_use"),
+            claude(vec![json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "text", "text": "" } }), d(0, json!({ "type": "text_delta", "text": "A disc, " })), d(0, json!({ "type": "text_delta", "text": "20 mm." }))], "end_turn"),
+            "SIGNED",
+        ),
+        (
+            Kind::OpenAi,
+            openai(vec![json!({ "type": "reasoning", "id": "r1", "summary": [], "encrypted_content": "SEALED" }), json!({ "type": "function_call", "id": "f1", "call_id": "t1", "name": "add_sketch", "arguments": whole })], ""),
+            openai(vec![json!({ "type": "function_call", "id": "f2", "call_id": "t2", "name": "view", "arguments": "{}" })], ""),
+            openai(vec![json!({ "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "A disc, 20 mm." }] })], "A disc, 20 mm."),
+            "SEALED",
+        ),
+        (
+            Kind::Gemini,
+            chat(vec![
+                json!({ "tool_calls": [{ "index": 0, "id": "t1", "function": { "name": "add_sketch", "arguments": a }, "extra_content": { "google": { "thought_signature": "GSIGN" } } }] }),
+                json!({ "tool_calls": [{ "index": 0, "function": { "arguments": b } }] }),
+            ], "tool_calls"),
+            chat(vec![json!({ "tool_calls": [{ "index": 0, "id": "t2", "function": { "name": "view", "arguments": "" } }] })], "tool_calls"),
+            chat(vec![json!({ "content": "A disc, " }), json!({ "content": "20 mm." })], "stop"),
+            "GSIGN",
+        ),
+        (
+            Kind::Ollama,
+            lines(vec![json!({ "message": { "content": "", "thinking": "MUSING" } }), json!({ "message": { "content": "", "tool_calls": [{ "function": { "name": "add_sketch", "arguments": whole_v } }] } }), end.clone()]),
+            lines(vec![json!({ "message": { "content": "", "tool_calls": [{ "function": { "name": "view", "arguments": {} } }] } }), end.clone()]),
+            lines(vec![json!({ "message": { "content": "A disc, " } }), json!({ "message": { "content": "20 mm." } }), end]),
+            "MUSING",
+        ),
+    ]
+}
+
+#[test]
+fn every_provider_draws_looks_and_answers() {
+    let mut bench = Bench::new("formats");
+    for (n, (kind, draw, look, answer, untouched)) in formats().into_iter().enumerate() {
+        let p = Provider::new(vec![(200, draw), (200, look), (200, answer)]);
+        let chat = bench.chat(Connection::at(kind, &p.url, Some(KEY.into())));
+        chat.ask(bench.question("Draw a disc"));
+        let ev = wait(&chat);
+        assert!(matches!(ev.last(), Some(Event::Done)), "{kind:?}: {ev:?}");
+        assert_eq!(said(&ev).trim(), "A disc, 20 mm.", "{kind:?}");
+        let steps: Vec<_> = ev.iter().filter_map(|e| if let Event::Step(s) = e { Some(s.as_str()) } else { None }).collect();
+        assert_eq!(steps, ["Sketch \"Disc\"", "Looking at the model"], "{kind:?}");
+        assert!(ev.iter().any(|e| matches!(e, Event::StepDone { problem: None, png: Some(p) } if p.starts_with(b"\x89PNG"))), "{kind:?}");
+        assert!(ev.iter().any(|e| matches!(e, Event::Used(300, 21))), "{kind:?}: tokens of three answers");
+        // It really happened in the document the user has open.
+        assert_eq!(bench.snapshot()["features"].as_array().unwrap().len(), n + 1, "{kind:?}");
+
+        // The question carries the screen; the tools that are not for the chat are not offered.
+        let first = p.request(0).to_string();
+        assert!(first.contains("On the screen: Part Studio 1") && first.contains("upsert_feature") && !first.contains("\"export_step\""), "{kind:?}");
+        // The answer goes back untouched, with the result and the picture.
+        let third = p.request(2).to_string();
+        assert!(third.contains(untouched) && third.contains("feature_id") && third.contains("iVBORw0KGgo"), "{kind:?}: {}", &third[third.len().saturating_sub(1500)..]);
+        let seen = p.seen.lock().unwrap();
+        let head = seen[0].head.to_lowercase();
+        let expected = if kind == Kind::Claude { format!("x-api-key: {KEY}") } else { format!("authorization: bearer {KEY}") };
+        assert!(head.contains(&expected), "{head}");
+        let path = match kind {
+            Kind::Claude => "/messages",
+            Kind::OpenAi => "/responses",
+            Kind::Ollama => "/api/chat",
+            _ => "/chat/completions",
+        };
+        assert_eq!(seen[0].path, path);
+        // Earlier messages never change: signatures depend on them, and caching too.
+        let list = |v: &Value| v["messages"].as_array().or(v["input"].as_array()).cloned().unwrap();
+        let (one, two) = (list(&seen[1].body), list(&seen[2].body));
+        assert_eq!(one[..], two[..one.len()], "{kind:?}");
+    }
+}
+
+fn chat_call(name: &str, args: &Value) -> String {
+    events(&[json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "c", "function": { "name": name, "arguments": args.to_string() } }] }, "finish_reason": "tool_calls" }] })])
+}
+
+fn chat_text(text: &str) -> String {
+    events(&[json!({ "choices": [{ "delta": { "content": text }, "finish_reason": "stop" }] })])
+}
+
+#[test]
+fn a_script_runs_only_after_the_user_allowed_it() {
+    let mut bench = Bench::new("scripts");
+    let script = |r: u32| json!({ "name": "Peg", "code": format!("import inventia_fs as fs\nfs.extrude(fs.Sketch().circle([0, 0], {r}), 5)\n") });
+    let turn = |r| [(200, chat_call("add_script", &script(r))), (200, chat_text("ok"))];
+    let p = Provider::new([turn(2), turn(3), turn(4)].concat());
+    let chat = bench.chat(Connection::at(Kind::Custom, &p.url, None));
+
+    chat.ask(bench.question("peg"));
+    let ev = wait(&chat);
+    assert!(matches!(ev.last(), Some(Event::Review { name, code }) if name == "Peg" && code.contains("circle([0, 0], 2)")), "{ev:?}");
+    assert!(bench.snapshot()["features"].as_array().unwrap().is_empty(), "nothing happens before the answer");
+    chat.decide(Decision::Refuse);
+    assert!(matches!(wait(&chat).last(), Some(Event::Done)));
+    assert!(bench.snapshot()["features"].as_array().unwrap().is_empty());
+    assert!(p.request(1).to_string().contains("did not allow it"));
+
+    chat.ask(bench.question("again"));
+    wait(&chat);
+    chat.decide(Decision::RunAll);
+    assert!(matches!(wait(&chat).last(), Some(Event::Done)));
+    assert_eq!(bench.snapshot()["features"].as_array().unwrap().len(), 1);
+
+    // "Do not ask again in this chat".
+    chat.ask(bench.question("one more"));
+    let ev = wait(&chat);
+    assert!(matches!(ev.last(), Some(Event::Done)), "{ev:?}");
+    assert_eq!(bench.snapshot()["features"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn a_read_only_document_stays_as_it_is() {
+    let mut bench = Bench::new("readonly");
+    bench.place.read_only = true;
+    let args: Value = serde_json::from_str(&sketch_args().2).unwrap();
+    let p = Provider::new(vec![(200, chat_call("add_sketch", &args)), (200, chat_text("I cannot change it"))]);
+    let chat = bench.chat(Connection::at(Kind::Custom, &p.url, None));
+    chat.ask(bench.question("draw"));
+    let ev = wait(&chat);
+    assert!(ev.iter().any(|e| matches!(e, Event::StepDone { problem: Some(_), .. })), "{ev:?}");
+    assert!(bench.snapshot()["features"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn problems_are_explained_and_busy_servers_tried_again() {
+    let bench = Bench::new("errors");
+    let error = |m: &str| json!({ "error": { "message": m } }).to_string();
+    // Busy once, then fine.
+    let p = Provider::new(vec![(529, error("Overloaded")), (200, chat_text("Hello"))]);
+    let chat = bench.chat(Connection::at(Kind::OpenRouter, &p.url, Some(KEY.into())));
+    chat.ask(bench.question("hi"));
+    let ev = wait(&chat);
+    assert!(matches!(ev.last(), Some(Event::Done)) && ev.iter().any(|e| matches!(e, Event::Waiting(_))), "{ev:?}");
+
+    for (status, body, want, again) in [
+        (401, error("invalid x-api-key"), "did not accept the key", false),
+        (400, error("Your credit balance is too low"), "no credit left", false),
+        (400, error("prompt is too long: 1000001 tokens"), "Start a new chat", false),
+        (200, events(&[json!({ "choices": [{ "delta": { "content": "Half an ans" } }] })]), "broke off", true),
+    ] {
+        let p = Provider::new(vec![(status, body), (200, chat_text("Now it works"))]);
+        let chat = bench.chat(Connection::at(Kind::Gemini, &p.url, Some(KEY.into())));
+        chat.ask(bench.question("hi"));
+        let ev = wait(&chat);
+        let (message, may_retry) = failed(&ev);
+        assert!(message.contains(want) && may_retry == again && !message.contains(KEY), "{message}");
+        // "Try again" continues without asking the question a second time.
+        chat.go_on();
+        assert_eq!(said(&wait(&chat)), "Now it works");
+        assert_eq!(p.request(1).to_string().matches("On the screen").count(), 1);
+    }
+}
+
+#[test]
+fn stop_ends_a_hanging_answer_and_the_chat_goes_on() {
+    let bench = Bench::new("stop");
+    let p = Provider::new(vec![(200, "hang".into()), (200, chat_text("Back"))]);
+    let chat = bench.chat(Connection::at(Kind::Custom, &p.url, None));
+    chat.ask(bench.question("think"));
+    let start = Instant::now();
+    while !matches!(chat.poll(), Some(Event::Text(_))) {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let pressed = Instant::now();
+    chat.stop();
+    assert!(matches!(wait(&chat).last(), Some(Event::Stopped)));
+    assert!(pressed.elapsed() < Duration::from_secs(1));
+    chat.ask(bench.question("hello?"));
+    assert_eq!(said(&wait(&chat)), "Back");
+}
+
+#[test]
+fn a_cut_off_call_does_not_run() {
+    let mut bench = Bench::new("cut");
+    let args: Value = serde_json::from_str(&sketch_args().2).unwrap();
+    let cut = chat_call("add_sketch", &args).replace("\"finish_reason\":\"tool_calls\"", "\"finish_reason\":\"length\"");
+    let p = Provider::new(vec![(200, cut), (200, chat_text("ok"))]);
+    let chat = bench.chat(Connection::at(Kind::Custom, &p.url, None));
+    chat.ask(bench.question("draw"));
+    assert!(matches!(wait(&chat).last(), Some(Event::Done)));
+    assert!(bench.snapshot()["features"].as_array().unwrap().is_empty());
+    assert!(p.request(1).to_string().contains("smaller steps"));
+}
+
+#[test]
+fn models_that_can_use_tools_are_listed_best_first() {
+    let data = |l: Value| (200, json!({ "data": l }).to_string());
+    let ids = |m: Vec<Model>| m.into_iter().map(|m| (m.id, m.sees)).collect::<Vec<_>>();
+    let p = Provider::new(vec![data(json!([
+        { "id": "claude-haiku-5-5", "display_name": "Claude Haiku 5.5" },
+        { "id": "claude-opus-5-6", "display_name": "Claude Opus 5.6", "max_tokens": 128000, "capabilities": { "thinking": { "types": { "adaptive": { "supported": true } } } } }
+    ]))]);
+    let m = Connection::at(Kind::Claude, &p.url, Some(KEY.into())).models().unwrap();
+    assert_eq!((m[0].name.as_str(), m[0].adaptive_thinking, m.len()), ("Claude Opus 5.6", true, 2));
+
+    let p = Provider::new(vec![data(json!([{ "id": "gpt-6-luna", "created": 1 }, { "id": "gpt-6.3-astra", "created": 2 }, { "id": "gpt-image-3", "created": 3 }, { "id": "whisper-1" }]))]);
+    assert_eq!(ids(Connection::at(Kind::OpenAi, &p.url, Some(KEY.into())).models().unwrap()), [("gpt-6.3-astra".into(), true), ("gpt-6-luna".into(), true)]);
+
+    let p = Provider::new(vec![
+        (200, json!({ "models": [{ "name": "qwen3:8b" }, { "name": "old:7b" }] }).to_string()),
+        (200, json!({ "capabilities": ["completion", "tools"], "model_info": { "qwen3.context_length": 40960 } }).to_string()),
+        (200, json!({ "capabilities": ["completion"] }).to_string()),
+    ]);
+    let m = Connection::at(Kind::Ollama, &p.url, None).models().unwrap();
+    assert_eq!((m.len(), m[0].id.as_str(), m[0].sees, m[0].context), (1, "qwen3:8b", false, Some(40960)));
+
+    // OpenRouter's list is public: a wrong key must still be noticed.
+    let p = Provider::new(vec![(401, "{}".into())]);
+    let e = Connection::at(Kind::OpenRouter, &p.url, Some("wrong".into())).models().unwrap_err();
+    assert!(e.contains("did not accept the key"), "{e}");
+}
+
+#[test]
+fn browser_sign_in_gets_a_key_and_ignores_strangers() {
+    let p = Provider::new(vec![(200, json!({ "key": "or-key" }).to_string())]);
+    let s = SignIn::start_at(&p.url).unwrap();
+    let part = |k: &str| s.url.split(['?', '&']).find_map(|q| q.strip_prefix(k)?.strip_prefix('=')).unwrap().to_string();
+    let port: u16 = part("callback_url").split("%3A").last().unwrap().split("%2F").next().unwrap().parse().unwrap();
+    let visit = |path: &str| {
+        let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(c, "GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        let mut page = String::new();
+        c.read_to_string(&mut page).unwrap();
+        page
+    };
+    assert!(visit("/inventia?code=forged&state=guess").contains("404"));
+    assert!(s.poll().is_none() && p.count() == 0);
+    assert!(visit(&format!("/inventia?code=good&state={}", part("state"))).contains("Connected"));
+    let start = Instant::now();
+    let key = loop {
+        if let Some(k) = s.poll() {
+            break k;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(key.unwrap(), "or-key");
+    let sent = p.request(0);
+    assert_eq!((sent["code"].as_str(), sent["code_challenge_method"].as_str()), (Some("good"), Some("S256")));
+    assert!(sent["code_verifier"].as_str().unwrap().len() >= 43);
+}

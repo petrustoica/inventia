@@ -22,9 +22,10 @@ fn main() -> ExitCode {
         }
     };
     eprintln!(
-        "inventia-mcp: serving MCP on stdio for the node at {} (edits {}, exports {})",
+        "inventia-mcp: serving MCP on stdio for the node at {} (edits {}, scripts {}, exports {})",
         cfg.node_addr,
         if cfg.allow_edits { "on" } else { "off" },
+        if cfg.allow_scripts { "on" } else { "off" },
         cfg.export_dir.as_ref().map_or("off".to_string(), |d| format!("to {}", d.display()))
     );
     let stdin = std::io::stdin().lock();

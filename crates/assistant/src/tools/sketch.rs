@@ -340,9 +340,9 @@ pub fn unmet(s: &SketchData) -> Option<String> {
         .filter(off)
         .map(|c| match c {
             SketchConstraint::Dimension { id, kind, value_mm, expression, .. } => {
-                let is = inventia_math::measure_dimension(*kind, &s.points, &s.curves).map_or(String::new(), |m| format!(", drawn {}", crate::geometry::r(m)));
+                let is = inventia_math::measure_dimension(*kind, &s.points, &s.curves).map_or(String::new(), |m| format!(", drawn {}", super::geometry::r(m)));
                 let wanted = expression.as_ref().map_or(String::new(), |e| format!("{e} = "));
-                format!("dimension {id} (wanted {wanted}{}{is})", crate::geometry::r(*value_mm))
+                format!("dimension {id} (wanted {wanted}{}{is})", super::geometry::r(*value_mm))
             }
             other => format!("{other:?}"),
         })
@@ -365,5 +365,5 @@ pub fn open_ends(s: &SketchData) -> Vec<[f64; 2]> {
             }
         }
     }
-    uses.iter().zip(&s.points).filter(|(u, _)| **u == 1).map(|(_, p)| [crate::geometry::r(p.x), crate::geometry::r(p.y)]).collect()
+    uses.iter().zip(&s.points).filter(|(u, _)| **u == 1).map(|(_, p)| [super::geometry::r(p.x), super::geometry::r(p.y)]).collect()
 }

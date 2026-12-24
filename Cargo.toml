@@ -9,6 +9,7 @@ members = [
     "crates/script",
     "crates/fea",
     "crates/client",
+    "crates/assistant",
     "crates/studio",
     "apps/server",
     "apps/desktop",
@@ -47,6 +48,7 @@ inventia-render = { path = "crates/render" }
 inventia-vault = { path = "crates/vault" }
 inventia-script = { path = "crates/script" }
 inventia-fea = { path = "crates/fea" }
+inventia-assistant = { path = "crates/assistant" }
 
 [profile.dev]
 opt-level = 1

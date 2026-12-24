@@ -33,7 +33,7 @@ pub fn open_custom_script_dialog_for_editing(ui_state: &mut ClientUiState, fs: &
         uuid: fs.script_uuid.clone(),
         name: fs.script_name.clone(),
         description: format!("Custom Python script {}", fs.name),
-        author_email: "engineer@inventia.cad".into(),
+        author_email: String::new(),
         script_py: fs.script_py.clone(),
         params: fs
             .param_values
@@ -1850,20 +1850,20 @@ impl Default for CustomScriptEditorState {
                     .map(|d| d.as_secs())
                     .unwrap_or(1)
             ),
-            name: "Custom Bracket Generator".into(),
-            description: "Custom parametric Python script for mounting brackets".into(),
-            author_email: "engineer@inventia.cad".into(),
-            script_py: r#"# Inventia Parametric Custom Script
-import math
+            name: "Plate with two holes".into(),
+            description: String::new(),
+            author_email: String::new(),
+            script_py: r#"import inventia_fs as fs
 
-def generate_geometry(length_mm=60.0, width_mm=40.0, thickness_mm=4.0, hole_dia_mm=6.5):
-    """Generates custom parametric mounting bracket geometry."""
-    return {
-        "length": length_mm,
-        "width": width_mm,
-        "thickness": thickness_mm,
-        "hole_dia": hole_dia_mm,
-    }
+# Lengths in mm. Closed shapes inside another one become holes.
+length = fs.param("length_mm", 60)
+width = fs.param("width_mm", 40)
+hole = fs.param("hole_dia_mm", 6.5)
+
+plate = fs.Sketch().center_rect([0, 0], length, width)
+for x in (-1, 1):
+    plate.circle([x * length / 4, 0], hole / 2)
+fs.extrude(plate, fs.param("thickness_mm", 4))
 "#.into(),
             params: vec![
                 CustomScriptParamDef {

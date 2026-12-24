@@ -3,15 +3,16 @@
 Model Context Protocol server: lets an AI agent (any MCP client) read and edit Inventia documents through the local node, with the node's own permission checks. Binary `src/main.rs` plus a library (`src/lib.rs`, `#![forbid(unsafe_code)]`).
 
 ## Security model
-- **Off by default**: nothing starts it (the node, the desktop and the installer do not); an MCP client launches it as a child process. Inside it, tools that change anything are off unless the operator passes `--allow-edits` (edits) or `--export-dir <dir>` (STEP exports, written only inside that folder).
+- **Off by default**: nothing starts it (the node, the desktop and the installer do not); an MCP client launches it as a child process. Inside it, tools that change anything are off unless the operator passes `--allow-edits` (edits), `--allow-scripts` (new Python code, not sandboxed) or `--export-dir <dir>` (STEP exports, written only inside that folder).
 - **stdio only**: JSON-RPC 2.0 on stdin / stdout, one message per line (at most `MAX_MESSAGE_BYTES`, 16 MiB). It never listens on a socket, so it adds no network exposure. Diagnostics go to stderr.
-- **Local node only**: `--node` (default `DEFAULT_SERVER_ADDR`, `127.0.0.1:7878`) must resolve to loopback addresses only (`config::check_loopback`; anything else exits 2). It never spawns a node. As a loopback client it acts as the node's signed-in user (like the desktop on the same computer).
+- **Local node only**: `--node` (default `DEFAULT_SERVER_ADDR`, `127.0.0.1:7878`) must resolve to loopback addresses only (`tools::check_loopback`; anything else exits 2). It never spawns a node. As a loopback client it acts as the node's signed-in user (like the desktop on the same computer).
 - **The node decides**: every request goes through the node's `validate()`, view / edit / export permission checks and the read-only gate of versions, commits and view-only shares (`apps/server/src/node.rs` `handle_engine_request`). The MCP server only adds refusals on top, never permissions:
   - mutating tools are refused while the open target is view-only (`DocumentOpened::read_only`, `DocumentSnapshot::read_only`);
-  - `FeatureNode::CustomScript` (Python) and `FeatureNode::ImportStep` (reads local files) are never sent;
+  - new Python code is sent only by `add_script` with `--allow-scripts`; `FeatureNode::ImportStep` (reads local files) is never sent;
   - the only `CloudRequest`s it sends are `ListDocuments`, `OpenDocument` and `CreateDocument` on this computer: no other vault document management (share, rename, trash, accounts, remotes, teams).
 
-## Tools (`src/tools.rs`)
+## Tools (`inventia_assistant::tools`, [`crates/assistant`](../../crates/assistant/README.md))
+The "AI chat" of the desktop uses the same tools.
 Reading: node permission VIEW. Editing: `--allow-edits`, not view-only, then the node's EDIT check and `validate()`.
 
 | Tool | What it does | Kind |
@@ -26,6 +27,8 @@ Reading: node permission VIEW. Editing: `--allow-edits`, not view-only, then the
 | `delete_items`, `undo`, `redo` | one undo step each | edit |
 | `set_variables`, `set_part` | variables; name, colour, material of a part | edit |
 | `insert_part`, `add_mate` | assembly instances; mates between faces or circular edges | edit |
+| `script_api` | how to write a Python script, with examples (`crates/script/src/python/API.md`) | read |
+| `add_script` | create or change a Python feature with parameters; without code only its settings change; needs `--allow-scripts` for code | edit |
 | `export_step` | STEP file with a plain name inside `--export-dir`; node: EXPORT | export |
 
 - **References**: face `"<part>/<face>"`, edge `"<part>/<edge>/<local index>"` (`geometry.rs`). They follow the kernel's ids and can change with the model; an unknown one is an error, never a guess.
@@ -36,14 +39,10 @@ Reading: node permission VIEW. Editing: `--allow-edits`, not view-only, then the
 - Units: mm, `*_deg` in degrees, `+Z` up; geometry of assembly instances is in the part's own coordinates.
 
 ## Modules (`src/`)
-- `config.rs`: `parse_args` -> `Cli::{Run(McpConfig), Help}`, `McpConfig { node_addr, allow_edits, export_dir }`, `check_loopback`, `HELP`.
-- `node.rs`: `NodeLink::connect` (TCP to a loopback node, Ping / Pong `WIRE_PROTOCOL_VERSION` check) and `NodeLink::call` (request + `Ping` barrier: every frame before the `Pong` belongs to the call; the node answers one connection in order and has no request ids).
-- `tools.rs`: `TOOL_NAMES`, `tool_definitions` (JSON schemas for `tools/list`), `Tools::call`, `Output` (JSON plus PNG), `snapshot_summary`. Connects lazily on the first tool call; a broken link is dropped and the next call reconnects (the new connection has no open document).
+- `config.rs`: `parse_args` -> `Cli::{Run(ToolsConfig), Help}`, `HELP`.
 - `server.rs`: `McpServer::{new, handle, run}`: `initialize` (answers the client's `protocolVersion` when it is in `SUPPORTED_PROTOCOL_VERSIONS`, else the newest), `ping`, `tools/list`, `tools/call` (tool failures are results with `isError: true`, unknown tools `-32602`), notifications get no reply, no batches.
 
-- `geometry.rs`: reference strings, face / edge measurements, sketch plane of a flat face.
-- `sketch.rs`: `add_sketch` shapes to `SketchData`.
-- `picture.rs`: orthographic software renderer (no GPU, no window) to PNG.
+The tools, the node connection, geometry, sketches and pictures are in `crates/assistant/src/tools/`.
 
 ## Use
 ```powershell
@@ -56,13 +55,13 @@ Claude Code: a file named .mcp.json in the project folder with `{ "mcpServers": 
 The desktop app (or `inventia-server`) must be running on the same computer.
 
 ## Dependencies
-`inventia-protocol`, `inventia-math`, `glam`, `serde`, `serde_json`, `png`, `base64`. Dev: `inventia-server` (in-process test node via `start_node`).
+`inventia-assistant` (without its `chat` feature), `serde_json`, `base64`. Dev: `inventia-server` (in-process test node via `start_node`), `inventia-protocol`, `inventia-math`.
 
 ## Tests
 ```powershell
 cargo test -p inventia-mcp
 ```
-- `tests/stdio_tools.rs`: spawns the binary against a test node: `initialize`, `tools/list`, `list_documents` / `open_document` / `upsert_feature` / `get_snapshot` / `export_step`, view-only version refused, Python / STEP-import / malformed features refused, export names outside the folder refused, edits and exports off by default, non-loopback node refused (exit 2), no node = tool error, a resizable mounting plate modelled from an empty document (holes, fillet, boss, blind cut, variable, undo, reported failures), two parts mated in an assembly by faces and by hole rims, wrong results reported (`wrong_results_are_reported`), shapes that follow variables, `view` pictures.
+- `tests/stdio_tools.rs`: spawns the binary against a test node: `initialize`, `tools/list`, `list_documents` / `open_document` / `upsert_feature` / `get_snapshot` / `export_step`, view-only version refused, Python / STEP-import / malformed features refused, export names outside the folder refused, edits and exports off by default, non-loopback node refused (exit 2), no node = tool error, a resizable mounting plate modelled from an empty document (holes, fillet, boss, blind cut, variable, undo, reported failures), two parts mated in an assembly by faces and by hole rims, wrong results reported (`wrong_results_are_reported`), shapes that follow variables, `view` pictures, Python scripts (off by default, parameters, errors with their line, undo).
 - Unit tests in `config.rs` (defaults, loopback check).
 
 ## Later phases (not built)

@@ -2152,7 +2152,7 @@ fn custom_script_param_widget(
             });
         }
         "deg" => {
-            // Values are stored in degrees; the script receives radians.
+            // Values are stored in degrees, and the script receives degrees.
             ui.add(egui::Slider::new(val, lo..=hi).suffix(" deg").clamping(egui::SliderClamping::Never));
         }
         "mm" => {

@@ -54,3 +54,12 @@ Unit tests in `ui_state`, `ui_panels`, `tree_panel`, `connector_tree`, `mate_tre
 ```powershell
 cargo test -p inventia-studio
 ```
+
+## AI chat (`assistant_panel.rs`, desktop only)
+Panel at the right, opened with "AI chat" in the top bar. The conversation runs in [`inventia-assistant`](../../../assistant/README.md); this module draws it and holds `AssistantState` (`ClientUiState::assistant`).
+- **Connect screen**: OpenRouter sign-in in the browser, own key for Claude / OpenAI / Gemini, or a local program (Ollama and LM Studio are found by themselves, "Other server..." takes an address). Everything that can wait (network, credential store) runs on a worker thread.
+- `AppSettings::assistant` (`SavedAssistant`) keeps the provider, address and model; the key is only in the credential store.
+- **What the model is told** (`screen`): document, active tab, error shown, and the selected faces, edges or part as tool references, so "round this edge" works.
+- **Script card** (`draw_review`): shows the code and asks; it stays above the text field. "Do not ask again in this chat" ends with the chat.
+- Another document or model starts a new chat. A tab the assistant makes is opened only if the user is still in the tab it worked in.
+- While an answer runs, the panel repaints itself (the worker does not wake the window).
