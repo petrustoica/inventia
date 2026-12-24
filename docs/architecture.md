@@ -10,7 +10,7 @@ Shared libraries live in `crates/`; shipped binaries live in `apps/`. Apps depen
 inventia-math      (crates/math)      <- no inventia deps
 inventia-fea       (crates/fea)       <- no inventia deps
 inventia-protocol  (crates/protocol)  -> math
-inventia-script    (crates/script)    -> protocol
+inventia-script    (crates/script)    <- no inventia deps
 inventia-vault     (crates/vault)     -> math, protocol
 inventia-render    (crates/render)    -> math, protocol (without `net`); builds for wasm32-unknown-unknown
 inventia-kernel    (crates/kernel)    -> math, protocol, script

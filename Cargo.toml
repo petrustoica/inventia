@@ -19,7 +19,6 @@ members = [
 version = "0.0.1"
 edition = "2024"
 license = "AGPL-3.0-or-later"
-repository = "https://github.com/petrustoica/inventia"
 publish = false
 
 [workspace.dependencies]

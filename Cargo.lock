@@ -2176,7 +2176,6 @@ name = "inventia-script"
 version = "0.0.1"
 dependencies = [
  "blake3",
- "inventia-protocol",
  "serde",
  "serde_json",
 ]

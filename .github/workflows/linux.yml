@@ -23,6 +23,9 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: "0"
+      # Debug info in every test binary filled the runner's disk ("No space left on device").
+      # Panics still name their file and line.
+      CARGO_PROFILE_DEV_DEBUG: "0"
 
     steps:
       - name: Checkout Repository
@@ -48,9 +51,9 @@ jobs:
           python -I deploy/test_build_installer.py
           python -I deploy/test_package_linux.py
 
-      - name: Cache OpenCASCADE build
+      - name: Restore OpenCASCADE build
         id: occt-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: vendor/occt/opencascade-8.0.2-linux-x64
           key: occt-8.0.2-manylinux_2_28-${{ hashFiles('deploy/setup_occt.py', 'deploy/_common.py') }}
@@ -58,6 +61,15 @@ jobs:
       - name: Build OpenCASCADE 8.0.2 from source
         if: steps.occt-cache.outputs.cache-hit != 'true'
         run: python deploy/setup_occt.py --jobs "$(nproc)"
+
+      # Saved right away (about 90 minutes of work): actions/cache itself saves only when the
+      # whole job succeeds. release.yml restores the same key.
+      - name: Save OpenCASCADE build
+        if: steps.occt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: vendor/occt/opencascade-8.0.2-linux-x64
+          key: ${{ steps.occt-cache.outputs.cache-primary-key }}
 
       - name: Install Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -70,6 +82,10 @@ jobs:
 
       - name: cargo test
         run: cargo test --workspace --no-fail-fast
+
+      - name: Disk space
+        if: always()
+        run: df -h . && du -sh target || true
 
       - name: Show shared-library dependencies of the server binary
         if: always()
