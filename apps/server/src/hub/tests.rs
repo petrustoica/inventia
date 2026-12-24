@@ -789,6 +789,22 @@ fn hub_presence_relay() {
     assert!(bob.wait_event(no_extra_events(), |e| matches!(e, SyncEvent::Presence { .. })).is_none());
 }
 
+/// "Recent" lists what the account had open, newest first, and nothing else.
+#[test]
+fn hub_recent_lists_opened_documents() {
+    let addr = start(true);
+    let mut alice = Client::register(addr, "alice@example.com");
+    let (first, second, _unopened) = (alice.create_doc("First"), alice.create_doc("Second"), alice.create_doc("Unopened"));
+    assert!(alice.docs(DocScope::Recent).is_empty());
+    for doc in [&first, &second] {
+        alice.ok(SyncRequestBody::Subscribe { doc_ids: vec![doc.clone()] });
+        alice.ok(SyncRequestBody::Presence { doc_id: doc.clone(), presence: presence("alice@example.com") });
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let recent: Vec<DocId> = alice.docs(DocScope::Recent).into_iter().map(|d| d.doc_id).collect();
+    assert_eq!(recent, [second, first]);
+}
+
 #[test]
 fn hub_library_import_grant_reads_but_never_edits() {
     let addr = start(true);

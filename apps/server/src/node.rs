@@ -507,7 +507,7 @@ fn is_transient(req: &ClientRequest) -> bool {
 /// Why a remote client (web gateway tab, LAN client) may not send `req`:
 /// requests that read or write server file paths or run Python on the server. `None` = allowed.
 fn remote_refusal(req: &ClientRequest) -> Option<&'static str> {
-    const FILES: &str = "Exports and STEP imports use files on the server and are not available to remote clients";
+    const FILES: &str = "STEP imports read files on the server and are not available to remote clients";
     const SCRIPTS: &str = "Python custom features do not run for remote clients";
     let feature_refusal = |f: &FeatureNode| match f {
         FeatureNode::CustomScript(_) => Some(SCRIPTS),
@@ -515,7 +515,6 @@ fn remote_refusal(req: &ClientRequest) -> Option<&'static str> {
         _ => None,
     };
     match req {
-        r if is_export(r) => Some(FILES),
         ClientRequest::ImportStep { .. } => Some(FILES),
         ClientRequest::RegisterCustomScript { .. } | ClientRequest::TrustScript { .. } => Some(SCRIPTS),
         ClientRequest::UpsertFeature { feature } => feature_refusal(feature),
@@ -555,6 +554,62 @@ fn is_export(req: &ClientRequest) -> bool {
             | ClientRequest::ExportFaceDxf { .. }
             | ClientRequest::ExportDrawing { .. }
     )
+}
+
+/// A place for one export of a remote client: a fresh folder under the system's temp folder,
+/// removed with everything in it when dropped. The client's path only names the file.
+struct RemoteExport {
+    dir: std::path::PathBuf,
+    name: String,
+}
+
+impl RemoteExport {
+    /// Points `req` (an export request) at the temporary file.
+    fn redirect(req: &mut ClientRequest) -> Result<Self, String> {
+        let path = match req {
+            ClientRequest::ExportStep { path }
+            | ClientRequest::ExportSelectedStep { path, .. }
+            | ClientRequest::ExportFaceDxf { path, .. }
+            | ClientRequest::ExportDrawing { path, .. } => path,
+            _ => return Err("not an export".into()),
+        };
+        let name: String = path
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .map(|c| if c.is_control() || r#":*?"<>|"#.contains(c) { '_' } else { c })
+            .take(120)
+            .collect();
+        let known = ["step", "stp", "dxf", "dwg", "pdf"];
+        if name.starts_with('.') || !name.rsplit_once('.').is_some_and(|(_, ext)| known.contains(&ext.to_ascii_lowercase().as_str())) {
+            return Err(format!("\"{name}\" is not a name for an export (.step, .stp, .dxf, .dwg or .pdf)"));
+        }
+        let mut salt = [0u8; 16];
+        getrandom::getrandom(&mut salt).map_err(|e| e.to_string())?;
+        let salt: String = salt.iter().map(|b| format!("{b:02x}")).collect();
+        let dir = std::env::temp_dir().join(format!("inventia-export-{salt}"));
+        std::fs::create_dir(&dir).map_err(|e| format!("The server cannot store the export: {e}"))?;
+        *path = dir.join(&name).to_string_lossy().into_owned();
+        Ok(Self { dir, name })
+    }
+
+    /// The reply for the client: the file instead of its path on the server.
+    fn reply(&self, resp: ServerResponse) -> ServerResponse {
+        match resp {
+            ServerResponse::StepExported { path, .. } => match std::fs::read(&path) {
+                Ok(bytes) => ServerResponse::FileExported { name: self.name.clone(), bytes },
+                Err(e) => ServerResponse::Error { message: format!("The server cannot read the export: {e}") },
+            },
+            other => other,
+        }
+    }
+}
+
+impl Drop for RemoteExport {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
 }
 
 /// Decrements a connection count of the node when a connection thread ends.
@@ -657,6 +712,9 @@ pub(crate) trait ClientLink {
     /// Writer half for the connection's writer thread.
     fn writer(&self) -> std::io::Result<Box<dyn ResponseWriter>>;
     fn peer(&self) -> Option<SocketAddr>;
+    /// Longest wait of [`Self::recv`]. Set on the handle that reads: on Windows a duplicated
+    /// socket keeps its own timeout.
+    fn set_read_timeout(&self, d: Option<Duration>) -> std::io::Result<()>;
 }
 
 struct FrameLink {
@@ -676,6 +734,9 @@ impl ResponseWriter for FrameWriter {
 }
 
 impl ClientLink for FrameLink {
+    fn set_read_timeout(&self, d: Option<Duration>) -> std::io::Result<()> {
+        self.read.set_read_timeout(d)
+    }
     fn recv(&mut self, max_len: usize) -> Result<ClientRequest, WireError> {
         read_frame_limited(&mut self.read, max_len)
     }
@@ -1358,7 +1419,7 @@ impl Node {
         }
     }
 
-    fn handle_engine_request(&self, conn: &mut Conn, req: ClientRequest) {
+    fn handle_engine_request(&self, conn: &mut Conn, mut req: ClientRequest) {
         let sess = match self.ensure_bound(conn) {
             Ok(s) => s,
             Err(e) => {
@@ -1390,6 +1451,13 @@ impl Node {
         if let ClientRequest::TrustScript { script_py } | ClientRequest::RegisterCustomScript { manifest: CustomScriptManifest { script_py, .. } } = &req {
             self.remember_trusted_script(script_py);
         }
+        let remote_export = match (export && conn.remote).then(|| RemoteExport::redirect(&mut req)).transpose() {
+            Ok(r) => r,
+            Err(e) => {
+                conn.error(e);
+                return;
+            }
+        };
         let count = s.clients.client_count();
         let mut tab = conn.active_tab_id;
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.engine.handle_client_request(conn.id, &mut tab, req, count)));
@@ -1397,6 +1465,9 @@ impl Node {
             Ok(r) => r,
             Err(_) => (ServerResponse::Error { message: "Internal server error isolated".into() }, false),
         };
+        if let Some(export) = &remote_export {
+            resp = export.reply(resp);
+        }
         conn.active_tab_id = tab;
         for extra in std::mem::take(&mut s.engine.pending_replies) {
             conn.send(extra);

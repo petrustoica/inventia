@@ -694,6 +694,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "console_error_panic_hook"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a06aeb73f470f66dcdbf7223caeebb85984942f22f1adb2a088cf9668146bbbc"
+dependencies = [
+ "cfg-if",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "console_log"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "86919cef3e37b9356ccf54d4421208c17ecfda01beae61393e7ffd72916c0ef1"
+dependencies = [
+ "log",
+ "web-sys",
+]
+
+[[package]]
 name = "const-oid"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1022,40 +1042,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "eframe"
-version = "0.31.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d0dfe0859f3fb1bc6424c57d41e10e9093fe938f426b691e42272c2f336d915c"
-dependencies = [
- "ahash",
- "bytemuck",
- "document-features",
- "egui",
- "egui-wgpu",
- "egui-winit",
- "image",
- "js-sys",
- "log",
- "objc2 0.5.3",
- "objc2-app-kit 0.2.2",
- "objc2-foundation 0.2.2",
- "parking_lot",
- "percent-encoding",
- "pollster",
- "profiling",
- "raw-window-handle",
- "static_assertions",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
- "web-time",
- "wgpu",
- "winapi",
- "windows-sys 0.59.0",
- "winit",
-]
-
-[[package]]
 name = "egui"
 version = "0.31.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1087,7 +1073,6 @@ dependencies = [
  "type-map",
  "web-time",
  "wgpu",
- "winit",
 ]
 
 [[package]]
@@ -2065,26 +2050,11 @@ dependencies = [
 name = "inventia-client"
 version = "0.0.1"
 dependencies = [
- "egui",
- "egui-wgpu",
- "egui-winit",
  "embed-resource",
  "env_logger",
- "glam",
- "image",
- "inventia-client-core",
- "inventia-math",
  "inventia-protocol",
- "inventia-render",
+ "inventia-studio",
  "log",
- "pollster",
- "resvg",
- "rfd",
- "serde",
- "serde_json",
- "ureq",
- "wgpu",
- "winit",
 ]
 
 [[package]]
@@ -2132,9 +2102,12 @@ dependencies = [
 name = "inventia-mcp"
 version = "0.0.1"
 dependencies = [
+ "base64 0.22.1",
+ "glam",
  "inventia-math",
  "inventia-protocol",
  "inventia-server",
+ "png",
  "serde",
  "serde_json",
 ]
@@ -2186,6 +2159,7 @@ version = "0.0.1"
 dependencies = [
  "bincode",
  "env_logger",
+ "getrandom 0.2.17",
  "glam",
  "image",
  "inventia-fea",
@@ -2201,6 +2175,35 @@ dependencies = [
  "serde_json",
  "toml",
  "tungstenite",
+]
+
+[[package]]
+name = "inventia-studio"
+version = "0.0.1"
+dependencies = [
+ "egui",
+ "egui-wgpu",
+ "egui-winit",
+ "glam",
+ "image",
+ "inventia-client-core",
+ "inventia-math",
+ "inventia-protocol",
+ "inventia-render",
+ "js-sys",
+ "log",
+ "pollster",
+ "resvg",
+ "rfd",
+ "serde",
+ "serde_json",
+ "ureq",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "web-time",
+ "wgpu",
+ "winit",
 ]
 
 [[package]]
@@ -2224,19 +2227,15 @@ dependencies = [
 name = "inventia-web"
 version = "0.0.1"
 dependencies = [
- "eframe",
- "egui",
- "glam",
+ "console_error_panic_hook",
+ "console_log",
  "inventia-client-core",
- "inventia-math",
  "inventia-protocol",
- "inventia-render",
+ "inventia-studio",
  "js-sys",
  "log",
  "wasm-bindgen",
- "wasm-bindgen-futures",
  "web-sys",
- "wgpu",
 ]
 
 [[package]]
@@ -5111,22 +5110,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "winapi"
-version = "0.3.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c839a674fcd7a98952e593242ea400abe93992746761e38641405d28b00f419"
-dependencies = [
- "winapi-i686-pc-windows-gnu",
- "winapi-x86_64-pc-windows-gnu",
-]
-
-[[package]]
-name = "winapi-i686-pc-windows-gnu"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac3b87c63620426dd9b991e5ce0329eff545bccbbb34f3be09ff6fb6ab51b7b6"
-
-[[package]]
 name = "winapi-util"
 version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5134,12 +5117,6 @@ checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
  "windows-sys 0.61.2",
 ]
-
-[[package]]
-name = "winapi-x86_64-pc-windows-gnu"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
 
 [[package]]
 name = "windows"

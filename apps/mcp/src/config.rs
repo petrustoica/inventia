@@ -15,7 +15,7 @@ that node's signed-in user; it never listens on the network and never starts a n
 Usage: inventia-mcp [--node <host:port>] [--allow-edits] [--export-dir <dir>]
 
   --node <host:port>   Local node address (default 127.0.0.1:7878). Loopback only.
-  --allow-edits        Enable tools that change documents (upsert_feature). Off by default.
+  --allow-edits        Enable tools that change documents. Off by default.
   --export-dir <dir>   Enable export_step; files are written only inside <dir>. Off by default.
   --help               Print this text.
 ";
@@ -24,7 +24,7 @@ Usage: inventia-mcp [--node <host:port>] [--allow-edits] [--export-dir <dir>]
 pub struct McpConfig {
     /// Node address; always a loopback address (checked by [`parse_args`]).
     pub node_addr: String,
-    /// `upsert_feature` is refused unless set.
+    /// Every tool that changes something is refused unless set.
     pub allow_edits: bool,
     /// `export_step` is refused unless set; exports are written only inside this folder.
     pub export_dir: Option<PathBuf>,

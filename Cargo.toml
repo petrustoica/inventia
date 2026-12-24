@@ -9,6 +9,7 @@ members = [
     "crates/script",
     "crates/fea",
     "crates/client",
+    "crates/studio",
     "apps/server",
     "apps/desktop",
     "apps/web",

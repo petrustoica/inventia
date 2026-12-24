@@ -6,6 +6,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Unguessable names for the temporary exports of remote clients.
+getrandom = "0.2"
 inventia-math.workspace = true
 glam.workspace = true
 inventia-protocol.workspace = true

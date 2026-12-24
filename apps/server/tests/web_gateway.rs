@@ -12,7 +12,8 @@ use inventia_protocol::cloud::{
     CLOUD_PROTOCOL_VERSION, CloudRequest, CloudResponse, LOCAL_REMOTE_ID, OpenTarget, Permissions, Principal, RemoteConnState, SyncReplyBody, SyncRequest,
     SyncRequestBody, SyncResponse,
 };
-use inventia_protocol::StudioTabKind;
+use inventia_math::{DVec2, DatumPlane, SketchCurve};
+use inventia_protocol::{ExtrudeMode, FeatureNode, SketchData, SketchPlaneRef, StudioTabKind};
 use inventia_protocol::gateway::GatewayAuth;
 use inventia_protocol::transport::{self, ClientTls, PinStore};
 use inventia_protocol::{
@@ -164,6 +165,18 @@ fn is_error(r: &ServerResponse) -> bool {
     matches!(r, ServerResponse::Error { .. })
 }
 
+/// Looking at a model without touching anything sends no requests: the connection must stay.
+#[test]
+fn a_quiet_tab_stays_connected() {
+    let dir = temp_dir("quiet");
+    let (hub, _) = hub_with_account(&dir);
+    let gw = gateway(&dir, &hub);
+    let mut tab = Tab::open(&gw, Some(ORIGIN)).unwrap();
+    tab.sign_in(GatewayAuth::Password { email: EMAIL.into(), password: PASSWORD.into() }).expect("sign-in");
+    std::thread::sleep(transport::HANDSHAKE_TIMEOUT + Duration::from_secs(2));
+    assert!(matches!(tab.cloud(CloudRequest::ListRemotes), CloudResponse::Remotes(r) if r.len() == 1));
+}
+
 #[test]
 fn browser_tabs_sign_in_with_the_hub_and_get_independent_sessions() {
     let dir = temp_dir("tabs");
@@ -225,10 +238,61 @@ fn browser_tabs_sign_in_with_the_hub_and_get_independent_sessions() {
     assert_eq!(peers, 2, "two independent clients on the document");
 
     // Web connections cannot touch server files, other servers or local documents.
-    for req in [ClientRequest::ExportStep { path: "C:/x.step".into() }, ClientRequest::ImportStep { path: "C:/x.step".into() }] {
-        tab1.send(&req);
-        let r = tab1.recv_until("the refusal", |r| is_error(r) || matches!(r, ServerResponse::StepExported { .. }));
-        assert!(matches!(&r, ServerResponse::Error { message } if message.contains("files on the server")), "{r:?}");
+    tab1.send(&ClientRequest::ImportStep { path: "C:/x.step".into() });
+    let r = tab1.recv_until("the refusal", is_error);
+    assert!(matches!(&r, ServerResponse::Error { message } if message.contains("files on the server")), "{r:?}");
+
+    // An export comes back as a file; the client's path only names it.
+    let curves = (0..4).map(|i| SketchCurve::Line { id: i as u32 + 1, start_idx: i, end_idx: (i + 1) % 4 }).collect();
+    let sketch = SketchData {
+        id: 0,
+        name: "S".into(),
+        plane: SketchPlaneRef::Datum(DatumPlane::Top),
+        points: [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)].map(|(x, y)| DVec2::new(x, y)).to_vec(),
+        segments: vec![],
+        curves,
+        constraints: vec![],
+        construction_curves: vec![],
+        closed_loops: vec![],
+        regions: vec![],
+        visible: true,
+        next_curve_id_counter: 5,
+        user_points: vec![],
+        auto_hidden_once: false,
+        external_bindings: vec![],
+    };
+    tab1.send(&ClientRequest::UpsertSketch { sketch });
+    let has_sketch = |r: &ServerResponse| matches!(r, ServerResponse::Snapshot(s) if s.features.iter().any(|f| matches!(f, FeatureNode::Sketch(_))));
+    let ServerResponse::Snapshot(snap) = tab1.recv_until("the sketch", has_sketch) else { unreachable!() };
+    let sketch_id = snap.features.iter().find(|f| matches!(f, FeatureNode::Sketch(_))).unwrap().id();
+    tab1.send(&ClientRequest::AddExtrude {
+        sketch_id,
+        selected_regions: vec![],
+        selected_faces: vec![],
+        depth_mm: 5.0,
+        symmetric: false,
+        mode: ExtrudeMode::New,
+        target_parts: vec![],
+        merge_all: true,
+        offset_mm: 0.0,
+        depth_expr: None,
+        offset_expr: None,
+    });
+    tab1.recv_until("the part", |r| matches!(r, ServerResponse::Snapshot(s) if s.parts.len() == 1));
+    for asked in ["C:/Windows/../plate.step", "plate.step"] {
+        tab1.send(&ClientRequest::ExportStep { path: asked.into() });
+        match tab1.recv_until("the export", |r| is_error(r) || matches!(r, ServerResponse::FileExported { .. } | ServerResponse::StepExported { .. })) {
+            ServerResponse::FileExported { name, bytes } => {
+                assert_eq!(name, "plate.step");
+                assert!(bytes.starts_with(b"ISO-10303-21"), "a STEP file");
+            }
+            other => panic!("{asked}: {other:?}"),
+        }
+    }
+    for bad in ["plate.exe", ".step", "C:/dir/"] {
+        tab1.send(&ClientRequest::ExportStep { path: bad.into() });
+        let r = tab1.recv_until("the refusal", |r| is_error(r) || matches!(r, ServerResponse::FileExported { .. }));
+        assert!(matches!(&r, ServerResponse::Error { message } if message.contains("name for an export")), "{bad}: {r:?}");
     }
     assert!(matches!(tab1.cloud(CloudRequest::AddRemote { name: "x".into(), address: "10.0.0.1:7979".into() }), CloudResponse::Error { .. }));
     assert!(matches!(

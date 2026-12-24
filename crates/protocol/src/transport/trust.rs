@@ -17,7 +17,7 @@ use super::identity::{fingerprint_of, provider};
 use super::{NetStream, host_of, lock};
 
 /// First words of every [`ConnectError::PinMismatch`] message (UIs match on it).
-pub const PIN_MISMATCH_PREFIX: &str = "TLS CERTIFICATE MISMATCH";
+pub use crate::PIN_MISMATCH_PREFIX;
 
 /// Why a client connection failed.
 #[derive(Debug)]

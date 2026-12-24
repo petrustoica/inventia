@@ -273,6 +273,9 @@ pub struct CloudState {
     /// Why the client has no link to its node (set by the app on `Disconnected`, cleared on
     /// connect): shown instead of an endless "Loading servers..." spinner.
     pub node_link_error: Option<String>,
+    /// The interface runs in a browser: everything lives on the one server it is signed in to,
+    /// nothing on "this computer".
+    pub in_browser: bool,
     pub teams: HashMap<RemoteId, Vec<TeamInfo>>,
     teams_requested: HashSet<RemoteId>,
     pub user_results: Vec<UserInfo>,
@@ -384,7 +387,9 @@ impl CloudState {
     }
 
     pub fn any_remote_unreachable(&self) -> bool {
-        !self.offline_remotes.is_empty()
+        // A server waiting for a new password answers no lists, but it is there.
+        let waits = |id: &RemoteId| self.remotes.iter().any(|r| &r.remote_id == id && r.state == RemoteConnState::PasswordChangeRequired);
+        self.offline_remotes.iter().any(|id| !waits(id))
             || self.remotes.iter().any(|r| {
                 r.user.is_some() && matches!(r.state, RemoteConnState::Unreachable { .. } | RemoteConnState::Disconnected)
             })
@@ -410,13 +415,22 @@ impl CloudState {
         self.open_doc.as_ref().map(|d| d.doc_id.as_str())
     }
 
+    /// Where a new document goes unless the user picks another place.
+    pub fn default_location(&self) -> DocLocation {
+        self.create_locations().into_iter().next().map_or(DocLocation::Local, |(l, _)| l)
+    }
+
     /// Locations a new document can be created in (local + my accounts + my teams).
     pub fn create_locations(&self) -> Vec<(DocLocation, String)> {
-        let mut out = vec![(DocLocation::Local, "Local only (this computer)".to_string())];
+        let mut out = Vec::new();
+        if !self.in_browser {
+            out.push((DocLocation::Local, "Local only (this computer)".to_string()));
+        }
         for r in self.account_remotes() {
             let email = r.user.as_ref().map(|u| u.email.as_str()).unwrap_or("");
             let hub = self.remote_name(&r.remote_id);
-            out.push((DocLocation::Remote { remote_id: r.remote_id.clone() }, format!("{hub} - as {email}")));
+            let own = if self.in_browser { "My documents".to_string() } else { format!("{hub} - as {email}") };
+            out.push((DocLocation::Remote { remote_id: r.remote_id.clone() }, own));
             for t in self.teams.get(&r.remote_id).into_iter().flatten() {
                 if matches!(t.my_role, Some(TeamRole::Admin | TeamRole::Member)) {
                     out.push((
@@ -1049,6 +1063,14 @@ mod tests {
         let locs = c.create_locations();
         assert_eq!(locs[0].0, DocLocation::Local);
         assert_eq!(locs.len(), 1);
+    }
+
+    /// A browser has no documents on "this computer".
+    #[test]
+    fn in_a_browser_nothing_is_local() {
+        let mut c = CloudState::new();
+        c.in_browser = true;
+        assert!(c.create_locations().is_empty());
     }
 
     #[test]

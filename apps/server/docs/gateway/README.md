@@ -16,7 +16,7 @@
 
 ## Rules
 - **Never trust the browser**: identity comes only from the hub reply; permissions, commit authors and pushes are the account node's (the hub's session for that account), so the hub's authorship and permission checks apply unchanged.
-- **Remote restrictions** (`node::remote_refusal`, `node::remote_cloud_refusal`): no exports or `ImportStep` (server file paths), no `RegisterCustomScript` / custom-script or STEP-import features; no `AddRemote` / `RemoveRemote` / `Register` / `Login` / `Logout` / local hubs; no local documents (`CreateDocument` / `CopyDocument` to `LOCAL_REMOTE_ID`, `MoveDocumentToRemote`). `OpenDocumentLink` always resolves on the gateway's one hub.
+- **Remote restrictions** (`node::remote_refusal`, `node::remote_cloud_refusal`): no `ImportStep` (server file paths); exports are written to a temporary folder that is removed at once and answered as `FileExported { name, bytes }` (`RemoteExport`; the client's path only names the file, `.step` / `.stp` / `.dxf` / `.dwg` / `.pdf`), no `RegisterCustomScript` / custom-script or STEP-import features; no `AddRemote` / `RemoveRemote` / `Register` / `Login` / `Logout` / local hubs; no local documents (`CreateDocument` / `CopyDocument` to `LOCAL_REMOTE_ID`, `MoveDocumentToRemote`). `OpenDocumentLink` always resolves on the gateway's one hub.
 - **Sandbox**: `AccountHost::start` calls `inventia_script::runner::disable_python()` and `inventia_kernel::disable_file_imports()` for the whole process: documents from other accounts can never run Python or read server files during a rebuild.
 - WebSocket I/O: `WsIo` buffers writes and sends them under one lock on `flush`, so automatic pong / close frames from the reader never interleave with the writer thread's messages.
 

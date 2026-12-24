@@ -1,13 +1,14 @@
-//! The browser's [`Transport`] for the client core: one gateway WebSocket per tab.
+//! The browser's transport for the client core: one gateway WebSocket per tab.
 //!
-//! [`GatewayClient`] owns one connection: the core [`RpcClientHandle`] the UI talks to, the
-//! [`TransportLink`] it drives, the sign-in [`GatewaySession`] and the socket (a [`FrameSink`]).
+//! [`GatewayClient`] is one connection: the [`TransportLink`] it drives (the other end of the
+//! interface's `RpcClientHandle`), the sign-in [`GatewaySession`] and the socket (a [`FrameSink`]).
+//! `link::WebLink` opens and replaces connections.
 //! Nothing blocks: the browser socket calls [`GatewayClient::on_open`] / [`on_binary`] /
 //! [`on_closed`] from its event handlers, and the UI calls [`GatewayClient::flush`] every frame,
 //! which sends what the core queued (`TransportLink::try_next_request`; ordered requests first,
 //! the latest preview only while none is unanswered). Responses go through
 //! `TransportLink::on_response` (mesh stubs rehydrated, missing meshes requested) and reach the
-//! UI as `NetEvent::Response` from [`RpcClientHandle::try_recv`].
+//! UI as `NetEvent::Response` from `RpcClientHandle::try_recv`.
 //!
 //! Generic over the socket so the whole flow runs in native tests (`tests/gateway_client.rs`);
 //! the browser socket is `ws::BrowserSocket` (wasm32 only).
@@ -17,7 +18,7 @@
 
 #![forbid(unsafe_code)]
 
-use inventia_client_core::rpc::{NetEvent, RpcClientHandle, Transport, TransportLink};
+use inventia_client_core::rpc::{NetEvent, TransportLink};
 use inventia_protocol::ServerResponse;
 use inventia_protocol::cloud::UserInfo;
 use inventia_protocol::gateway::GatewayAuth;
@@ -30,11 +31,6 @@ pub trait FrameSink {
     fn close(&mut self);
 }
 
-/// The core's handle owns this; the socket itself belongs to the [`GatewayClient`] (browser
-/// sockets are not `Send`), which closes it when dropped.
-struct WebTransport;
-impl Transport for WebTransport {}
-
 /// Sign-in outcome for the UI (taken with [`GatewayClient::take_session_events`]).
 #[derive(Clone, Debug, PartialEq)]
 pub enum SessionEvent {
@@ -45,7 +41,6 @@ pub enum SessionEvent {
 }
 
 pub struct GatewayClient<S: FrameSink> {
-    rpc: RpcClientHandle,
     link: TransportLink,
     session: GatewaySession,
     sink: S,
@@ -56,19 +51,13 @@ pub struct GatewayClient<S: FrameSink> {
 
 impl<S: FrameSink> GatewayClient<S> {
     /// A connection over `sink` (opening) to the gateway at `url`, signing in with `auth`.
-    pub fn new(sink: S, url: impl Into<String>, auth: GatewayAuth) -> Self {
-        let mut slot = None;
-        let rpc = RpcClientHandle::with_transport(|link| {
-            slot = Some(link);
-            Box::new(WebTransport)
-        });
-        let link = slot.expect("with_transport calls its builder");
-        Self { rpc, link, session: GatewaySession::new(auth), sink, url: url.into(), events: Vec::new(), closed: false }
+    /// `link` outlives the connection: the next one continues with it.
+    pub fn new(sink: S, url: impl Into<String>, auth: GatewayAuth, link: TransportLink) -> Self {
+        Self { link, session: GatewaySession::new(auth), sink, url: url.into(), events: Vec::new(), closed: false }
     }
 
-    /// What the UI sends requests through and reads `NetEvent`s from.
-    pub fn rpc(&self) -> &RpcClientHandle {
-        &self.rpc
+    pub fn is_closed(&self) -> bool {
+        self.closed
     }
 
     pub fn phase(&self) -> &Phase {
@@ -119,8 +108,7 @@ impl<S: FrameSink> GatewayClient<S> {
         }
     }
 
-    /// Sends everything the core queued (signed in only). Call once per UI frame and after
-    /// `rpc().send(..)`.
+    /// Sends everything the core queued (signed in only).
     pub fn flush(&mut self) {
         if !self.session.is_signed_in() || self.closed {
             return;
@@ -138,16 +126,6 @@ impl<S: FrameSink> GatewayClient<S> {
                     self.link.emit(NetEvent::Response(ServerResponse::Error { message: format!("Request not sent: {e}") }));
                 }
             }
-        }
-    }
-
-    /// Sign out of this tab: close the socket (the hub session stays valid until it expires; the
-    /// gateway refuses `Logout`).
-    pub fn sign_out(&mut self) {
-        self.session.sign_out();
-        if !self.closed {
-            self.closed = true;
-            self.sink.close();
         }
     }
 

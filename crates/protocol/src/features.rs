@@ -802,6 +802,13 @@ impl FeatureNode {
         }
     }
 
+    /// "<kind> <n>" for a new feature, one above the highest number in use: deleting features or
+    /// switching tabs never leads to two of the same name.
+    pub fn new_name(features: &[FeatureNode], kind: &str) -> String {
+        let used = features.iter().filter_map(|f| f.name().strip_prefix(kind)?.trim().parse::<u32>().ok()).max();
+        format!("{kind} {}", used.unwrap_or(0).saturating_add(1))
+    }
+
     pub fn name(&self) -> &str {
         match self {
             Self::Plane(p) => &p.name,
@@ -842,6 +849,15 @@ impl FeatureNode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_feature_never_gets_a_name_in_use() {
+        let named = |n: &str| FeatureNode::Sketch(SketchData::new(1, n.into(), SketchPlaneRef::Datum(DatumPlane::Top)));
+        assert_eq!(FeatureNode::new_name(&[], "Sketch"), "Sketch 1");
+        let left = [named("Sketch 3"), named("Base"), named("Sketch 1")];
+        assert_eq!(FeatureNode::new_name(&left, "Sketch"), "Sketch 4", "Sketch 2 was deleted");
+        assert_eq!(FeatureNode::new_name(&left, "Extrude"), "Extrude 1");
+    }
 
     #[test]
     fn test_sketch_imprint_face_sentinel() {

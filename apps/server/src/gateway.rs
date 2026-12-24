@@ -274,6 +274,9 @@ struct WsLink {
 }
 
 impl ClientLink for WsLink {
+    fn set_read_timeout(&self, d: Option<Duration>) -> io::Result<()> {
+        self.ws.get_ref().read.set_read_timeout(d)
+    }
     fn recv(&mut self, max_len: usize) -> Result<ClientRequest, WireError> {
         loop {
             match self.ws.read() {

@@ -834,8 +834,6 @@ pub struct ServerEngine {
     /// Replica-unique id allocator for every persisted u64 id (features, tabs, instances, mates,
     /// connectors, folders). See `inventia_vault::ids`.
     pub ids: IdAllocator,
-    pub extrude_counter: u32,
-    pub revolve_counter: u32,
     pub active_branch: String,
     pub branches: Vec<BranchInfo>,
     pub history_log: Vec<HistoryEntry>,
@@ -922,8 +920,6 @@ impl ServerEngine {
             tabs: vec![tab1, tab2],
             active_tab_default: 1,
             ids: IdAllocator::new_random(),
-            extrude_counter: 0,
-            revolve_counter: 0,
             active_branch: "main".to_string(),
             branches: vec![initial_branch],
             history_log: vec![initial_entry],
@@ -2244,8 +2240,7 @@ impl ServerEngine {
             }
             ClientRequest::AddExtrude { sketch_id, selected_regions, selected_faces, depth_mm, symmetric, mode, target_parts, merge_all, offset_mm, depth_expr, offset_expr } => {
                 let id = self.alloc_id();
-                self.extrude_counter += 1;
-                let name = format!("Extrude {}", self.extrude_counter);
+                let name = FeatureNode::new_name(&self.tabs[self.tab_index(*active_tab_id)].features, "Extrude");
                 self.epoch += 1;
                 let idx = self.tab_index(*active_tab_id);
                 let tab = &mut self.tabs[idx];
@@ -2306,8 +2301,7 @@ impl ServerEngine {
             }
             ClientRequest::AddRevolve { sketch_id, selected_regions, axis, angle_deg, symmetric, mode, target_parts, merge_all } => {
                 let id = self.alloc_id();
-                self.revolve_counter += 1;
-                let name = format!("Revolve {}", self.revolve_counter);
+                let name = FeatureNode::new_name(&self.tabs[self.tab_index(*active_tab_id)].features, "Revolve");
                 self.epoch += 1;
                 let idx = self.tab_index(*active_tab_id);
                 let tab = &mut self.tabs[idx];
@@ -2523,8 +2517,6 @@ impl ServerEngine {
                 self.tabs = vec![tab1, tab2];
                 self.active_tab_default = 1;
                 *active_tab_id = 1;
-                self.extrude_counter = 0;
-                self.revolve_counter = 0;
                 if self.vault_backed {
                     self.rebuild_tab(1);
                     self.record_mutation("Document : Clear Document".to_string());
@@ -2975,8 +2967,6 @@ impl ServerEngine {
     /// Test / benchmark fixture: replace the features of `tab_id` with the demo L-bracket.
     pub fn load_demo_bracket_in_tab(&mut self, tab_id: StudioTabId) {
         let features = demo_bracket_features(&mut self.ids);
-        self.extrude_counter = 2;
-        self.revolve_counter = 0;
 
         let idx = self.tab_index(tab_id);
         let tab = &mut self.tabs[idx];

@@ -153,7 +153,7 @@ fn tools_list_and_calls_against_a_test_node() {
 
     let list = mcp.request("tools/list", json!({}));
     let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["open_document", "get_snapshot", "upsert_feature", "export_step"]);
+    assert_eq!(names, inventia_mcp::tools::TOOL_NAMES);
     for t in list["result"]["tools"].as_array().unwrap() {
         assert_eq!(t["inputSchema"]["type"], "object", "{t}");
     }
@@ -161,6 +161,13 @@ fn tools_list_and_calls_against_a_test_node() {
     // Nothing is open yet.
     let r = mcp.tool("upsert_feature", json!({ "feature": plane("P0", 5.0) }));
     assert!(is_error(&r) && text(&r).contains("open_document"), "{r}");
+
+    let r = mcp.tool("list_documents", json!({ "search": "mcp" }));
+    assert!(!is_error(&r), "{r}");
+    let docs = r["structuredContent"]["documents"].as_array().unwrap();
+    assert!(docs.iter().any(|d| d["doc_id"] == doc_id.as_str() && d["name"] == "MCP test"), "{r}");
+    let r = mcp.tool("list_documents", json!({ "search": "no such document" }));
+    assert_eq!(r["structuredContent"]["documents"], json!([]), "{r}");
 
     let r = mcp.tool("open_document", json!({ "doc_id": doc_id }));
     assert!(!is_error(&r), "{r}");
@@ -187,8 +194,9 @@ fn tools_list_and_calls_against_a_test_node() {
     edited["Plane"]["offset_mm"] = json!(20.0);
     let r = mcp.tool("upsert_feature", json!({ "feature": edited }));
     assert!(!is_error(&r), "{r}");
+    let r = mcp.tool("get_snapshot", json!({}));
     let planes: Vec<&Value> =
-        r["structuredContent"]["snapshot"]["features"].as_array().unwrap().iter().filter(|f| f["Plane"]["id"] == feature_id).collect();
+        r["structuredContent"]["features"].as_array().unwrap().iter().filter(|f| f["Plane"]["id"] == feature_id).collect();
     assert_eq!(planes.len(), 1);
     assert_eq!(planes[0]["Plane"]["offset_mm"], 20.0);
 
@@ -249,6 +257,213 @@ fn edits_and_exports_are_off_by_default() {
     node.shutdown();
 }
 
+/// Calls that must succeed, and what they answered.
+fn ok(mcp: &mut Mcp, tool: &str, args: Value) -> Value {
+    let r = mcp.tool(tool, args.clone());
+    assert!(!is_error(&r), "{tool} {args}: {}", text(&r));
+    r["structuredContent"].clone()
+}
+
+fn session(tag: &str) -> (NodeHandle, Mcp, PathBuf) {
+    let dir = temp_dir(tag);
+    let (node, _) = node_with_document(&dir);
+    let mut mcp = Mcp::spawn(&["--node", &node.local_addr.to_string(), "--allow-edits"]);
+    mcp.initialize();
+    ok(&mut mcp, "create_document", json!({ "name": format!("{tag} document") }));
+    (node, mcp, dir)
+}
+
+fn near(v: &Value, want: f64) -> bool {
+    v.as_f64().is_some_and(|x| (x - want).abs() <= want.abs() * 0.005 + 1e-6)
+}
+
+/// A resizable plate with holes, a boss on its top face, rounded corners, a chamfered rim and a
+/// blind cut: drawn, checked, resized and undone only with what the tools answer.
+#[test]
+fn a_mounting_plate_is_modelled_from_an_empty_document() {
+    let (node, mut mcp, _dir) = session("plate");
+    ok(&mut mcp, "set_variables", json!({ "variables": [{ "name": "width", "expression": "80mm" }] }));
+    let holes = [[8, 8], [72, 8], [8, 42], [72, 42]].map(|c| json!({ "circle": { "center": c, "diameter": 5 } }));
+    let mut shapes = vec![json!({ "rect": { "x": 0, "y": 0, "width": "#width", "height": 50 } })];
+    shapes.extend(holes);
+    let sk = ok(&mut mcp, "add_sketch", json!({ "name": "Base", "plane": "Top", "shapes": shapes }));
+    let regions = sk["feature"]["Sketch"]["regions"].as_array().unwrap();
+    let plate = regions.iter().find(|g| g["holes"] == 4).unwrap_or_else(|| panic!("{regions:?}"))["index"].clone();
+    let hole_area = std::f64::consts::PI * 2.5 * 2.5;
+
+    let ex = ok(&mut mcp, "upsert_feature", json!({ "feature": { "Extrude": { "name": "Plate", "sketch_id": sk["feature_id"], "selected_regions": [plate], "depth_mm": 6 } } }));
+    let part = &ex["changes"]["parts"][0]["added"];
+    assert!(near(&part["volume_mm3"], 6.0 * (80.0 * 50.0 - 4.0 * hole_area)), "{ex}");
+    assert_eq!(part["bounds"]["size_mm"], json!([80.0, 50.0, 6.0]), "{ex}");
+    let extrude_id = ex["feature_id"].clone();
+
+    // Round the four vertical corner edges, found by their geometry.
+    let g = ok(&mut mcp, "get_geometry", json!({}));
+    let corners: Vec<Value> = g["parts"][0]["edges"].as_array().unwrap().iter()
+        .filter(|e| e["type"] == "line" && near(&e["length_mm"], 6.0) && e["from_mm"][2] != e["to_mm"][2])
+        .map(|e| e["edge"].clone()).collect();
+    assert_eq!(corners.len(), 4, "{g}");
+    let f = ok(&mut mcp, "upsert_feature", json!({ "feature": { "Fillet": { "edges": corners, "radius_mm": 5 } } }));
+    assert_eq!(f["changes"]["ok"], true, "{f}");
+    let lost = 6.0 * (4.0 - std::f64::consts::PI) * 25.0;
+    assert!(near(&f["changes"]["parts"][0]["volume_change_mm3"], -lost), "{f}");
+
+    // A boss on the top face, then a blind hole into it (negative depth).
+    let top = |mcp: &mut Mcp, z: f64| {
+        let g = ok(mcp, "get_geometry", json!({}));
+        g["parts"][0]["faces"].as_array().unwrap().iter()
+            .find(|f| f["type"] == "plane" && f["normal"] == json!([0.0, 0.0, 1.0]) && near(&f["center_mm"][2], z))
+            .unwrap_or_else(|| panic!("no top face at {z}: {g}"))["face"].clone()
+    };
+    let face = top(&mut mcp, 6.0);
+    let sk = ok(&mut mcp, "add_sketch", json!({ "name": "Boss", "plane": face, "shapes": [{ "circle": { "center": [0, 0], "diameter": 20 } }] }));
+    let origin = &sk["feature"]["Sketch"]["frame"]["origin_mm"];
+    assert!(near(&origin[2], 6.0), "{sk}");
+    let boss = sk["feature"]["Sketch"]["regions"].as_array().unwrap().iter().map(|g| (g["index"].clone(), g["area_mm2"].as_f64().unwrap()))
+        .min_by(|a, b| (a.1 - 314.0).abs().total_cmp(&(b.1 - 314.0).abs())).unwrap().0;
+    // Put it in the middle of the plate whatever the face's origin is.
+    let at = [40.0 - origin[0].as_f64().unwrap(), 25.0 - origin[1].as_f64().unwrap()];
+    let sk = ok(&mut mcp, "add_sketch", json!({ "sketch_id": sk["feature_id"], "shapes": [{ "circle": { "center": at, "diameter": 20 } }] }));
+    let b = ok(&mut mcp, "upsert_feature", json!({ "feature": { "Extrude": { "name": "Boss", "sketch_id": sk["feature_id"], "selected_regions": [boss], "depth_mm": 10, "mode": "Add" } } }));
+    assert_eq!(b["changes"]["part_count"], 1, "{b}");
+    assert!(near(&b["changes"]["parts"][0]["volume_change_mm3"], std::f64::consts::PI * 1000.0), "{b}");
+
+    let face = top(&mut mcp, 16.0);
+    let sk = ok(&mut mcp, "add_sketch", json!({ "plane": face, "shapes": [{ "circle": { "center": [0, 0], "diameter": 8 } }] }));
+    let o = &sk["feature"]["Sketch"]["frame"]["origin_mm"];
+    let at = [40.0 - o[0].as_f64().unwrap(), 25.0 - o[1].as_f64().unwrap()];
+    let sk = ok(&mut mcp, "add_sketch", json!({ "sketch_id": sk["feature_id"], "shapes": [{ "circle": { "center": at, "diameter": 8 } }] }));
+    let hole = sk["feature"]["Sketch"]["regions"].as_array().unwrap().iter()
+        .min_by(|a, b| a["area_mm2"].as_f64().unwrap().total_cmp(&b["area_mm2"].as_f64().unwrap())).unwrap()["index"].clone();
+    let cut = |depth: f64, id: &Value| json!({ "feature": { "Extrude": { "id": id, "sketch_id": sk["feature_id"], "selected_regions": [hole], "depth_mm": depth, "mode": "Remove" } } });
+    let wrong_way = ok(&mut mcp, "upsert_feature", cut(5.0, &json!(0)));
+    assert!(wrong_way["changes"]["warning"].is_string(), "cutting into the air is reported: {wrong_way}");
+    let c = ok(&mut mcp, "upsert_feature", cut(-5.0, &wrong_way["feature_id"]));
+    assert!(near(&c["changes"]["parts"][0]["volume_change_mm3"], -std::f64::consts::PI * 16.0 * 5.0), "{c}");
+
+    // Resizing through the variable keeps the features on it.
+    let v = ok(&mut mcp, "set_variables", json!({ "variables": [{ "name": "width", "expression": "100mm" }] }));
+    assert_eq!(v["changes"]["ok"], true, "{v}");
+    assert_eq!(v["changes"]["parts"][0]["changed"]["bounds"]["size_mm"][0], 100.0, "{v}");
+    let u = ok(&mut mcp, "undo", json!({}));
+    assert_eq!(u["changes"]["parts"][0]["changed"]["bounds"]["size_mm"][0], 80.0, "{u}");
+    let u = ok(&mut mcp, "redo", json!({}));
+    assert_eq!(u["changes"]["parts"][0]["changed"]["bounds"]["size_mm"][0], 100.0, "{u}");
+
+    // Changing one field of a feature keeps the others.
+    let e = ok(&mut mcp, "upsert_feature", json!({ "feature": { "Extrude": { "id": extrude_id, "depth_mm": 8 } } }));
+    assert_eq!(e["feature"]["Extrude"]["name"], "Plate", "{e}");
+    assert_eq!(e["changes"]["ok"], true, "{e}");
+
+    // An impossible fillet is reported as a failure, and undo repairs the model.
+    let g = ok(&mut mcp, "get_geometry", json!({}));
+    let edge = g["parts"][0]["edges"].as_array().unwrap().iter().find(|e| e["type"] == "circle").unwrap()["edge"].clone();
+    let bad = ok(&mut mcp, "upsert_feature", json!({ "feature": { "Fillet": { "edges": [edge], "radius_mm": 500 } } }));
+    assert_eq!(bad["changes"]["ok"], false, "{bad}");
+    assert!(bad["changes"]["error"].is_string() && bad["changes"]["hint"].is_string(), "{bad}");
+    let u = ok(&mut mcp, "undo", json!({}));
+    assert_eq!(u["changes"]["ok"], true, "{u}");
+
+    let p = ok(&mut mcp, "set_part", json!({ "part_id": 1, "name": "Mount", "color": "#3366cc", "material": "aluminum 6061" }));
+    assert_eq!((p["part"]["name"].as_str(), p["part"]["material"].as_str()), (Some("Mount"), Some("Aluminum 6061")), "{p}");
+    assert!(p["part"]["mass_g"].as_f64().unwrap() > 50.0, "{p}");
+
+    // Wrong references are refused with words, not guesses.
+    for (tool, args) in [
+        ("upsert_feature", json!({ "feature": { "Fillet": { "edges": ["1/9999/0"], "radius_mm": 1 } } })),
+        ("upsert_feature", json!({ "feature": { "Extrude": { "id": 987654, "depth_mm": 1 } } })),
+        ("add_sketch", json!({ "plane": "1/9999", "shapes": [{ "circle": { "center": [0, 0], "diameter": 1 } }] })),
+        ("add_sketch", json!({ "plane": "Top", "shapes": [{ "circle": { "center": [0, 0], "diameter": "#nope" } }] })),
+        ("set_variables", json!({ "variables": [{ "name": "x", "expression": "#nope + 1" }] })),
+        ("delete_items", json!({ "feature_ids": [987654] })),
+    ] {
+        let r = mcp.tool(tool, args.clone());
+        assert!(is_error(&r) && !text(&r).is_empty(), "{tool} {args}: {r}");
+    }
+    drop(mcp);
+    node.shutdown();
+}
+
+/// `view` answers with a PNG of the model; different directions, sections and highlights differ.
+#[test]
+fn view_shows_the_model() {
+    let (node, mut mcp, _dir) = session("view");
+    let r = mcp.tool("view", json!({}));
+    assert!(is_error(&r) && text(&r).contains("nothing to show"), "{r}");
+    let sk = ok(&mut mcp, "add_sketch", json!({ "plane": "Top", "shapes": [{ "slot": { "from": [0, 0], "to": [30, 0], "width": 12 } }] }));
+    let e = ok(&mut mcp, "upsert_feature", json!({ "feature": { "Extrude": { "sketch_id": sk["feature_id"], "depth_mm": 8 } } }));
+    assert!(near(&e["changes"]["parts"][0]["added"]["volume_mm3"], 8.0 * (30.0 * 12.0 + std::f64::consts::PI * 36.0)), "{e}");
+    let g = ok(&mut mcp, "get_geometry", json!({}));
+    let faces = g["parts"][0]["faces"].as_array().unwrap();
+    let face = faces.iter().find(|f| f["normal"] == json!([0.0, 0.0, 1.0])).unwrap()["face"].clone();
+    let mut seen: Vec<String> = Vec::new();
+    for args in [
+        json!({}),
+        json!({ "from": "top" }),
+        json!({ "from": "front" }),
+        json!({ "from": "iso", "section": { "axis": "y", "at_mm": 0 } }),
+        json!({ "from": "iso", "highlight": [face] }),
+    ] {
+        let r = mcp.tool("view", args.clone());
+        assert!(!is_error(&r), "{args}: {r}");
+        let image = &r["content"][1];
+        assert_eq!((image["type"].as_str(), image["mimeType"].as_str()), (Some("image"), Some("image/png")), "{args}");
+        let data = image["data"].as_str().unwrap().to_string();
+        assert!(data.starts_with("iVBORw0KGgo"), "a PNG file");
+        assert!(!seen.contains(&data), "{args} looks like an earlier picture");
+        seen.push(data);
+    }
+    let r = mcp.tool("view", json!({ "highlight": ["1/4242/0"] }));
+    assert!(is_error(&r) && text(&r).contains("1/4242/0"), "{r}");
+    drop(mcp);
+    node.shutdown();
+}
+
+/// Two parts put together by their holes in an Assembly.
+#[test]
+fn an_assembly_is_put_together_with_mates() {
+    let (node, mut mcp, _dir) = session("assembly");
+    let snap = ok(&mut mcp, "get_snapshot", json!({}));
+    let studio = snap["active_tab_id"].clone();
+    let ring = |outer: f64, at: f64| json!({ "plane": "Top", "shapes": [{ "circle": { "center": [at, 0], "diameter": outer } }] });
+    for (d, at, depth) in [(40.0, 0.0, 5.0), (10.0, 100.0, 20.0)] {
+        let sk = ok(&mut mcp, "add_sketch", ring(d, at));
+        ok(&mut mcp, "upsert_feature", json!({ "feature": { "Extrude": { "sketch_id": sk["feature_id"], "depth_mm": depth } } }));
+    }
+    let tab = ok(&mut mcp, "create_tab", json!({ "name": "Put together", "kind": "Assembly" }));
+    assert_eq!(tab["snapshot"]["is_assembly"], true, "{tab}");
+    assert_eq!(tab["snapshot"]["insertable_parts"].as_array().unwrap().len(), 2, "{tab}");
+    let r = mcp.tool("insert_part", json!({ "tab_id": studio, "part_id": 99 }));
+    assert!(is_error(&r) && text(&r).contains("Available"), "{r}");
+    let a = ok(&mut mcp, "insert_part", json!({ "tab_id": studio, "part_id": 1, "grounded": true }));
+    let b = ok(&mut mcp, "insert_part", json!({ "tab_id": studio, "part_id": 2, "position_mm": [0, 80, 30] }));
+    let (a, b) = (a["instance"]["instance_id"].clone(), b["instance"]["instance_id"].clone());
+    let g = ok(&mut mcp, "get_geometry", json!({}));
+    let face = |instance: &Value, up: f64| {
+        let i = g["instances"].as_array().unwrap().iter().find(|i| i["instance_id"] == *instance).unwrap();
+        i["part"]["faces"].as_array().unwrap().iter().find(|f| f["normal"] == json!([0.0, 0.0, up])).unwrap()["face"].clone()
+    };
+    let m = ok(&mut mcp, "add_mate", json!({
+        "kind": "Fastened",
+        "a": { "instance_id": a, "at": face(&a, 1.0) },
+        "b": { "instance_id": b, "at": face(&b, -1.0) }
+    }));
+    assert_eq!(m["mate"]["problem"], Value::Null, "{m}");
+    assert_eq!(m["changes"]["mate_problems"], json!([]), "{m}");
+    // The pin (modelled at x = 100) stands on the disc: its base centre is on the disc's top centre.
+    let moved = m["changes"]["moved_instances"].as_array().unwrap().iter().find(|i| i["instance_id"] == b).unwrap_or_else(|| panic!("{m}"));
+    let p: Vec<f64> = moved["position_mm"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+    let rz = moved["rotation_deg"][2].as_f64().unwrap().to_radians();
+    let (rx, ry) = (moved["rotation_deg"][0].as_f64().unwrap(), moved["rotation_deg"][1].as_f64().unwrap());
+    assert!(rx.abs() < 0.01 && ry.abs() < 0.01, "the pin stays upright: {moved}");
+    assert!((p[0] + 100.0 * rz.cos()).abs() < 0.05 && (p[1] + 100.0 * rz.sin()).abs() < 0.05 && (p[2] - 5.0).abs() < 0.05, "{moved}");
+    assert!(!is_error(&mcp.tool("view", json!({ "from": "front" }))));
+    let d = ok(&mut mcp, "delete_items", json!({ "mate_ids": [m["mate"]["mate_id"]] }));
+    assert_eq!(d["changes"]["ok"], true);
+    drop(mcp);
+    node.shutdown();
+}
+
 #[test]
 fn a_node_on_another_machine_is_refused() {
     let out = Command::new(env!("CARGO_BIN_EXE_inventia-mcp")).args(["--node", "192.0.2.1:7878"]).output().unwrap();
@@ -263,5 +478,129 @@ fn without_a_node_tools_report_an_error_and_the_server_keeps_running() {
     let r = mcp.tool("get_snapshot", json!({}));
     assert!(is_error(&r) && text(&r).contains("node"), "{r}");
     let list = mcp.request("tools/list", json!({}));
-    assert_eq!(list["result"]["tools"].as_array().map(Vec::len), Some(4));
+    assert_eq!(list["result"]["tools"].as_array().map(Vec::len), Some(inventia_mcp::tools::TOOL_NAMES.len()));
+}
+
+/// The sketch region with the largest area, and its feature id, extruded by `depth`.
+fn extrude(mcp: &mut Mcp, sketch: &Value, extra: Value) -> Value {
+    let mut e = json!({ "sketch_id": sketch["feature_id"], "depth_mm": 10 });
+    e.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    ok(mcp, "upsert_feature", json!({ "feature": { "Extrude": e } }))
+}
+
+/// Results that are not what was asked for are never reported as fine.
+#[test]
+fn wrong_results_are_reported() {
+    let (node, mut mcp, _dir) = session("honest");
+    ok(&mut mcp, "set_variables", json!({ "variables": [{ "name": "w", "expression": "40" }] }));
+    let refused = |mcp: &mut Mcp, tool: &str, args: Value, says: &str| {
+        let r = mcp.tool(tool, args.clone());
+        assert!(is_error(&r) && text(&r).contains(says), "{tool} {args}: {}", text(&r));
+    };
+    // Formulas that need themselves.
+    refused(&mut mcp, "set_variables", json!({ "variables": [{ "name": "w", "expression": "#w + 1" }] }), "circle");
+    refused(&mut mcp, "set_variables", json!({ "variables": [{ "name": "a", "expression": "#b" }, { "name": "b", "expression": "#a" }] }), "circle");
+    // Fields that would have been ignored.
+    refused(&mut mcp, "add_sketch", json!({ "plane": "Top", "shapes": [{ "rect": { "x": 0, "y": 0, "width": 5, "height": 5, "corner_radius": 1 } }] }), "corner_radius");
+    let sk = ok(&mut mcp, "add_sketch", json!({ "plane": "Top", "shapes": [{ "rect": { "x": 0, "y": 0, "width": "#w", "height": 30 } }, { "circle": { "center": [20, 15], "diameter": 6 } }] }));
+    refused(&mut mcp, "upsert_feature", json!({ "feature": { "Extrude": { "sketch_id": sk["feature_id"], "depth_mm": 5, "taper": 3 } } }), "taper");
+    // Sizes that contradict each other.
+    let mut again = sk["feature"]["Sketch"]["constraints"].as_array().unwrap().clone();
+    let mut second = again.iter().find(|c| c["Dimension"]["kind"].get("Horizontal").is_some()).unwrap().clone();
+    second["Dimension"]["id"] = json!(99);
+    second["Dimension"]["value_mm"] = json!(55.0);
+    second["Dimension"]["expression"] = Value::Null;
+    again.push(second);
+    refused(&mut mcp, "upsert_feature", json!({ "feature": { "Sketch": { "id": sk["feature_id"], "constraints": again } } }), "at once");
+
+    let block = extrude(&mut mcp, &sk, json!({}));
+    assert_eq!(block["changes"]["part_count"], 1, "{block}");
+    // A cut into the air, from a sketch on the top face.
+    let g = ok(&mut mcp, "get_geometry", json!({}));
+    let part = &g["parts"][0];
+    let top = part["faces"].as_array().unwrap().iter().find(|f| f["normal"] == json!([0.0, 0.0, 1.0])).unwrap()["face"].clone();
+    let on_top = ok(&mut mcp, "add_sketch", json!({ "plane": top, "shapes": [{ "circle": { "center": [3, 3], "diameter": 2 } }] }));
+    let cut = extrude(&mut mcp, &on_top, json!({ "depth_mm": 3, "mode": "Remove" }));
+    assert!(cut["changes"]["warning"].as_str().is_some_and(|w| w.contains("no part changed")), "{cut}");
+    ok(&mut mcp, "delete_items", json!({ "feature_ids": [on_top["feature_id"]] }));
+
+    // A chamfer whose edge disappears fails; it does not move to another edge.
+    let rim = part["edges"].as_array().unwrap().iter().find(|e| e["type"] == "circle" && near(&e["center_mm"][2], 10.0)).unwrap();
+    let ch = ok(&mut mcp, "upsert_feature", json!({ "feature": { "Chamfer": { "name": "Rim", "edges": [rim["edge"]], "dist1_mm": 1 } } }));
+    assert_eq!(ch["changes"]["ok"], true, "{ch}");
+    let no_hole = ok(&mut mcp, "add_sketch", json!({ "sketch_id": sk["feature_id"], "shapes": [{ "rect": { "x": 0, "y": 0, "width": "#w", "height": 30 } }] }));
+    assert_eq!(no_hole["changes"]["ok"], false, "{no_hole}");
+    let error = no_hole["changes"]["error"].as_str().unwrap();
+    assert!(error.contains("Rim") && error.contains("exist"), "{error}");
+    let v = &no_hole["changes"]["parts"][0]["changed"]["volume_mm3"];
+    assert!(near(v, 40.0 * 30.0 * 10.0) && v.as_f64().unwrap() > 11999.0, "nothing else is chamfered: {no_hole}");
+    drop(mcp);
+    node.shutdown();
+}
+
+/// Positions given by formulas follow the variables, centred shapes stay centred, and
+/// `target_parts` alone limits a cut.
+#[test]
+fn shapes_follow_the_variables() {
+    let (node, mut mcp, _dir) = session("follow");
+    ok(&mut mcp, "set_variables", json!({ "variables": [{ "name": "w", "expression": "60" }, { "name": "h", "expression": "40" }] }));
+    let sk = ok(&mut mcp, "add_sketch", json!({ "plane": "Top", "shapes": [
+        { "rect": { "center": [0, 0], "width": "#w", "height": "#h" } },
+        { "hole_grid": { "center": [0, 0], "columns": 2, "rows": 2, "dx": "#w - 16", "dy": "#h - 16", "diameter": 4 } },
+        { "circle": { "center": ["#w / 6", 0], "diameter": 8 } },
+    ] }));
+    let plate = extrude(&mut mcp, &sk, json!({}));
+    let hole = |d: f64| std::f64::consts::PI * d * d / 4.0;
+    assert!(near(&plate["changes"]["parts"][0]["added"]["volume_mm3"], 10.0 * (2400.0 - 4.0 * hole(4.0) - hole(8.0))), "{plate}");
+    let v = ok(&mut mcp, "set_variables", json!({ "variables": [{ "name": "w", "expression": "120" }] }));
+    assert_eq!(v["changes"]["ok"], true, "{v}");
+    let b = &v["changes"]["parts"][0]["changed"]["bounds"];
+    assert_eq!((&b["min_mm"], &b["max_mm"]), (&json!([-60.0, -20.0, 0.0]), &json!([60.0, 20.0, 10.0])), "{v}");
+    let g = ok(&mut mcp, "get_geometry", json!({}));
+    let mut holes: Vec<(f64, f64)> = g["parts"][0]["edges"].as_array().unwrap().iter()
+        .filter(|e| e["type"] == "circle" && near(&e["center_mm"][2], 10.0))
+        .map(|e| (e["center_mm"][0].as_f64().unwrap().round(), e["center_mm"][1].as_f64().unwrap().round())).collect();
+    holes.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    assert_eq!(holes, vec![(-52.0, -12.0), (-52.0, 12.0), (20.0, 0.0), (52.0, -12.0), (52.0, 12.0)]);
+
+    // Two more blocks far away; the cut goes through both but is meant for one.
+    let blocks = ok(&mut mcp, "add_sketch", json!({ "plane": "Top", "shapes": [{ "rect": { "x": 200, "y": 0, "width": 10, "height": 10 } }] }));
+    extrude(&mut mcp, &blocks, json!({}));
+    let above = extrude(&mut mcp, &blocks, json!({ "offset_mm": 20 }));
+    assert_eq!(above["changes"]["part_count"], 3, "{above}");
+    let drill = ok(&mut mcp, "add_sketch", json!({ "plane": "Top", "shapes": [{ "circle": { "center": [205, 5], "diameter": 4 } }] }));
+    let c = extrude(&mut mcp, &drill, json!({ "depth_mm": 50, "mode": "Remove", "target_parts": [3] }));
+    let changed: Vec<&Value> = c["changes"]["parts"].as_array().unwrap().iter().map(|p| &p["changed"]["part_id"]).collect();
+    assert_eq!(changed, [&json!(3)], "{c}");
+    drop(mcp);
+    node.shutdown();
+}
+
+/// A lid mated rim to rim sits on the box, not upside down inside it.
+#[test]
+fn rims_of_holes_face_each_other() {
+    let (node, mut mcp, _dir) = session("rims");
+    let studio = ok(&mut mcp, "get_snapshot", json!({}))["active_tab_id"].clone();
+    for x in [0.0, 100.0] {
+        let sk = ok(&mut mcp, "add_sketch", json!({ "plane": "Top", "shapes": [{ "rect": { "x": x, "y": 0, "width": 30, "height": 30 } }, { "circle": { "center": [x + 10.0, 10], "diameter": 6 } }] }));
+        extrude(&mut mcp, &sk, json!({}));
+    }
+    ok(&mut mcp, "create_tab", json!({ "name": "A", "kind": "Assembly" }));
+    let r = mcp.tool("set_variables", json!({ "variables": [{ "name": "x", "expression": "1" }] }));
+    assert!(is_error(&r) && text(&r).contains("Part Studio"), "{r}");
+    let a = ok(&mut mcp, "insert_part", json!({ "tab_id": studio, "part_id": 1, "grounded": true }))["instance"]["instance_id"].clone();
+    let b = ok(&mut mcp, "insert_part", json!({ "tab_id": studio, "part_id": 2, "position_mm": [0, 0, 50] }))["instance"]["instance_id"].clone();
+    let g = ok(&mut mcp, "get_geometry", json!({}));
+    let rim = |id: &Value, z: f64, axis: f64| {
+        let i = g["instances"].as_array().unwrap().iter().find(|i| i["instance_id"] == *id).unwrap();
+        let e = i["part"]["edges"].as_array().unwrap().iter().find(|e| e["type"] == "circle" && near(&e["center_mm"][2], z)).unwrap();
+        assert_eq!(e["axis"], json!([0.0, 0.0, axis]), "a rim looks out of its face: {e}");
+        e["edge"].clone()
+    };
+    let m = ok(&mut mcp, "add_mate", json!({ "kind": "Fastened", "a": { "instance_id": a, "at": rim(&a, 10.0, 1.0) }, "b": { "instance_id": b, "at": rim(&b, 0.0, -1.0) } }));
+    let moved = m["changes"]["moved_instances"].as_array().unwrap().iter().find(|i| i["instance_id"] == b).unwrap_or_else(|| panic!("{m}"));
+    assert!(near(&moved["position_mm"][2], 10.0), "on top of the box: {moved}");
+    assert_eq!((&moved["rotation_deg"][0], &moved["rotation_deg"][1]), (&json!(0.0), &json!(0.0)), "upright: {moved}");
+    drop(mcp);
+    node.shutdown();
 }

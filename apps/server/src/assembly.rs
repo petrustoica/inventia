@@ -34,7 +34,7 @@ use crate::{ServerEngine, StudioTab, update_mate_frame_for_part_change};
 /// deleting it (`DeleteItems` / `DeleteFolder`) deletes them too, with their mates.
 pub const REPLICATE_FOLDER_KIND: &str = "replicate";
 
-const STATUS_UNSATISFIED: &str = "Unsatisfied: conflicts with other mates (over-constrained) - poses kept";
+const STATUS_UNSATISFIED: &str = "Unsatisfied: this mate cannot hold together with the other mates, so the parts were not moved. Change it, or remove one of the others";
 const STATUS_INVALID_PREFIX: &str = "Invalid";
 const SOLVE_ITERS: usize = 40;
 

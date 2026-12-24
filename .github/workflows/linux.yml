@@ -92,3 +92,25 @@ jobs:
         run: |
           bin=$(ls target/debug/inventia-server 2>/dev/null || true)
           if [ -n "$bin" ]; then ldd "$bin"; objdump -x "$bin" | grep -E 'RUNPATH|RPATH' || true; fi
+
+  # The browser program shares the desktop's interface: a desktop change must still compile there.
+  check-web:
+    name: Browser client (wasm32) check
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: cargo check
+        run: cargo check -p inventia-web --target wasm32-unknown-unknown

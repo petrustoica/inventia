@@ -14,7 +14,7 @@ pub const DEFAULT_SERVER_ADDR: &str = "127.0.0.1:7878";
 /// Version of the client <-> node wire contract (`ClientRequest` / `ServerResponse`). Sent in
 /// `ServerResponse::Pong`; a client must refuse a node with a different value (bincode enums
 /// are positional: a mismatched build silently mis-decodes). Bump on ANY wire change.
-pub const WIRE_PROTOCOL_VERSION: u32 = 20;
+pub const WIRE_PROTOCOL_VERSION: u32 = 21;
 /// Largest frame payload any reader accepts (1 GiB). Checked on write and on read.
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024 * 1024;
 /// Largest frame payload accepted from a peer that has not authenticated yet (hub connections
@@ -461,6 +461,12 @@ pub enum ServerResponse {
     StepExported {
         path: String,
         bytes_written: usize,
+    },
+    /// An export of a remote client (browser tab, LAN client): the file itself instead of
+    /// `StepExported`, because the client cannot read the node's disk.
+    FileExported {
+        name: String,
+        bytes: Vec<u8>,
     },
     /// Appearance delta (no geometry): the new state of every part a `SetPartVisibility` /
     /// `SetPartColor` / `SetPartTransparency` / `RenamePart` touched.

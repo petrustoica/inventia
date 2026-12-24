@@ -66,12 +66,12 @@ text verdict. At most one before and one after per change.
 Shared libraries live in `crates/`; shipped binaries live in `apps/`. Apps depend on crates, and a crate never depends on an app. Package and binary names keep the `inventia-` prefix; folder names drop it.
 
 ```
-crates/   math, protocol (types shared by client + server: wire, permissions, document format), kernel, render, vault, script, fea, client (shared desktop/web client logic, builds for wasm32)
+crates/   math, protocol (types shared by client + server: wire, permissions, document format), kernel, render, vault, script, fea, client (client logic without a UI, builds for wasm32), studio (the user interface, shared by desktop and web)
 apps/     desktop (inventia-client), server (inventia-server: node + --hub + --gateway), web (inventia-web, wasm32), mcp (inventia-mcp, MCP over stdio)
 deploy/   OCCT setup (Windows prebuilt SDK, Linux source build), release ZIP, NSIS installer, Linux AppImage + tar.gz, web build, version.json manifest (Python)
 docs/     architecture.md, PROJECT.md
 tools/    check-docs.py (doc reference checker)
-assets/   logo SVG and .ico (used by apps/desktop)
+assets/   logo SVG and .ico (used by crates/studio and apps/desktop)
 ```
 
 | Package (folder) | Responsibility | README |
@@ -85,8 +85,9 @@ assets/   logo SVG and .ico (used by apps/desktop)
 | `inventia-render` (`crates/render`) | `wgpu` MSAA 4x reversed-Z viewport, `OrbitCamera`, `RetainedScene`/`GpuScene`, overlays, BVH & CPU picking | [`crates/render/README.md`](./crates/render/README.md) ([Part 1](./crates/render/docs/pipeline-and-scene/README.md), [Part 2](./crates/render/docs/overlays-and-picking/README.md)) |
 | `inventia-client-core` (`crates/client`) | Platform-neutral client logic shared by the desktop and web apps (RPC queue behind a `Transport` trait, `MeshStore`, `CloudState`, selection, sketch refs, `#var` helpers); builds for `wasm32` | [`crates/client/README.md`](./crates/client/README.md) |
 | `inventia-server` (`apps/server`) | `ServerEngine` & `MeshLedger`, local `Node`/`DocSession`/`SyncManager`/`xref`, and `--hub` collaboration server | [`apps/server/README.md`](./apps/server/README.md) ([Engine](./apps/server/docs/engine/README.md), [Node](./apps/server/docs/node/README.md), [Hub](./apps/server/src/hub/README.md)) |
-| `inventia-client` (`apps/desktop`) | `winit` + `egui` + `wgpu` studio UI, `MeshStore`, sketcher, trees/inspectors, dialogs/variables, and collab UI | [`apps/desktop/README.md`](./apps/desktop/README.md) ([Part 1](./apps/desktop/docs/shell-and-viewport/README.md), [Part 2](./apps/desktop/docs/sketcher/README.md), [Part 3](./apps/desktop/docs/studio-panels/README.md), [Part 4](./apps/desktop/docs/dialogs-and-variables/README.md), [Part 5](./apps/desktop/src/collab/README.md)) |
-| `inventia-web` (`apps/web`) | `eframe` WebAssembly client (WebGPU, WebGL2 fallback), one instance and gateway connection per browser tab; sign-in, document list, view-only 3D viewport | [`apps/web/README.md`](./apps/web/README.md) |
+| `inventia-studio` (`crates/studio`) | The whole user interface (`winit` + `egui` + `wgpu`): viewport, sketcher, trees/inspectors, dialogs/variables, collab UI; one code base for desktop and browser, differences only in `platform.rs` | [`crates/studio/README.md`](./crates/studio/README.md) ([Part 1](./crates/studio/docs/shell-and-viewport/README.md), [Part 2](./crates/studio/docs/sketcher/README.md), [Part 3](./crates/studio/docs/studio-panels/README.md), [Part 4](./crates/studio/docs/dialogs-and-variables/README.md), [Part 5](./crates/studio/src/collab/README.md)) |
+| `inventia-client` (`apps/desktop`) | Desktop program: command line, log, icon; runs `inventia_studio::run_desktop` | [`crates/studio/README.md`](./crates/studio/README.md) |
+| `inventia-web` (`apps/web`) | Browser program (WebAssembly; WebGPU, WebGL2 fallback): the same interface on a canvas, one instance and gateway connection per browser tab (sign-in, reconnect) | [`apps/web/README.md`](./apps/web/README.md) |
 | `inventia-mcp` (`apps/mcp`) | MCP server over stdin/stdout; a loopback client of the local node acting as its signed-in user; edits / exports off by default | [`apps/mcp/README.md`](./apps/mcp/README.md) |
 | `deploy` | Python 3 (standard library) scripts for OCCT `8.0.2` setup (SHA-256 pinned), release ZIP, NSIS installer, Linux AppImage + tar.gz, `build_web.py`, and `version.json` packaging | [`deploy/README.md`](./deploy/README.md) |
 

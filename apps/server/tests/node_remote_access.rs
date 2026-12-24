@@ -227,7 +227,7 @@ fn lan_client_signs_in_with_a_hub_account_and_works_as_that_account() {
     }
     // No local documents, no server files.
     assert!(matches!(call(&mut lan, ClientRequest::Cloud(create)), ServerResponse::Cloud(CloudResponse::Error { .. })));
-    let r = call(&mut lan, ClientRequest::ExportStep { path: "C:/x.step".into() });
+    let r = call(&mut lan, ClientRequest::ImportStep { path: "C:/x.step".into() });
     assert!(matches!(&r, ServerResponse::Error { message } if message.contains("files on the server")), "{r:?}");
     node.shutdown();
 }

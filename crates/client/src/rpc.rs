@@ -4,7 +4,7 @@
 //! The UI talks to an [`RpcClientHandle`]: it queues [`ClientRequest`]s (preview requests are
 //! coalesced to the latest one), holds back mutating requests while the document is view-only,
 //! and hands out [`NetEvent`]s. A transport (desktop: TCP / TLS worker thread in
-//! `apps/desktop/src/rpc_client.rs`; web: a WebSocket) moves requests out and responses
+//! `crates/studio/src/tcp_link.rs`; web: a WebSocket) moves requests out and responses
 //! in through a [`TransportLink`]. Responses pass through [`TransportLink::on_response`], which
 //! rehydrates mesh stubs ([`MeshStore`]) before the UI sees the snapshot and queues
 //! `RequestMeshes` for stubs this client no longer holds.
@@ -68,6 +68,8 @@ struct SharedQueue {
     /// session token after `GatewaySignedIn` (so reconnects resume it and the password is not
     /// kept), cleared on a refusal.
     gateway_auth: Mutex<Option<GatewayAuth>>,
+    /// "Sign out" was pressed; the transport has not seen it yet.
+    sign_out: AtomicBool,
     /// Heavy requests (rebuilds, imports, exports) sent and not answered yet.
     in_flight: AtomicUsize,
     /// Preview requests sent on the current connection and not answered yet (at most one).
@@ -84,6 +86,7 @@ impl SharedQueue {
             view_only: AtomicBool::new(false),
             diverted: Mutex::new(Vec::new()),
             gateway_auth: Mutex::new(None),
+            sign_out: AtomicBool::new(false),
             in_flight: AtomicUsize::new(0),
             in_flight_previews: AtomicUsize::new(0),
         }
@@ -133,6 +136,14 @@ impl RpcClientHandle {
     pub fn gateway_sign_in(&self, auth: GatewayAuth) {
         *self.shared.gateway_auth.lock().unwrap() = Some(auth);
         let _inbox = self.shared.inbox.lock().unwrap();
+        self.shared.cvar.notify_all();
+    }
+
+    /// Forget the credentials and close the connection (browser: the account button's "Sign
+    /// out"). The transport sees it with [`TransportLink::take_sign_out`].
+    pub fn gateway_sign_out(&self) {
+        *self.shared.gateway_auth.lock().unwrap() = None;
+        self.shared.sign_out.store(true, Ordering::SeqCst);
         self.shared.cvar.notify_all();
     }
 
@@ -272,6 +283,11 @@ impl TransportLink {
         *self.shared.gateway_auth.lock().unwrap() = auth;
     }
 
+    /// The user signed out since the last call.
+    pub fn take_sign_out(&self) -> bool {
+        self.shared.sign_out.swap(false, Ordering::SeqCst)
+    }
+
     /// A new connection is up (and signed in, if needed): the node's per-connection mesh ledger
     /// starts empty, so it re-sends full meshes.
     pub fn on_connected(&self, addr: &str) {
@@ -321,7 +337,7 @@ impl TransportLink {
                 let _ = shared.in_flight_previews.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some(v.saturating_sub(1)));
                 shared.cvar.notify_one();
             }
-            ServerResponse::Snapshot { .. } | ServerResponse::StepExported { .. } | ServerResponse::Error { .. } => {
+            ServerResponse::Snapshot { .. } | ServerResponse::StepExported { .. } | ServerResponse::FileExported { .. } | ServerResponse::Error { .. } => {
                 shared.in_flight.store(0, Ordering::SeqCst);
             }
             // Appearance deltas arrive in < 1 ms and wake the UI immediately (`emit`).

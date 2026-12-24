@@ -1,7 +1,7 @@
 //! Browser WebSocket (wasm32 only): binary messages in, binary messages out.
 //!
 //! The event handlers only queue [`SocketEvent`]s in this socket's own [`Inbox`] and wake egui;
-//! the app drains the inbox into its [`crate::client::GatewayClient`] once per frame (no work in
+//! the app drains the inbox into its `link::WebLink` once per frame (no work in
 //! callbacks, no shared state between tabs or between connections of one tab).
 
 #![forbid(unsafe_code)]
@@ -15,15 +15,7 @@ use wasm_bindgen::prelude::*;
 use web_sys::{BinaryType, CloseEvent, Event, MessageEvent, WebSocket};
 
 use crate::client::FrameSink;
-
-pub enum SocketEvent {
-    Open,
-    Binary(Vec<u8>),
-    Text,
-    Closed(String),
-}
-
-pub type Inbox = Rc<RefCell<VecDeque<SocketEvent>>>;
+use crate::link::{Inbox, SocketEvent};
 
 pub struct BrowserSocket {
     ws: WebSocket,

@@ -609,13 +609,16 @@ pub fn evaluate_ops_with_meta(ops: &[Value], frame: PlaneFrame3) -> Result<Vec<S
                         if edges.is_empty() {
                             return Err(KernelError::Occt(format!("no edges of body '{b}' matched the {kind} selection")));
                         }
-                        let res = if kind == "fillet" {
+                        let (res, skipped) = if kind == "fillet" {
                             shape.fillet_edges(&edges, num(op, "radius"), op_feature_id(op))?
                         } else {
                             let (d1, d2) = (num(op, "distance"), num(op, "distance2"));
                             let mode = if (d1 - d2).abs() < 1e-12 { ChamferMode::EqualDistance } else { ChamferMode::TwoDistances };
                             shape.chamfer_edges(&edges, mode, d1, d2, false, op_feature_id(op))?
                         };
+                        if let Some(e) = skipped {
+                            return Err(e);
+                        }
                         store.set(&b, res)?;
                     }
                     Ok(())

@@ -16,9 +16,10 @@ inventia-render    (crates/render)    -> math, protocol (without `net`); builds 
 inventia-kernel    (crates/kernel)    -> math, protocol, script
 inventia-client-core (crates/client)  -> math, protocol (without `net`); builds for wasm32-unknown-unknown
 inventia-server    (apps/server)      -> math, protocol, kernel, script, vault, fea; [dev] render (+ tungstenite for the web gateway)
-inventia-client    (apps/desktop)     -> client-core, math, protocol, render
-inventia-web       (apps/web)         -> client-core, math, protocol (without `net`), render; wasm32 only: eframe, wgpu (WebGPU + WebGL2), web-sys
-inventia-mcp       (apps/mcp)         -> protocol; [dev] server (test node), math
+inventia-studio    (crates/studio)    -> client-core, math, protocol, render
+inventia-client    (apps/desktop)     -> studio, protocol
+inventia-web       (apps/web)         -> client-core, protocol (without `net`); wasm32 only: studio, web-sys
+inventia-mcp       (apps/mcp)         -> protocol, math; [dev] server (test node)
 ```
 
 `inventia-protocol` is the one crate of types both client and server use: wire messages, cloud/sync DTOs, `Permissions`, and the document format (`DocumentState`).
@@ -41,22 +42,23 @@ inventia-mcp       (apps/mcp)         -> protocol; [dev] server (test node), mat
 11. **Hub**: [src/hub](../apps/server/src/hub/README.md). `--hub` server (`start_hub`) over a vault. It enforces auth, ACLs and compare-and-swap ref updates and relays live events. It never evaluates geometry.
 11a. **Web gateway**: [docs/gateway](../apps/server/docs/gateway/README.md). `--hub --gateway` (off by default): WebSocket front-end for browser tabs; one account node per hub account, one client registration per tab.
 
-### Desktop client (`apps/desktop`, `inventia-client`): [apps/desktop/README.md](../apps/desktop/README.md)
-12. **Part 1: shell and viewport**: [docs](../apps/desktop/docs/shell-and-viewport/README.md). `InventiaClientApp`, the TCP / TLS transport of `RpcClientHandle` (connect or spawn the node), scene sync, viewport input, selection, assembly drag, view cube and navigation.
-13. **Part 2: sketcher**: [docs](../apps/desktop/docs/sketcher/README.md). `ActiveSketchSession`, reference projection.
-14. **Part 3: studio panels**: [docs](../apps/desktop/docs/studio-panels/README.md). `ClientUiState`, `draw_ui`, trees, inspectors, Drawing and Simulation tabs.
-15. **Part 4: dialogs and variables**: [docs](../apps/desktop/docs/dialogs-and-variables/README.md). Feature dialogs, Replicate, `#var` and configuration tables, launcher.
-16. **Part 5: collaboration UI**: [src/collab](../apps/desktop/src/collab/README.md). Home, accounts, teams, sharing, versions and merge, document picker, toasts.
+### User interface (`crates/studio`, `inventia-studio`): [crates/studio/README.md](../crates/studio/README.md)
+One interface for both programs: `apps/desktop` runs it in a window (`run_desktop`), `apps/web` on a canvas (`run_web`). What a browser does differently (files, clipboard, settings, GPU start) is in `platform.rs` and `gpu_host.rs`.
+12. **Part 1: shell and viewport**: [docs](../crates/studio/docs/shell-and-viewport/README.md). `StudioApp`, the TCP / TLS transport of `RpcClientHandle` (connect or spawn the node), scene sync, viewport input, selection, assembly drag, view cube and navigation.
+13. **Part 2: sketcher**: [docs](../crates/studio/docs/sketcher/README.md). `ActiveSketchSession`, reference projection.
+14. **Part 3: studio panels**: [docs](../crates/studio/docs/studio-panels/README.md). `ClientUiState`, `draw_ui`, trees, inspectors, Drawing and Simulation tabs.
+15. **Part 4: dialogs and variables**: [docs](../crates/studio/docs/dialogs-and-variables/README.md). Feature dialogs, Replicate, `#var` and configuration tables, launcher.
+16. **Part 5: collaboration UI**: [src/collab](../crates/studio/src/collab/README.md). Home, accounts, teams, sharing, versions and merge, document picker, toasts.
 
 ### Web client (`apps/web`, `inventia-web`): [apps/web/README.md](../apps/web/README.md)
-16a. **Browser app** (wasm32, D13): eframe + `CadViewportRenderer` (WebGPU, WebGL2 fallback); one wasm instance and one gateway WebSocket per browser tab (`client::GatewayClient`, the core `Transport`); sign-in, document list, read-only 3D view. Built to static files by `deploy/build_web.py`.
+16a. **Browser app** (wasm32, D13): the interface of `crates/studio` (WebGPU, WebGL2 fallback) plus the connection: one wasm instance and one gateway WebSocket per browser tab (`link::WebLink`: sign-in, reconnect with the session token). Built to static files by `deploy/build_web.py`.
 
 ### MCP server (`apps/mcp`, `inventia-mcp`): [apps/mcp/README.md](../apps/mcp/README.md)
-16b. **AI agent tools** (off by default): MCP over stdio (JSON-RPC 2.0, no listener) started by an MCP client; talks to the local node over loopback as its signed-in user. Tools `open_document`, `get_snapshot`, `upsert_feature` (`--allow-edits`), `export_step` (`--export-dir`); no vault document management.
+16b. **AI agent tools** (off by default): MCP over stdio (JSON-RPC 2.0, no listener) started by an MCP client; talks to the local node over loopback as its signed-in user. Tools to read (documents, snapshot, faces and edges, pictures), to edit (`--allow-edits`: sketches, features, variables, parts, assemblies, undo) and `export_step` (`--export-dir`); every edit reports what changed. No vault document management except creating a local document.
 
 ### Tooling
 17. **`deploy/`**: [deploy/README.md](../deploy/README.md). Python scripts for OCCT setup (prebuilt SDK on Windows, source build on Linux), release ZIP, NSIS installer, the `version.json` update manifest and the web client's static build (`build_web.py`).
-17a. **CI**: `.github/workflows/release.yml` (Windows x64 release packaging) and `.github/workflows/linux.yml` (Linux x64 on `manylinux_2_28`: OCCT source build, `cargo check` + `cargo test`). Build platforms: Windows x64 (MSVC) and Linux x64; see [`PROJECT.md`](./PROJECT.md) §8.
+17a. **CI**: `.github/workflows/release.yml` (Windows x64 release packaging) and `.github/workflows/linux.yml` (wasm32 check of `apps/web`; Linux x64 on `manylinux_2_28`: OCCT source build, `cargo check` + `cargo test`). Build platforms: Windows x64 (MSVC) and Linux x64; see [`PROJECT.md`](./PROJECT.md) §8.
 18. **`tools/check-docs.py`**: reports doc references (paths, crate names, identifiers in backticks) that do not exist in the repo. Run `python tools/check-docs.py` after editing docs.
 
 ## How subsystems connect
@@ -66,6 +68,6 @@ inventia-mcp       (apps/mcp)         -> protocol; [dev] server (test node), mat
 - **Simulation**: Simulation tabs convert protocol study DTOs into `inventia-fea` inputs in `apps/server/src/simulation.rs`. They mesh, solve and (engine API only: `ServerEngine::optimize_simulation_topology`) topology-optimise on a named worker thread and stream progress and results back.
 - **Browser to gateway** (D13, `apps/web`): a tab opens `wss://<hub host>:7880/` (`DEFAULT_GATEWAY_PORT`), passes the `Origin` allow-list, and sends one bincode `ClientRequest` per binary WebSocket message (`encode_message` / `decode_message`; 64 KiB until signed in). `GatewayAuth` (password or token) is verified by the hub; the gateway then runs the tab as a client of that account's node (`Node::open` without a listener, signed in to the hub with the account's session), so permissions, commit authors and sync are the account's. Web tabs cannot use server file paths, Python scripts, other servers or local documents.
 - **LAN client to node**: a node binds `127.0.0.1` unless started with `--allow-remote --remote-hub <hub>`. A non-loopback client then connects over TLS and signs in with `GatewayAuth`; the node verifies it with that hub and serves it exactly like a gateway tab (shared `remote_clients::AccountHost`: account node per hub account, per-address sign-in backoff, same restrictions). Loopback clients stay the node's own user.
-- **MCP client to node**: an MCP client starts `inventia-mcp`, which speaks MCP on stdin / stdout and the desktop's `ClientRequest` / `ServerResponse` frames to a loopback node (`--node`, non-loopback refused). Each tool call is one request plus a `Ping` barrier. The node applies its usual checks (`validate()`, permissions, read-only); the MCP server additionally refuses edits on view-only targets, Python and STEP-import features, and sends no cloud request but `OpenDocument`.
+- **MCP client to node**: an MCP client starts `inventia-mcp`, which speaks MCP on stdin / stdout and the desktop's `ClientRequest` / `ServerResponse` frames to a loopback node (`--node`, non-loopback refused). Each tool call is one or a few requests, each with a `Ping` barrier. The node applies its usual checks (`validate()`, permissions, read-only); the MCP server additionally refuses edits on view-only targets, Python and STEP-import features, and sends no cloud request but `ListDocuments`, `OpenDocument` and a local `CreateDocument`.
 - **Node to hub**: when signed in to a hub (`DEFAULT_HUB_PORT` 7979, `Hello(CLOUD_PROTOCOL_VERSION)`), `SyncManager` exchanges blake3 objects and compare-and-swap ref updates (`SyncRequest` / `SyncResponse`). It merges locally with `inventia_vault::merge_states`.
 - **Versions**: `WIRE_PROTOCOL_VERSION`, `CLOUD_PROTOCOL_VERSION` and the vault `SCHEMA_VERSION` are bumped whenever a format changes. Mismatched peers and databases are refused, never migrated (see `AGENTS.md` §0).

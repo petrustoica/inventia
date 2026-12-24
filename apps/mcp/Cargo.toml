@@ -11,11 +11,15 @@ name = "inventia-mcp"
 path = "src/main.rs"
 
 [dependencies]
+glam.workspace = true
+inventia-math.workspace = true
 inventia-protocol.workspace = true
+# Pictures of `view`: PNG file format, and text form for the JSON reply.
+png = "0.18"
+base64 = "0.22"
 serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
 # Test node only (`start_node` on 127.0.0.1:0); the binary never links the server.
 inventia-server = { path = "../server" }
-inventia-math.workspace = true

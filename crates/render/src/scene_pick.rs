@@ -259,6 +259,8 @@ pub struct PickScene {
     revision: u64,
     by_kind: HashMap<DrawableKind, usize>,
     by_part: HashMap<PartId, usize>,
+    /// The section view: points with `dot(p, normal) > offset` are cut away and cannot be picked.
+    section: std::sync::RwLock<Option<(DVec3, f64)>>,
 }
 
 impl PickScene {
@@ -278,7 +280,32 @@ impl PickScene {
                 by_part.entry(part_id).or_insert(i);
             }
         }
-        Self { tlas: Bvh::build(&bounds), instances, revision, by_kind, by_part }
+        Self { tlas: Bvh::build(&bounds), instances, revision, by_kind, by_part, section: Default::default() }
+    }
+
+    /// Follows the section view (`None`: nothing is cut away), so hidden geometry is not picked.
+    pub fn set_section(&self, section: Option<(DVec3, f64)>) {
+        if let Ok(mut s) = self.section.write() {
+            *s = section;
+        }
+    }
+    fn section(&self) -> Option<(DVec3, f64)> {
+        self.section.read().ok().and_then(|s| *s)
+    }
+    fn is_cut_away(section: Option<(DVec3, f64)>, p: DVec3) -> bool {
+        section.is_some_and(|(n, d)| p.dot(n) > d + 1e-4)
+    }
+    /// The part of a ray the section leaves: distances from `ro`; `None` when all is cut away.
+    fn kept_span(&self, ro: DVec3, rd: DVec3) -> Option<(f64, f64)> {
+        let Some((n, d)) = self.section() else { return Some((0.0, f64::INFINITY)) };
+        let (height, speed) = (ro.dot(n) - d, rd.dot(n));
+        let cross = -height / speed;
+        match (height > 0.0, speed > 0.0) {
+            (true, _) if speed >= 0.0 => None,
+            (true, _) => Some((cross, f64::INFINITY)),
+            (false, true) => Some((0.0, cross)),
+            (false, false) => Some((0.0, f64::INFINITY)),
+        }
     }
 
     pub fn revision(&self) -> u64 {
@@ -311,8 +338,10 @@ impl PickScene {
 
     /// Closest visible face along the ray. `rd` should be unit length.
     pub fn pick_face(&self, ro: DVec3, rd: DVec3) -> Option<SceneFaceHit> {
+        let (start, end) = self.kept_span(ro, rd)?;
+        let ro = ro + rd * start;
         let mut best: Option<(usize, u32, f64)> = None;
-        self.tlas.closest_hit(ro, rd, f64::INFINITY, |ii, best_t| {
+        self.tlas.closest_hit(ro, rd, end - start, |ii, best_t| {
             let inst = &self.instances[ii as usize];
             let (lo, ld) = inst.local_ray(ro, rd)?;
             let (tri, t) = inst.mesh.raycast(lo, ld, best_t)?;
@@ -331,7 +360,7 @@ impl PickScene {
             tab_id: inst.tab_id,
             part_id: inst.part_id,
             face_id: inst.mesh.tri_face_ids.get(tri as usize).copied().unwrap_or(0),
-            distance_mm: t,
+            distance_mm: start + t,
             hit_world_mm: ro + rd * t,
         })
     }
@@ -344,6 +373,11 @@ impl PickScene {
     /// `true` if any visible surface is hit before `max_t` along the (unit) ray.
     pub fn any_hit_before(&self, ro: DVec3, rd: DVec3, max_t: f64) -> bool {
         if max_t.is_nan() || max_t <= 0.0 {
+            return false;
+        }
+        let Some((start, end)) = self.kept_span(ro, rd) else { return false };
+        let (ro, max_t) = (ro + rd * start, max_t.min(end) - start);
+        if max_t <= 0.0 {
             return false;
         }
         self.tlas.any_hit(ro, rd, max_t, |ii| {
@@ -382,6 +416,7 @@ impl PickScene {
             w_pt: DVec3,
             score: f64,
         }
+        let section = self.section();
         let mut cands: Vec<Cand> = Vec::new();
         self.tlas.visit_cone(&cone, f64::INFINITY, |ii| {
             let inst = &self.instances[ii as usize];
@@ -403,6 +438,9 @@ impl PickScene {
                     return true;
                 }
                 let w_pt = w0 + (w1 - w0) * f64::from(t);
+                if Self::is_cut_away(section, w_pt) {
+                    return true;
+                }
                 let Some((_, depth)) = proj.project(w_pt) else { return true };
                 if min_face_depth.is_some_and(|fd| depth > fd + depth_tol) {
                     return true;
@@ -456,9 +494,13 @@ impl PickScene {
             dist_px: f32,
             score: f64,
         }
+        let section = self.section();
         let mut cands: Vec<Cand> = Vec::new();
         let consider = |kind: Option<DrawableKind>, p: DVec3, cands: &mut Vec<Cand>| {
             let v_depth = (p - ro).dot(rd);
+            if Self::is_cut_away(section, p) {
+                return;
+            }
             if min_face_depth.is_some_and(|fd| v_depth > fd + depth_tol) {
                 return;
             }
@@ -512,6 +554,7 @@ impl PickScene {
         }
         let proj = ScreenProjector::new(camera, viewport);
         let (ro, rd) = camera.screen_ray(cursor_px, viewport);
+        let section = self.section();
         let depth_of = |p: DVec3, fallback: f64| proj.project(p).map_or(fallback, |(_, d)| d);
 
         // Faces: every triangle hit, reduced to the nearest hit per (instance, face id).
@@ -524,7 +567,9 @@ impl PickScene {
             inst.mesh.tri_bvh.visit_cone(&local, f64::INFINITY, |p| {
                 let t = inst.mesh.triangles[p as usize];
                 let v = |k: usize| inst.mesh.positions[t[k] as usize].map(f64::from);
-                if let Some(hit_t) = crate::bvh::ray_triangle(lo, ld, DVec3::from_array(v(0)), DVec3::from_array(v(1)), DVec3::from_array(v(2))) {
+                if let Some(hit_t) = crate::bvh::ray_triangle(lo, ld, DVec3::from_array(v(0)), DVec3::from_array(v(1)), DVec3::from_array(v(2)))
+                    && !Self::is_cut_away(section, ro + rd * hit_t)
+                {
                     let face_id = inst.mesh.tri_face_ids.get(p as usize).copied().unwrap_or(0);
                     let e = faces.entry((ii as usize, face_id)).or_insert((f64::INFINITY, DVec3::ZERO));
                     if hit_t < e.0 {
@@ -551,6 +596,9 @@ impl PickScene {
                 let (dist_px, t) = point_segment_px(cursor_px, s0, s1);
                 if dist_px <= pixel_tol {
                     let w_pt = w0 + (w1 - w0) * f64::from(t);
+                    if Self::is_cut_away(section, w_pt) {
+                        return true;
+                    }
                     let depth = depth_of(w_pt, f64::INFINITY);
                     let e = edges.entry((ii as usize, inst.mesh.seg_edge[seg as usize])).or_insert((f32::INFINITY, f64::INFINITY));
                     if depth < e.1 {
@@ -562,7 +610,9 @@ impl PickScene {
             inst.mesh.vertex_bvh.visit_cone(&local, f64::INFINITY, |vi| {
                 let p = inst.mesh.vertex_points[vi as usize];
                 let w = inst.to_world([p[0] as f32, p[1] as f32, p[2] as f32]);
-                if let Some((s, depth)) = proj.project(w) {
+                if !Self::is_cut_away(section, w)
+                    && let Some((s, depth)) = proj.project(w)
+                {
                     let dist = (cursor_px - s).length();
                     if dist <= pixel_tol {
                         // The same vertex is listed once per edge end / axis origin.
@@ -1067,6 +1117,34 @@ mod tests {
         scene.mark_all_ready_resident();
         scene.sync(&input);
         (scene, mats)
+    }
+
+    /// What the section view cuts away is neither picked nor in the way.
+    #[test]
+    fn the_cut_away_half_is_not_picked() {
+        let (mut scene, _) = assembly_scene(&[grid_mesh(4, 30.0, 0.0, 1)], 1, 5);
+        let ps = scene.pick_scene();
+        let b = ps.instances()[0].world_aabb.unwrap();
+        let mid = b.center().as_dvec3();
+        let (ro, rd) = (mid + DVec3::Z * 500.0, -DVec3::Z);
+        let hit = ps.pick_face(ro, rd).expect("the mesh is hit").hit_world_mm;
+        for (section, seen) in [
+            (Some((DVec3::Z, hit.z - 1.0)), false),
+            (Some((DVec3::Z, hit.z + 1.0)), true),
+            (Some((-DVec3::Z, 1.0 - hit.z)), true),
+            (Some((-DVec3::Z, -1.0 - hit.z)), false),
+            (Some((DVec3::X, hit.x - 1.0)), false),
+            (Some((DVec3::X, hit.x + 1.0)), true),
+            (None, true),
+        ] {
+            ps.set_section(section);
+            let got = ps.pick_face(ro, rd);
+            assert_eq!(got.is_some(), seen, "{section:?}");
+            assert_eq!(ps.any_hit_before(ro, rd, 1000.0), seen, "{section:?}");
+            if let Some(h) = got {
+                assert!((h.distance_mm - 500.0 - (mid.z - hit.z)).abs() < 1e-3 && (h.hit_world_mm - hit).length() < 1e-3);
+            }
+        }
     }
 
     #[test]

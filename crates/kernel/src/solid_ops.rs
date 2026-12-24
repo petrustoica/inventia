@@ -303,6 +303,31 @@ pub fn push_new_parts(
     }
 }
 
+/// Why `regions` of `sketch` give no profile.
+fn no_profile(sketch: &SketchData, regions: &[RegionRef]) -> KernelError {
+    match regions.iter().find(|r| !sketch.regions.iter().any(|x| x.index == r.region_index)) {
+        Some(r) if !sketch.regions.is_empty() => {
+            let have: Vec<String> = sketch.regions.iter().map(|x| x.index.to_string()).collect();
+            KernelError::Occt(format!("sketch '{}' has no region {} (any more); it has {}", sketch.name, r.region_index, have.join(", ")))
+        }
+        _ => KernelError::NoClosedLoops(sketch.name.clone()),
+    }
+}
+
+/// Whether the chosen regions (all when empty) have points on both sides of the axis.
+fn crosses_axis(sketch: &SketchData, regions: &[RegionRef], origin: DVec3, dir: DVec3) -> bool {
+    let frame = sketch.plane.frame();
+    let side = frame.normal.cross(dir);
+    let (mut lo, mut hi) = (0.0_f64, 0.0_f64);
+    for r in sketch.regions.iter().filter(|x| regions.is_empty() || regions.iter().any(|r| r.region_index == x.index)) {
+        for p in &r.outer_ccw {
+            let d = (frame.origin + frame.u_axis * p.x + frame.v_axis * p.y - origin).dot(side);
+            (lo, hi) = (lo.min(d), hi.max(d));
+        }
+    }
+    lo < -1e-6 && hi > 1e-6
+}
+
 pub fn build_extrude_tool_shapes(
     ext: &ExtrudeData,
     sketch_cache: &HashMap<FeatureId, SketchData>,
@@ -317,7 +342,7 @@ pub fn build_extrude_tool_shapes(
             let sketch = sketch_cache.get(&sk_id).ok_or(KernelError::MissingSketch(sk_id))?;
             let exact_wire = build_exact_wire_for_regions(sketch, &regions);
             if exact_wire.is_empty() {
-                return Err(KernelError::NoClosedLoops(sketch.name.clone()));
+                return Err(no_profile(sketch, &regions));
             }
             let frame = sketch.plane.frame();
             let start_frame = if ext.offset_mm.abs() > 1e-9 {
@@ -393,11 +418,14 @@ pub fn build_multi_sketch_revolve_shapes(
     for (sk_id, regions) in groups {
         let sketch = sketch_cache.get(&sk_id).ok_or(KernelError::MissingSketch(sk_id))?;
         let exact_wire = build_exact_wire_for_regions(sketch, &regions);
-        if exact_wire.is_empty() { return Err(KernelError::NoClosedLoops(sketch.name.clone())); }
+        if exact_wire.is_empty() {
+            return Err(no_profile(sketch, &regions));
+        }
         let (ax_org, ax_d) = resolve_revolve_axis(&rev.axis, &sketch.plane.frame(), sketch_cache)?;
         let tags = profile_segment_tags(sketch, &exact_wire);
         let naming = ProfileNaming { feature_id: rev.id, seg_tags: &tags };
-        let shape = OcctShape::revolve_wire_named(sketch.plane.frame(), &exact_wire, ax_org, ax_d, rev.angle_deg.to_radians(), rev.symmetric, naming)?;
+        let shape = OcctShape::revolve_wire_named(sketch.plane.frame(), &exact_wire, ax_org, ax_d, rev.angle_deg.to_radians(), rev.symmetric, naming)
+            .map_err(|e| if crosses_axis(sketch, &regions, ax_org, ax_d) { KernelError::Occt(format!("sketch '{}' lies on both sides of the axis; keep it on one side", sketch.name)) } else { e })?;
         tool_shapes.push(shape);
     }
     Ok(tool_shapes)
@@ -474,7 +502,7 @@ pub fn build_sweep_tool_shapes(
         .ok_or(KernelError::MissingSketch(sweep.profile_sketch_id))?;
     let exact_wire = build_exact_wire_for_regions(profile_sk, &sweep.selected_regions);
     if exact_wire.is_empty() {
-        return Err(KernelError::NoClosedLoops(profile_sk.name.clone()));
+        return Err(no_profile(profile_sk, &sweep.selected_regions));
     }
     let tags = profile_segment_tags(profile_sk, &exact_wire);
     let naming = ProfileNaming { feature_id: sweep.id, seg_tags: &tags };
@@ -706,33 +734,41 @@ pub fn apply_solid_feature(
     Ok(())
 }
 
+/// `Ok(Some(..))`: built, but not on every edge it asks for.
 pub fn apply_fillet_feature(
     bodies: &mut [(PartId, String, [f32; 4], OcctShape)],
     fillet: &FilletData,
-) -> Result<(), KernelError> {
+) -> Result<Option<KernelError>, KernelError> {
+    let mut skipped = None;
     let mut part_edges: HashMap<PartId, Vec<EdgeRef>> = HashMap::new();
     for edge in &fillet.edges {
         part_edges.entry(edge.part_id).or_default().push(*edge);
     }
     for (part_id, edges) in part_edges {
         if let Some(body) = bodies.iter_mut().find(|b| b.0 == part_id) {
-            body.3 = body.3.fillet_edges(&edges, fillet.radius_mm, fillet.id)?;
+            let (shape, note) = body.3.fillet_edges(&edges, fillet.radius_mm, fillet.id)?;
+            body.3 = shape;
+            skipped = skipped.or(note);
+        } else {
+            skipped = Some(KernelError::Occt(format!("part {part_id} it works on no longer exists; edit the feature and pick the edges again")));
         }
     }
-    Ok(())
+    Ok(skipped)
 }
 
+/// `Ok(Some(..))`: built, but not on every edge it asks for.
 pub fn apply_chamfer_feature(
     bodies: &mut [(PartId, String, [f32; 4], OcctShape)],
     chamfer: &ChamferData,
-) -> Result<(), KernelError> {
+) -> Result<Option<KernelError>, KernelError> {
+    let mut skipped = None;
     let mut part_edges: HashMap<PartId, Vec<EdgeRef>> = HashMap::new();
     for edge in &chamfer.edges {
         part_edges.entry(edge.part_id).or_default().push(*edge);
     }
     for (part_id, edges) in part_edges {
         if let Some(body) = bodies.iter_mut().find(|b| b.0 == part_id) {
-            body.3 = body.3.chamfer_edges(
+            let (shape, note) = body.3.chamfer_edges(
                 &edges,
                 chamfer.mode,
                 chamfer.dist1_mm,
@@ -740,9 +776,13 @@ pub fn apply_chamfer_feature(
                 chamfer.flip_direction,
                 chamfer.id,
             )?;
+            body.3 = shape;
+            skipped = skipped.or(note);
+        } else {
+            skipped = Some(KernelError::Occt(format!("part {part_id} it works on no longer exists; edit the feature and pick the edges again")));
         }
     }
-    Ok(())
+    Ok(skipped)
 }
 
 pub fn apply_mirror_feature(

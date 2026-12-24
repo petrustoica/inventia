@@ -3,6 +3,7 @@
 
 use std::io::{BufRead, Read, Write};
 
+use base64::Engine;
 use serde_json::{Value, json};
 
 use crate::config::McpConfig;
@@ -19,10 +20,14 @@ const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
-const INSTRUCTIONS: &str = "Inventia parametric CAD. Call open_document with a document id first; \
-get_snapshot shows the active tab's features (the JSON upsert_feature takes), parts and variables. \
-Lengths are mm, +Z is up, fields named *_deg are degrees. You act as the local node's signed-in \
-user: documents you may only view are read-only, and edits / exports may be disabled by the operator.";
+const INSTRUCTIONS: &str = "Inventia parametric CAD. Start with list_documents and open_document, or create_document. \
+A part is made of features: add_sketch draws closed shapes, upsert_feature extrudes or revolves them \
+and adds fillets and chamfers. Every edit answers with 'changes': check 'ok', 'warning' and the sizes, \
+and look at the result with view. When an edit went wrong, undo it instead of piling on fixes. \
+get_geometry gives the faces and edges that sketches, fillets and mates refer to; ask again after each \
+edit. Name features and parts for what they are, and use set_variables for sizes a person may want to \
+change. The person may be watching and editing the same document: do not touch what you were not asked \
+to change. Lengths are mm, +Z is up, *_deg fields are degrees. You act as the local node's signed-in user: documents you may only view are read-only, and edits / exports may be disabled by the operator.";
 
 pub struct McpServer {
     tools: Tools,
@@ -78,11 +83,14 @@ impl McpServer {
         };
         let outcome = self.tools.call(name, &args).ok_or((INVALID_PARAMS, format!("unknown tool {name:?}")))?;
         Ok(match outcome {
-            Ok(v) => json!({
-                "content": [{ "type": "text", "text": serde_json::to_string_pretty(&v).unwrap_or_default() }],
-                "structuredContent": v,
-                "isError": false,
-            }),
+            Ok(out) => {
+                let mut content = vec![json!({ "type": "text", "text": out.json.to_string() })];
+                if let Some(png) = out.png {
+                    let data = base64::engine::general_purpose::STANDARD.encode(png);
+                    content.push(json!({ "type": "image", "data": data, "mimeType": "image/png" }));
+                }
+                json!({ "content": content, "structuredContent": out.json, "isError": false })
+            }
             Err(message) => json!({ "content": [{ "type": "text", "text": message }], "isError": true }),
         })
     }

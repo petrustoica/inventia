@@ -6,30 +6,10 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-inventia-client-core = { path = "../../crates/client" }
-inventia-math.workspace = true
 inventia-protocol.workspace = true
-inventia-render.workspace = true
-glam.workspace = true
-wgpu.workspace = true
-winit.workspace = true
-egui.workspace = true
-egui-wgpu.workspace = true
-egui-winit.workspace = true
-pollster.workspace = true
+inventia-studio = { path = "../../crates/studio" }
 log.workspace = true
 env_logger.workspace = true
-serde = { workspace = true }
-serde_json = { workspace = true }
-rfd = { workspace = true }
-# Logo rasterisation. Apache-2.0 OR MIT; no text / fonts / raster-image features.
-resvg = { version = "0.50", default-features = false }
-# Decodes hub profile pictures (128 px PNG) into egui textures. MIT OR Apache-2.0.
-image = { version = "0.25", default-features = false, features = ["png"] }
-# Settings "Check for Updates": blocking HTTPS GET of the release version.json, run on a
-# worker thread. ureq 3.5.2 (+ ureq-proto 0.7.1, base64 0.23.1, utf8-zero 0.8.1): MIT OR
-# Apache-2.0; TLS through the workspace's rustls 0.23 (ring) + webpki-roots 1.
-ureq = { version = "3.5", default-features = false, features = ["rustls"] }
 
 [build-dependencies]
 # Embeds assets/inventia.ico as the .exe icon on Windows. MIT.
@@ -37,4 +17,4 @@ embed-resource = "3.0"
 
 [features]
 default = []
-profiler = []
+profiler = ["inventia-studio/profiler"]

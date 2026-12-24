@@ -68,9 +68,9 @@ fn global_step_cache() -> &'static std::sync::Mutex<HashMap<String, Vec<CachedSt
 
 #[derive(Debug, thiserror::Error)]
 pub enum KernelError {
-    #[error("Referenced sketch #{0} does not exist")]
+    #[error("its sketch (#{0}) does not exist (any more)")]
     MissingSketch(FeatureId),
-    #[error("Sketch '{0}' contains no closed polygon regions to extrude")]
+    #[error("Sketch '{0}' has no closed shape: its lines must join up end to end")]
     NoClosedLoops(String),
     #[error("Cannot apply Add/Remove boolean when no prior 3D body exists")]
     NoBaseBodyForBoolean,
@@ -871,7 +871,9 @@ impl CadKernel for OcctKernel {
                 FeatureNode::Fillet(fillet) => {
                     let backup_bodies = bodies.clone();
                     match solid_ops::apply_fillet_feature(&mut bodies, fillet) {
-                        Ok(()) => {
+                        Ok(skipped) => {
+                            // Built, but not on every edge: keep it and say so.
+                            feature_errors.extend(skipped.map(|e| (node_id, node_name.clone(), e)));
                             for e in &fillet.edges {
                                 pre_computed_step_parts.remove(&e.part_id);
                             }
@@ -886,7 +888,9 @@ impl CadKernel for OcctKernel {
                 FeatureNode::Chamfer(chamfer) => {
                     let backup_bodies = bodies.clone();
                     match solid_ops::apply_chamfer_feature(&mut bodies, chamfer) {
-                        Ok(()) => {
+                        Ok(skipped) => {
+                            // Built, but not on every edge: keep it and say so.
+                            feature_errors.extend(skipped.map(|e| (node_id, node_name.clone(), e)));
                             for e in &chamfer.edges {
                                 pre_computed_step_parts.remove(&e.part_id);
                             }

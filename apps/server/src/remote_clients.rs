@@ -193,7 +193,7 @@ impl AccountHost {
         Some(PreAuth { host: Arc::clone(self), id, deadline, _permit: permit })
     }
 
-    /// Pre-auth phase of one connection (`ctl` = its socket, for timeouts and shutdown):
+    /// Pre-auth phase of one connection (`ctl` = its socket, for shutdown):
     /// `Ping` and `GatewayAuth` only. `Some` once the hub accepted the account and its account
     /// node is signed in; the connection is then registered on that node.
     pub fn sign_in(&self, link: &mut dyn ClientLink, ctl: &NetStream, pre_auth: &PreAuth) -> Option<SignedIn> {
@@ -205,7 +205,7 @@ impl AccountHost {
         loop {
             // Pings keep the socket alive only until the deadline.
             let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() || ctl.set_read_timeout(Some(left.min(PRE_AUTH_IDLE))).is_err() {
+            if left.is_zero() || link.set_read_timeout(Some(left.min(PRE_AUTH_IDLE))).is_err() {
                 let _ = link.send_now(&ServerResponse::Error { message: "Sign-in timed out".into() });
                 return None;
             }
@@ -264,7 +264,7 @@ impl AccountHost {
                         self.release(&user_id, conn_id);
                         return None;
                     }
-                    let _ = ctl.set_read_timeout(None);
+                    let _ = link.set_read_timeout(None);
                     return Some(SignedIn { node, user_id, remote_id, conn_id });
                 }
                 Err(message) => {

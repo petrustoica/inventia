@@ -1244,6 +1244,7 @@ impl Cx<'_> {
         if let Some(problem) = presence_problem(&presence) {
             return Err(HubErr::invalid(problem));
         }
+        self.hub.note_opened(self.uid(), doc_id);
         // Never trust the claimed identity.
         presence.user_email = self.user.email.clone();
         presence.display_name = self.user.display_name.clone();
@@ -1260,7 +1261,27 @@ impl Cx<'_> {
 // Hub-level helpers (event routing, DocumentInfo construction)
 // ---------------------------------------------------------------------------------------------
 
+/// An open document is written to the "Recent" list at most this often (presence arrives several
+/// times a second).
+const RECENT_MARK_EVERY: Duration = Duration::from_secs(60);
+
 impl Hub {
+    /// The account has the document open: it goes to the top of its "Recent" list.
+    fn note_opened(&self, user_id: &str, doc_id: &str) {
+        let key = (user_id.to_string(), doc_id.to_string());
+        {
+            let mut marks = super::lock(&self.recent_marks);
+            if marks.get(&key).is_some_and(|t| t.elapsed() < RECENT_MARK_EVERY) {
+                return;
+            }
+            marks.retain(|_, t| t.elapsed() < RECENT_MARK_EVERY);
+            marks.insert(key, std::time::Instant::now());
+        }
+        if let Err(e) = self.vault.touch_recent(user_id, doc_id) {
+            log::warn!("Cannot note {doc_id} as recently opened: {e}");
+        }
+    }
+
     /// `FetchCommits` body; the caller has checked VIEW on `doc_id`. Only commits of the
     /// document's recorded history are served (never another document's).
     /// Oversized requests are refused, never cut; `limit` is clamped to

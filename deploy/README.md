@@ -18,7 +18,7 @@ Python 3.9+ scripts (standard library only, no `pip install`) that stage OpenCAS
 
 ## CI
 - `.github/workflows/release.yml` (`v*` tags, manual): `build-release-windows` (NSIS, publishes installer, ZIP, `version.json`) and `build-release-linux` (manylinux_2_28 container, OCCT from source cached, `build_installer.py --download-appimagetool`, publishes AppImage + tar.gz). Both jobs fill one **draft** release: try the packages, then press Publish on the Releases page. No PR/clippy checks run here. Releases are titled "(alpha)" but not marked pre-release: the desktop update check reads `releases/latest`, which skips pre-releases.
-- `.github/workflows/linux.yml` (push to `master`, PRs, manual): deploy tests, `cargo check --workspace --all-targets`, `cargo test --workspace --no-fail-fast` on `manylinux_2_28`, without debug info (it filled the runner's disk). The OCCT build is cached as soon as it finishes, so a later failure does not lose it.
+- `.github/workflows/linux.yml` (push to `master`, PRs, manual): a wasm32 `cargo check` of `apps/web`; deploy tests, `cargo check --workspace --all-targets`, `cargo test --workspace --no-fail-fast` on `manylinux_2_28`, without debug info (it filled the runner's disk). The OCCT build is cached as soon as it finishes, so a later failure does not lose it.
 
 ## Environment, Paths & Rules
 - Env: `OCCT_ROOT`, `CARGO_TARGET_DIR`, `APPIMAGETOOL`, `GITHUB_REF_NAME`, `GITHUB_REPOSITORY` (URLs, default `petrustoica/inventia`).

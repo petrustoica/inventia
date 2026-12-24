@@ -321,6 +321,11 @@ unsafe extern "C" {
     ) -> *mut OcctShapeHandle;
 }
 
+/// The note a call that succeeded left behind (what it had to skip).
+fn take_c_note(err_ptr: *mut c_char) -> Option<KernelError> {
+    (!err_ptr.is_null()).then(|| take_c_error(err_ptr, ""))
+}
+
 fn take_c_error(err_ptr: *mut c_char, fallback: &str) -> KernelError {
     if err_ptr.is_null() {
         return KernelError::Occt(fallback.to_string());
@@ -693,7 +698,8 @@ impl OcctShape {
 
     /// Fillets the referenced edges (stable local id first, recorded midpoint as fallback).
     /// `feature_id` names the blend faces (0 = unnamed).
-    pub fn fillet_edges(&self, edges: &[EdgeRef], radius_mm: f64, feature_id: u64) -> Result<Self, KernelError> {
+    /// The filleted shape, plus what could not be done when only some edges were rounded.
+    pub fn fillet_edges(&self, edges: &[EdgeRef], radius_mm: f64, feature_id: u64) -> Result<(Self, Option<KernelError>), KernelError> {
         let c_edges: Vec<OcctEdgeRefC> = edges.iter().map(|e| OcctEdgeRefC {
             local_edge_index: e.local_edge_index,
             midpoint_mm: e.midpoint_mm,
@@ -702,9 +708,13 @@ impl OcctShape {
         let raw = unsafe {
             occt_fillet_edges(self.ptr.as_ptr(), c_edges.as_ptr(), c_edges.len(), radius_mm, feature_id, &mut err_ptr)
         };
-        NonNull::new(raw).map(|ptr| Self { ptr }).ok_or_else(|| take_c_error(err_ptr, "occt_fillet_edges failed"))
+        match NonNull::new(raw) {
+            Some(ptr) => Ok((Self { ptr }, take_c_note(err_ptr))),
+            None => Err(take_c_error(err_ptr, "occt_fillet_edges failed")),
+        }
     }
 
+    /// The chamfered shape, plus what could not be done when only some edges were cut.
     pub fn chamfer_edges(
         &self,
         edges: &[EdgeRef],
@@ -713,7 +723,7 @@ impl OcctShape {
         dist2_mm: f64,
         flip_direction: bool,
         feature_id: u64,
-    ) -> Result<Self, KernelError> {
+    ) -> Result<(Self, Option<KernelError>), KernelError> {
         let c_edges: Vec<OcctEdgeRefC> = edges.iter().map(|e| OcctEdgeRefC {
             local_edge_index: e.local_edge_index,
             midpoint_mm: e.midpoint_mm,
@@ -723,7 +733,10 @@ impl OcctShape {
         let raw = unsafe {
             occt_chamfer_edges(self.ptr.as_ptr(), c_edges.as_ptr(), c_edges.len(), m_code, dist1_mm, dist2_mm, i32::from(flip_direction), feature_id, &mut err_ptr)
         };
-        NonNull::new(raw).map(|ptr| Self { ptr }).ok_or_else(|| take_c_error(err_ptr, "occt_chamfer_edges failed"))
+        match NonNull::new(raw) {
+            Some(ptr) => Ok((Self { ptr }, take_c_note(err_ptr))),
+            None => Err(take_c_error(err_ptr, "occt_chamfer_edges failed")),
+        }
     }
 
     pub fn mirror(&self, frame: PlaneFrame3) -> Result<Self, KernelError> {

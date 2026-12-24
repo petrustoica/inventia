@@ -19,6 +19,8 @@ pub mod var_refs;
 /// Release version of this build (`[workspace.package] version`).
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The version as people see it (settings, `--version`, sign-in page).
+/// Start of the error for a server whose TLS certificate changed since it was first trusted.
+pub const PIN_MISMATCH_PREFIX: &str = "TLS CERTIFICATE MISMATCH";
 pub const APP_VERSION_LABEL: &str = concat!("v", env!("CARGO_PKG_VERSION"), " alpha");
 /// Where the source code is: the AGPL asks to offer it to users of a network service.
 pub const SOURCE_URL: &str = "https://github.com/petrustoica/inventia";

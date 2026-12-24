@@ -21,7 +21,7 @@ Inventia is a parametric CAD program for parts, assemblies and drawings, with bu
 | :--- | :--- |
 | Windows 10 / 11, x64 | Main platform: installer and portable ZIP |
 | Linux, x64 | Experimental, lightly tested: AppImage and tar.gz |
-| Web browser | View only: sign in to a self-hosted hub, open documents and look at them in 3D. No editing yet |
+| Web browser | The full app after signing in to a self-hosted hub (Chrome, Edge, Firefox). No STEP import and no custom Python features there |
 
 macOS is not supported.
 
@@ -70,11 +70,11 @@ python tools/check-docs.py                   # after editing docs
 cargo run --release -p inventia-server -- --hub --bind 0.0.0.0:7979 --data ./inventia_hub
 
 cargo build --release -p inventia-mcp        # MCP server
-python deploy/build_web.py                   # web viewer into dist/web
+python deploy/build_web.py                   # browser app into dist/web
 python deploy/build_installer.py             # packages into dist/
 ```
 
-Setting up a hub: [`apps/server/src/hub/README.md`](./apps/server/src/hub/README.md). Web viewer: [`apps/web/README.md`](./apps/web/README.md). MCP: [`apps/mcp/README.md`](./apps/mcp/README.md).
+Setting up a hub: [`apps/server/src/hub/README.md`](./apps/server/src/hub/README.md). Browser app: [`apps/web/README.md`](./apps/web/README.md). MCP: [`apps/mcp/README.md`](./apps/mcp/README.md).
 
 ## Finding your way around
 

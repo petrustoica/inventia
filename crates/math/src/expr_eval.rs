@@ -24,6 +24,36 @@ pub fn evaluate_variable_table(vars: &mut [StudioVariable]) {
     }
 }
 
+/// Evaluates a table in dependency order, whatever the row order. Unlike a plain re-evaluation
+/// it refuses a table that has no answer: a formula that needs itself, directly or through others.
+pub fn evaluate_variables_strict(vars: &mut [StudioVariable]) -> Result<(), String> {
+    let mut known: Vec<(String, f64)> = Vec::with_capacity(vars.len());
+    let mut open: Vec<usize> = (0..vars.len()).collect();
+    while !open.is_empty() {
+        let mut waiting = Vec::new();
+        for &i in &open {
+            match eval_cad_expression(&vars[i].expression, &known, vars[i].is_angle) {
+                Ok(v) if v.is_finite() => {
+                    vars[i].value_mm = v;
+                    known.push((vars[i].name.clone(), v));
+                }
+                _ => waiting.push(i),
+            }
+        }
+        if waiting.len() == open.len() {
+            // Nothing more can be worked out: a wrong formula, or a circle.
+            let all: Vec<(String, f64)> = vars.iter().map(|v| (v.name.clone(), if v.value_mm == 0.0 { 1.0 } else { v.value_mm })).collect();
+            for &i in &waiting {
+                eval_cad_expression(&vars[i].expression, &all, vars[i].is_angle).map_err(|e| format!("#{} = {:?}: {e}", vars[i].name, vars[i].expression))?;
+            }
+            let names: Vec<String> = waiting.iter().map(|&i| format!("#{}", vars[i].name)).collect();
+            return Err(format!("these variables have no value, because their formulas depend on each other in a circle: {}", names.join(", ")));
+        }
+        open = waiting;
+    }
+    Ok(())
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Unit {
     Mm,
@@ -657,6 +687,20 @@ pub fn eval_cad_expression(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_strict_table_takes_any_order_and_refuses_circles() {
+        let var = |name: &str, e: &str| StudioVariable { name: name.into(), expression: e.into(), value_mm: 5.0, is_angle: false, configurable: false };
+        let mut t = vec![var("a", "#b * 2"), var("b", "#c + 1"), var("c", "3")];
+        evaluate_variables_strict(&mut t).unwrap();
+        assert_eq!(t.iter().map(|v| v.value_mm).collect::<Vec<_>>(), [8.0, 4.0, 3.0]);
+        let e = evaluate_variables_strict(&mut [var("w", "#w + 1"), var("d", "2")]).unwrap_err();
+        assert!(e.contains("#w") && !e.contains("#d"), "{e}");
+        let e = evaluate_variables_strict(&mut [var("a", "#b"), var("b", "#a")]).unwrap_err();
+        assert!(e.contains("circle"), "{e}");
+        let e = evaluate_variables_strict(&mut [var("a", "#nope")]).unwrap_err();
+        assert!(e.contains("nope") && !e.contains("circle"), "{e}");
+    }
 
     #[test]
     fn test_smart_unit_neighbor_inference() {

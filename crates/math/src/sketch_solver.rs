@@ -343,10 +343,12 @@ fn solve_sketch_core(
 
     let mut x = pack_x(points, curves, &point_dof, &circle_dof, n_dofs);
 
+    let x_start = x.clone();
     let iters = max_iters.clamp(10, 300);
+    let step = if dragged_pts.is_empty() { 15.0 } else { 5.0 };
     let lm = LmLayout { point_dof: &point_dof, circle_dof: &circle_dof, n_dofs };
     // Phase 1: hard constraints + soft regularisers (radius retention springs, drag springs).
-    run_levenberg_marquardt(&mut x, &lm, points, curves, constraints, dragged_pts, &ctx, iters, true);
+    run_levenberg_marquardt(&mut x, &lm, points, curves, constraints, dragged_pts, &ctx, iters, true, step);
     // Phase 2: the soft springs must never compete with hard constraints. If they left a
     // residual (e.g. a construction circle's retention spring fighting a dimension), polish
     // with the hard constraints only, starting from the regularised solution.
@@ -354,7 +356,24 @@ fn solve_sketch_core(
         unpack_x(&x, &point_dof, &circle_dof, points, curves);
         let (_, hard_res) = eval_residual_vec(points, curves, constraints, &[], &ctx, false);
         if hard_res > 1e-8 {
-            run_levenberg_marquardt(&mut x, &lm, points, curves, constraints, &[], &ctx, iters, false);
+            run_levenberg_marquardt(&mut x, &lm, points, curves, constraints, &[], &ctx, iters, false, step);
+        }
+        // Phase 3: a dimension changed by metres is out of reach of 15 mm steps. Try again from
+        // the start with steps as long as the error; the closer result wins.
+        unpack_x(&x, &point_dof, &circle_dof, points, curves);
+        let (_, near_res) = eval_residual_vec(points, curves, constraints, &[], &ctx, false);
+        if near_res > 1e-6 {
+            let mut far = x_start.clone();
+            unpack_x(&far, &point_dof, &circle_dof, points, curves);
+            let (_, start_res) = eval_residual_vec(points, curves, constraints, &[], &ctx, false);
+            if start_res.is_finite() && start_res > step {
+                run_levenberg_marquardt(&mut far, &lm, points, curves, constraints, &[], &ctx, 100, false, 2.0 * start_res);
+                unpack_x(&far, &point_dof, &circle_dof, points, curves);
+                let (_, far_res) = eval_residual_vec(points, curves, constraints, &[], &ctx, false);
+                if far_res < near_res {
+                    x = far;
+                }
+            }
         }
     }
 
@@ -542,10 +561,10 @@ fn run_levenberg_marquardt(
     ctx: &SolverContext,
     iters: usize,
     soft: bool,
+    max_coord_step: f64,
 ) {
     let n = lm.n_dofs;
     let mut lambda = 1e-4;
-    let max_coord_step = if dragged_pts.is_empty() { 15.0 } else { 5.0 };
 
     for _ in 0..iters {
         unpack_x(x, lm.point_dof, lm.circle_dof, points, curves);
@@ -2289,6 +2308,33 @@ pub mod tests {
         let res = solve_sketch_with_drag(&mut pts, &mut curves, &cons, &[(1, DVec2::new(f64::NAN, 1.0))], 20);
         assert!(res.is_finite());
         assert!(pts.iter().all(|p| p.is_finite()));
+    }
+
+    /// Mistyping 4440 for 44 and correcting it to 40 must end at 40, not somewhere in between.
+    #[test]
+    fn a_dimension_changed_by_metres_is_met_and_comes_back() {
+        for anchored in [true, false] {
+            let mut pts = vec![DVec2::new(0.0, 0.0), DVec2::new(44.0, 0.0), DVec2::new(44.0, 26.0), DVec2::new(0.0, 26.0)];
+            let mut curves: Vec<SketchCurve> =
+                (0..4).map(|i| SketchCurve::Line { id: i as u32 + 1, start_idx: i, end_idx: (i + 1) % 4 }).collect();
+            let mut cons = vec![
+                SketchConstraint::Horizontal { p0: 0, p1: 1 },
+                SketchConstraint::Vertical { p0: 1, p1: 2 },
+                SketchConstraint::Horizontal { p0: 2, p1: 3 },
+                SketchConstraint::Vertical { p0: 3, p1: 0 },
+            ];
+            if anchored {
+                cons.push(SketchConstraint::FixPoint { pt_idx: 0, target_uv: DVec2::ZERO });
+            }
+            for want in [4440.0, 40.0, 25_000.0, 1.0] {
+                let mut all = cons.clone();
+                all.push(dim(9, DimensionKind::Direct { p0: 0, p1: 1 }, want));
+                let res = solve_sketch_constraints(&mut pts, &mut curves, &all, 30);
+                assert!(res < 1e-6, "{want} (anchored {anchored}): residual {res}");
+                assert!(((pts[1] - pts[0]).length() - want).abs() < 1e-6, "{want}: {pts:?}");
+                assert!(((pts[2] - pts[1]).length() - 26.0).abs() < 1e-3, "the other side keeps its length: {pts:?}");
+            }
+        }
     }
 
     #[test]

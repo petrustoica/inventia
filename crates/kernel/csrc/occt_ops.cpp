@@ -22,6 +22,7 @@
 #include <TopTools_ListOfShape.hxx>
 #include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
+#include <BRepBuilderAPI_MakeVertex.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
 #include <BRepPrimAPI_MakePrism.hxx>
 #include <BRepAlgoAPI_Fuse.hxx>
@@ -170,36 +171,55 @@ static bool is_seam_edge(const TopoDS_Edge& edge, const TopTools_IndexedDataMapO
     return false;
 }
 
-/// Resolves an edge reference: the stable local id first (ids survive upstream edits), then
-/// the nearest non-seam edge to the recorded midpoint (references from before the edge existed
-/// under that id, e.g. a shape with no recorded names).
+/// How far (mm) an edge may be from the recorded midpoint and still be the same edge: the
+/// midpoint comes from the display mesh, which cuts corners on curves.
+static constexpr Standard_Real EDGE_REF_TOLERANCE_MM = 0.2;
+
+/// Resolves an edge reference: the stable local id first (ids survive upstream edits), then the
+/// non-seam edge through the recorded midpoint (references from before the edge existed under
+/// that id, e.g. a shape with no recorded names). Null when the edge is gone: another edge
+/// further away is never taken instead.
 static TopoDS_Edge find_matching_edge(const naming::SubIds& ids, uint32_t local_edge_index, const double midpoint_mm[3]) {
     int by_id = ids.edge_index_of_id(local_edge_index);
     if (by_id > 0) return TopoDS::Edge(ids.edges(by_id));
 
-    gp_Pnt target(midpoint_mm[0], midpoint_mm[1], midpoint_mm[2]);
-    Standard_Real min_dist = 1e9;
-    int best_idx = -1;
+    const TopoDS_Shape target = BRepBuilderAPI_MakeVertex(gp_Pnt(midpoint_mm[0], midpoint_mm[1], midpoint_mm[2])).Shape();
+    Standard_Real min_dist = EDGE_REF_TOLERANCE_MM;
+    TopoDS_Edge best;
     for (int i = 1; i <= ids.edges.Extent(); ++i) {
         if (ids.edge_ids[i - 1] == 0) continue; // degenerated / seam
-        const TopoDS_Edge& e = TopoDS::Edge(ids.edges(i));
-        BRepAdaptor_Curve bac(e);
-        Standard_Real u1 = bac.FirstParameter();
-        Standard_Real u2 = bac.LastParameter();
-        Standard_Real edge_d = 1e9;
-        const int NUM_SAMPLES = 16;
-        for (int k = 0; k <= NUM_SAMPLES; ++k) {
-            Standard_Real u = u1 + (u2 - u1) * (static_cast<double>(k) / NUM_SAMPLES);
-            Standard_Real d = bac.Value(u).Distance(target);
-            if (d < edge_d) edge_d = d;
-        }
-        if (edge_d < min_dist) {
-            min_dist = edge_d;
-            best_idx = i;
+        BRepExtrema_DistShapeShape d(target, ids.edges(i));
+        if (d.IsDone() && d.Value() <= min_dist) {
+            min_dist = d.Value();
+            best = TopoDS::Edge(ids.edges(i));
         }
     }
-    if (best_idx > 0 && min_dist <= 50.0) return TopoDS::Edge(ids.edges(best_idx));
-    return TopoDS_Edge();
+    return best;
+}
+
+/// What an edge feature could not do although it built: edges that are gone or refused the size.
+static void note_skipped_edges(char** out_error, size_t total, size_t gone, size_t refused, const char* size_name) {
+    std::string msg;
+    if (gone > 0) msg = std::to_string(gone) + " of its " + std::to_string(total) + " edges no longer exist; edit the feature and pick them again";
+    if (refused > 0) {
+        if (!msg.empty()) msg += "; ";
+        msg += std::string("the ") + size_name + " does not fit " + std::to_string(refused) + " of its " + std::to_string(total) + " edges; use a smaller one";
+    }
+    if (!msg.empty()) set_err(out_error, msg);
+}
+
+/// Edges of `edges` that are gone from the shape.
+static size_t count_gone(const naming::SubIds& ids, const OcctEdgeRefC* edges, size_t num_edges) {
+    size_t gone = 0;
+    for (size_t i = 0; i < num_edges; ++i) gone += find_matching_edge(ids, edges[i].local_edge_index, edges[i].midpoint_mm).IsNull();
+    return gone;
+}
+
+static std::string mm_text(double v) {
+    std::string t = std::to_string(v);
+    t.erase(t.find_last_not_of('0') + 1);
+    if (!t.empty() && t.back() == '.') t.pop_back();
+    return t + " mm";
 }
 
 extern "C" OcctShapeHandle* occt_fillet_edges(
@@ -213,6 +233,9 @@ extern "C" OcctShapeHandle* occt_fillet_edges(
         const SubName feat = naming::feature_name(feature_id);
         const NameMap in_names = naming::names_of(shape);
         const naming::SubIds ids = naming::compute_ids(shape->shape, in_names);
+        const size_t gone = count_gone(ids, edges, num_edges);
+        if (gone == num_edges) { set_err(out_error, "None of its edges exist any more; edit the feature and pick them again"); return nullptr; }
+        size_t refused = 0;
 
         bool multi_ok = false;
         TopoDS_Shape result_shape;
@@ -249,6 +272,7 @@ extern "C" OcctShapeHandle* occt_fillet_edges(
                 TopoDS_Edge edge = find_matching_edge(cur_ids, edges[i].local_edge_index, edges[i].midpoint_mm);
                 if (edge.IsNull()) continue;
 
+                const size_t built_before = success_count;
                 try {
                     BRepFilletAPI_MakeFillet mk(cur);
                     mk.Add(radius_mm, edge);
@@ -266,15 +290,17 @@ extern "C" OcctShapeHandle* occt_fillet_edges(
                     }
                 } catch (...) {
                 }
+                if (success_count == built_before) refused++;
             }
             if (success_count == 0) {
-                set_err(out_error, "BRepFilletAPI_MakeFillet failed on all edges.");
+                set_err(out_error, "The radius " + mm_text(radius_mm) + " does not fit these edges; use a smaller one");
                 return nullptr;
             }
             result_shape = cur;
             result_names = std::move(cur_names);
         }
 
+        note_skipped_edges(out_error, num_edges, gone, refused, "radius");
         fix_volume_orientation(result_shape);
         return naming::make_handle(result_shape, std::move(result_names));
     } catch (const Standard_Failure& ex) {
@@ -508,6 +534,9 @@ extern "C" OcctShapeHandle* occt_chamfer_edges(
         const SubName feat = naming::feature_name(feature_id);
         const NameMap in_names = naming::names_of(shape);
         const naming::SubIds ids = naming::compute_ids(shape->shape, in_names);
+        const size_t gone = count_gone(ids, edges, num_edges);
+        if (gone == num_edges) { set_err(out_error, "None of its edges exist any more; edit the feature and pick them again"); return nullptr; }
+        size_t refused = 0;
         TopTools_IndexedDataMapOfShapeListOfShape edge_face_map;
         TopExp::MapShapesAndAncestors(shape->shape, TopAbs_EDGE, TopAbs_FACE, edge_face_map);
 
@@ -597,16 +626,19 @@ extern "C" OcctShapeHandle* occt_chamfer_edges(
                     cur = next_shape;
                     cur_names = std::move(next_names);
                     success_count++;
+                } else {
+                    refused++;
                 }
             }
             if (success_count == 0) {
-                set_err(out_error, "BRepFilletAPI_MakeChamfer failed on all edges.");
+                set_err(out_error, "The distance " + mm_text(dist1_mm) + " does not fit these edges; use a smaller one");
                 return nullptr;
             }
             result_shape = cur;
             result_names = std::move(cur_names);
         }
 
+        note_skipped_edges(out_error, num_edges, gone, refused, "distance");
         fix_volume_orientation(result_shape);
         return naming::make_handle(result_shape, std::move(result_names));
     } catch (const Standard_Failure& ex) {

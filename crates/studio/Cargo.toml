@@ -1,0 +1,55 @@
+[package]
+name = "inventia-studio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The Inventia user interface, shared by the desktop and the browser app"
+
+[dependencies]
+inventia-client-core = { path = "../client" }
+inventia-math.workspace = true
+inventia-render.workspace = true
+glam.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+log.workspace = true
+serde = { workspace = true }
+serde_json = { workspace = true }
+# `Instant` / `SystemTime` that also work in a browser (the std types on native).
+web-time = "1.1"
+# Logo rasterisation. Apache-2.0 OR MIT; no text / fonts / raster-image features.
+resvg = { version = "0.50", default-features = false }
+# Decodes hub profile pictures (128 px PNG) into egui textures. MIT OR Apache-2.0.
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+inventia-protocol.workspace = true
+egui-winit.workspace = true
+pollster.workspace = true
+rfd = { workspace = true }
+# Settings "Check for Updates": blocking HTTPS GET of the release version.json, run on a
+# worker thread. ureq 3.5.2 (+ ureq-proto 0.7.1, base64 0.23.1, utf8-zero 0.8.1): MIT OR
+# Apache-2.0; TLS through the workspace's rustls 0.23 (ring) + webpki-roots 1.
+ureq = { version = "3.5", default-features = false, features = ["rustls"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# Without `net` (rustls / ring / sockets): does not build for wasm32-unknown-unknown.
+inventia-protocol = { path = "../protocol", default-features = false }
+# Without the native clipboard (`arboard`); `platform` bridges the browser's clipboard events.
+egui-winit = { version = "0.31", default-features = false, features = ["links"] }
+wgpu = { workspace = true, features = ["webgpu", "webgl"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "Blob", "BlobPropertyBag", "Clipboard", "ClipboardEvent", "DataTransfer", "Document", "Element", "Event",
+    "EventTarget", "File", "FileList", "KeyboardEvent", "MouseEvent", "HtmlAnchorElement", "HtmlCanvasElement", "HtmlElement", "HtmlInputElement",
+    "Location", "Navigator", "Storage", "Url", "Window",
+] }
+
+[features]
+default = []
+profiler = []

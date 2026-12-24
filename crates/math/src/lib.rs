@@ -15,7 +15,7 @@ pub use assembly_solver::{
     AssemblyMateKind, AssemblyMateSpec, MateFrame, solve_assembly_mates, solve_assembly_mates_with_dragged,
 };
 pub use exact_wire::{ExactWireSeg2D, fit_exact_wire_loop};
-pub use expr_eval::{StudioVariable, eval_cad_expression, evaluate_variable_table};
+pub use expr_eval::{StudioVariable, eval_cad_expression, evaluate_variable_table, evaluate_variables_strict};
 pub use glam::{DMat4, DVec2, DVec3, Mat4, Vec2, Vec3, Vec4};
 pub use gpu_types::{GpuCameraUniform, GpuLineVertex, GpuMeshVertex, GpuPointSprite};
 pub use polygon2d::{

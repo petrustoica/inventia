@@ -257,6 +257,7 @@ pub fn start_hub_with_clock(config: HubConfig, tls: &TlsFiles, clock: Arc<dyn th
         refusing: Arc::new(AtomicUsize::new(0)),
         tls,
         throttle: throttle::AuthThrottle::new(clock),
+        recent_marks: Mutex::new(HashMap::new()),
         hash_gate: throttle::HashGate::new(throttle::HashGate::default_permits()),
     });
 
@@ -390,6 +391,8 @@ pub(crate) struct Hub {
     tls: TlsServer,
     /// Sign-in backoff and registration rate.
     pub throttle: throttle::AuthThrottle,
+    /// When an open document was last noted for an account's "Recent" list (`note_opened`).
+    recent_marks: Mutex<HashMap<(UserId, DocId), std::time::Instant>>,
     /// Bounds concurrent password hashes.
     pub hash_gate: throttle::HashGate,
 }
