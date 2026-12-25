@@ -418,7 +418,7 @@ fn draw_assembly_folder(
     let id = ui.make_persistent_id(("assembly_folder_node", folder.id));
     let state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, !folder.collapsed);
     let header = state.show_header(ui, |ui| {
-        crate::widgets::row_label(ui, false, format!("{badge} {}", folder.name), if live { 56.0 } else { 28.0 });
+        crate::widgets::row_label(ui, false, format!("{badge} {}", folder.name), if live { 84.0 } else { 28.0 });
         if live && ui.add_enabled(!ui_state.is_read_only(), egui::Button::new("[free]").small()).on_hover_text("Make its parts independent: each moves on its own and no longer follows the sub-assembly").clicked() {
             rpc.send(ClientRequest::DetachSubassembly { folder_id: folder.id });
         }
@@ -2171,6 +2171,28 @@ mod tests {
             assert!((w - first).abs() < 0.5, "panel width changed at frame {i}: {widths:?}");
         }
         assert!(first < 400.0, "panel grew to {first}");
+    }
+
+    /// Every button of a narrow tree with a subassembly can be reached.
+    #[test]
+    fn nothing_is_cut_off_beside_a_subassembly() {
+        let mut ui = ClientUiState::new("127.0.0.1:9099");
+        let rpc = RpcClientHandle::detached_for_test();
+        ui.snapshot.is_assembly = true;
+        let sub = Some(inventia_protocol::SubMember { group: 100, tab_id: 5, member: 1, translation_mm: [0.0; 3], rotation_deg: [0.0; 3] });
+        ui.snapshot.assembly_instances = vec![AssemblyInstance { sub, ..test_instance(1) }];
+        let name = "UAV-1200 Full assembly of everything <1>".into();
+        ui.snapshot.folders = vec![TreeFolder { id: 100, name, kind: "subassembly:5".into(), item_ids: vec![1], collapsed: true }];
+        let mut h = crate::test_ui::UiHarness::with_size(1280.0, 800.0);
+        h.settle(|ctx| {
+            egui::SidePanel::left("tree").exact_width(245.0).show(ctx, |ui_| {
+                crate::widgets::keep_width(ui_, |ui_| draw_assembly_tree_panel(ui_, &mut ui, &rpc));
+            });
+        });
+        let texts = h.texts_with_rects();
+        assert!(texts.iter().any(|t| t.0 == "[free]") && texts.iter().any(|t| t.0.starts_with("No assembly mates")));
+        let cut: Vec<_> = texts.iter().filter(|t| t.1.right() > 247.0).collect();
+        assert!(cut.is_empty(), "{cut:?}");
     }
 
     /// The panel is as wide as it was made, however long the names are.

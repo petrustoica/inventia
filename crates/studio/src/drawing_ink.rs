@@ -105,18 +105,19 @@ fn build(g: &DrawingViewGeometry, key: Key, (visible, hidden): (Stroke, Stroke))
         }
         thin(pts.into_iter().map(|p| pos2(p[0] as f32 * key.px_per_mm, -p[1] as f32 * key.px_per_mm)))
     };
-    for c in &g.visible {
-        let pts = points(c);
-        if pts.len() > 1 {
-            t.tessellate_shape(Shape::line(pts, visible), &mut mesh);
-        }
-    }
+    // Hidden lines first: where they meet, the visible ones are on top.
     for c in &g.hidden {
         let pts = points(c);
         if pts.len() > 1 {
             for s in Shape::dashed_line(&pts, hidden, 5.0, 3.0) {
                 t.tessellate_shape(s, &mut mesh);
             }
+        }
+    }
+    for c in &g.visible {
+        let pts = points(c);
+        if pts.len() > 1 {
+            t.tessellate_shape(Shape::line(pts, visible), &mut mesh);
         }
     }
     View { zoom: key.px_per_mm, key, mesh: Arc::new(mesh), at: pos2(0.0, 0.0), bounds: min[0].is_finite().then_some((min, max)) }
