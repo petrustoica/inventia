@@ -145,7 +145,8 @@ fn a_reopened_document_reuses_its_geometry() {
     let changed = engine.to_document_state();
     for state in [&closed, &changed] {
         let kernels = ServerEngine::from_document_state(&closed, None).take_kernels();
-        let mut again = ServerEngine::from_document_state_with(state, None, kernels);
+        let mut again = ServerEngine::outline(state, None, kernels);
+        again.build(1, &|_| {});
         let mut fresh = ServerEngine::from_document_state(state, None);
         let (a, f) = (snap(&mut again, ClientRequest::GetSnapshot), snap(&mut fresh, ClientRequest::GetSnapshot));
         let bodies = |s: &DocumentSnapshot| s.parts.iter().map(|p| (p.part_id, p.name.clone(), p.mesh.content_hash())).collect::<Vec<_>>();

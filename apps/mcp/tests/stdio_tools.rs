@@ -349,7 +349,7 @@ fn a_mounting_plate_is_modelled_from_an_empty_document() {
         .min_by(|a, b| a["area_mm2"].as_f64().unwrap().total_cmp(&b["area_mm2"].as_f64().unwrap())).unwrap()["index"].clone();
     let cut = |depth: f64, id: &Value| json!({ "feature": { "Extrude": { "id": id, "sketch_id": sk["feature_id"], "selected_regions": [hole], "depth_mm": depth, "mode": "Remove" } } });
     let wrong_way = ok(&mut mcp, "upsert_feature", cut(5.0, &json!(0)));
-    assert!(wrong_way["changes"]["warning"].is_string(), "cutting into the air is reported: {wrong_way}");
+    assert_eq!(wrong_way["changes"]["ok"], false, "cutting into the air is refused: {wrong_way}");
     let c = ok(&mut mcp, "upsert_feature", cut(-5.0, &wrong_way["feature_id"]));
     assert!(near(&c["changes"]["parts"][0]["volume_change_mm3"], -std::f64::consts::PI * 16.0 * 5.0), "{c}");
 
@@ -533,7 +533,7 @@ fn wrong_results_are_reported() {
     let top = part["faces"].as_array().unwrap().iter().find(|f| f["normal"] == json!([0.0, 0.0, 1.0])).unwrap()["face"].clone();
     let on_top = ok(&mut mcp, "add_sketch", json!({ "plane": top, "shapes": [{ "circle": { "center": [3, 3], "diameter": 2 } }] }));
     let cut = extrude(&mut mcp, &on_top, json!({ "depth_mm": 3, "mode": "Remove" }));
-    assert!(cut["changes"]["warning"].as_str().is_some_and(|w| w.contains("no part changed")), "{cut}");
+    assert!(cut["changes"]["error"].as_str().is_some_and(|e| e.contains("does not meet any part")), "{cut}");
     ok(&mut mcp, "delete_items", json!({ "feature_ids": [on_top["feature_id"]] }));
 
     // A chamfer whose edge disappears fails; it does not move to another edge.

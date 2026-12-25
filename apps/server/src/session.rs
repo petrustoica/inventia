@@ -5,16 +5,19 @@
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::time::Duration;
 
 use inventia_protocol::cloud::{
     CommitKind, DocId, DocumentState, ObjectHash, OpenTarget, Permissions, PresenceInfo, ReferenceUpdate,
 };
-use inventia_protocol::{BranchInfo, HistoryEntry, ServerResponse, StudioTabId};
+use inventia_protocol::{BranchInfo, CatalogPartEntry, HistoryEntry, ServerResponse, StudioTabId};
 use inventia_vault::{CommitMeta, DocRecord, VaultError, merge_states};
 use log::warn;
 
 use crate::node::Node;
-use crate::{CollabHub, ServerEngine, util};
+use crate::clients::{CollabHub, Opened, WorkKind};
+use crate::{ServerEngine, util};
 
 pub const HISTORY_IN_SNAPSHOT: usize = 200;
 
@@ -30,10 +33,44 @@ pub struct SessionKey {
     pub target: TargetKey,
 }
 
+/// An open document: the state behind a lock that is held while it is computed, and the part
+/// that never waits for that ([`CollabHub`]).
+pub struct Session {
+    pub hub: Arc<CollabHub>,
+    pub state: Mutex<DocSession>,
+}
+
+impl std::ops::Deref for Session {
+    type Target = Mutex<DocSession>;
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+
+impl Session {
+    pub fn new(s: DocSession) -> Self {
+        Self { hub: Arc::clone(&s.clients), state: Mutex::new(s) }
+    }
+
+    /// The state, unless something is computed for longer than `patience`.
+    pub fn free(&self, patience: Duration) -> Option<MutexGuard<'_, DocSession>> {
+        loop {
+            match self.state.try_lock() {
+                Ok(s) => return Some(s),
+                Err(TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+                Err(TryLockError::WouldBlock) if self.hub.busy_for(patience) => return None,
+                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(2)),
+            }
+        }
+    }
+}
+
 pub struct DocSession {
     pub key: SessionKey,
     pub engine: ServerEngine,
-    pub clients: CollabHub,
+    pub clients: Arc<CollabHub>,
+    /// The geometry is incomplete (building it was stopped).
+    pub unfinished: bool,
     /// Commit the engine state corresponds to (branch head for branch sessions).
     pub head: Option<ObjectHash>,
     pub record: DocRecord,
@@ -50,8 +87,8 @@ pub struct DocSession {
 }
 
 impl DocSession {
-    /// Resolve the target, load the state from the vault and build the engine (heavy: rebuilds
-    /// all tabs). Must be called WITHOUT the registry lock held.
+    /// Resolve the target and load the state from the vault. Nothing is computed yet
+    /// ([`Self::build`]).
     pub fn open(node: &Node, doc_id: &str, target: &OpenTarget, origin_branch: Option<String>) -> Result<Self, String> {
         let vault = &node.vault;
         let record = vault
@@ -82,7 +119,7 @@ impl DocSession {
             OpenTarget::Commit(h) => (TargetKey::Commit(h.clone()), h.clone()),
         };
         let state = vault.state_at(&head).map_err(|e| format!("Cannot load document state: {e}"))?;
-        let mut engine = ServerEngine::from_document_state_with(&state, Some(node.resolver.clone()), node.take_warm(doc_id));
+        let mut engine = ServerEngine::outline(&state, Some(node.resolver.clone()), node.take_warm(doc_id));
         if let TargetKey::Commit(_) = &key_target
             && let Ok(ci) = vault.read_commit(&head)
             && ci.commit.active_tab_id != 0
@@ -102,7 +139,8 @@ impl DocSession {
         let mut s = Self {
             key: SessionKey { doc_id: doc_id.to_string(), target: key_target },
             engine,
-            clients: CollabHub::new(),
+            clients: Arc::new(CollabHub::new()),
+            unfinished: true,
             head: Some(head),
             record,
             perms,
@@ -115,9 +153,75 @@ impl DocSession {
         };
         s.update_read_only();
         s.refresh_vc(node);
+        s.publish_opened();
         // Simulation workers wake the node event thread, which polls and broadcasts.
         s.engine.sim_notify = Some(node.simulation_notifier(s.key.clone()));
+        s.clients.set_default_tab(s.engine.active_tab_default);
+        for id in s.engine.tabs.iter().map(|t| t.id).collect::<Vec<_>>() {
+            s.clients.snapshot(&s.engine, id);
+        }
         Ok(s)
+    }
+
+    /// Computes the geometry of every tab, showing each as soon as it is done.
+    pub fn build(&mut self, first: StudioTabId) {
+        let hub = Arc::clone(&self.clients);
+        let assemblies: Vec<StudioTabId> = self.engine.tabs.iter().filter(|t| t.is_assembly).map(|t| t.id).collect();
+        self.engine.build(first, &|tab| {
+            hub.amend(tab.id, |s| {
+                s.features.clone_from(&tab.features);
+                s.parts.clone_from(&tab.parts);
+                s.scene.bounds = tab.scene.bounds;
+                s.last_error.clone_from(&tab.last_error);
+                s.metrics = tab.metrics.clone();
+            });
+            for a in &assemblies {
+                hub.amend(*a, |s| {
+                    let used: std::collections::HashSet<_> = s.assembly_instances.iter().map(|i| (i.source_tab_id, i.source_part_id)).collect();
+                    let parts = tab.parts.iter().filter(|p| used.contains(&(tab.id, p.part_id)));
+                    s.part_catalog.extend(parts.map(|p| CatalogPartEntry { tab_id: tab.id, tab_name: tab.name.clone(), part: p.clone(), instance_id: None }));
+                });
+            }
+        });
+        // A drawing is projected now, where it can be watched and stopped.
+        if !inventia_kernel::work::is_cancelled() {
+            self.clients.snapshot(&self.engine, first);
+        }
+        self.unfinished = inventia_kernel::work::is_cancelled();
+    }
+
+    /// Runs `f`, which may compute for long: others see that, and may stop it.
+    pub fn compute<T>(&mut self, kind: WorkKind, what: &str, client_id: u64, f: impl FnOnce(&mut Self) -> T) -> T {
+        let hub = Arc::clone(&self.clients);
+        let _busy = Busy(&hub);
+        let work = hub.begin(kind, what, client_id);
+        let out = work.run(|| f(self));
+        self.unfinished |= work.is_cancelled();
+        hub.finish(&self.engine);
+        out
+    }
+
+    /// Back to the last commit, after an edit was stopped half-way. `undo_steps`: how many each
+    /// tab had before.
+    pub fn drop_uncommitted(&mut self, node: &Node, undo_steps: &[(StudioTabId, usize)]) -> Result<(), String> {
+        let head = self.head.clone().ok_or("nothing was saved yet")?;
+        let state = node.vault.state_at(&head).map_err(|e| e.to_string())?;
+        let active = self.engine.active_tab_default;
+        let mut steps: HashMap<StudioTabId, _> =
+            self.engine.tabs.iter_mut().map(|t| (t.id, (std::mem::take(&mut t.undo_stack), std::mem::take(&mut t.redo_stack)))).collect();
+        self.engine.load_document_state(&state);
+        if self.engine.tabs.iter().any(|t| t.id == active) {
+            self.engine.active_tab_default = active;
+        }
+        for t in &mut self.engine.tabs {
+            if let Some((undo, redo)) = steps.remove(&t.id) {
+                (t.undo_stack, t.redo_stack) = (undo, redo);
+                if let Some((_, n)) = undo_steps.iter().find(|(id, _)| *id == t.id) {
+                    t.undo_stack.truncate(*n);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn branch(&self) -> Option<&str> {
@@ -146,6 +250,19 @@ impl DocSession {
         self.perms = node.permissions_of(&rec);
         self.record = rec;
         self.update_read_only();
+        self.publish_opened();
+    }
+
+    fn publish_opened(&self) {
+        if let Some(info) = self.engine.document.clone() {
+            self.clients.set_opened(Opened {
+                info,
+                target: self.target.clone(),
+                read_only: self.read_only_reason.is_some(),
+                branch: self.branch().unwrap_or(&self.origin_branch).to_string(),
+                record: self.record.clone(),
+            });
+        }
     }
 
     /// Commit the engine state onto the session branch. Returns `true` when the engine was
@@ -324,8 +441,7 @@ impl DocSession {
     }
 
     pub fn snapshot_for(&self, tab_id: StudioTabId) -> ServerResponse {
-        let snap = self.engine.snapshot_for_tab(tab_id, self.clients.client_count());
-        ServerResponse::Snapshot(Box::new(snap))
+        ServerResponse::Snapshot(Box::new(self.clients.snapshot(&self.engine, tab_id)))
     }
 
     pub fn broadcast_snapshot_all(&self) {
@@ -356,6 +472,15 @@ impl DocSession {
         let mut v: Vec<PresenceInfo> = self.presence.values().map(|(p, _)| p.clone()).collect();
         v.sort_by(|a, b| a.session_id.cmp(&b.session_id));
         v
+    }
+}
+
+/// Clears the "computing" state also when the computation panicked.
+pub struct Busy<'a>(pub &'a CollabHub);
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.give_up();
     }
 }
 

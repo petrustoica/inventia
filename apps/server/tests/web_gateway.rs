@@ -141,7 +141,7 @@ impl Tab {
     fn cloud(&mut self, req: CloudRequest) -> CloudResponse {
         self.send(&ClientRequest::Cloud(req));
         match self.recv_until("a cloud reply", |r| {
-            matches!(r, ServerResponse::Cloud(c) if !matches!(c, CloudResponse::Presence(_) | CloudResponse::SyncStatus { .. }))
+            matches!(r, ServerResponse::Cloud(c) if !matches!(c, CloudResponse::Presence(_) | CloudResponse::SyncStatus { .. } | CloudResponse::DocumentChanged(_)))
                 || matches!(r, ServerResponse::Error { .. })
         }) {
             ServerResponse::Cloud(c) => c,
@@ -333,7 +333,10 @@ fn browser_tabs_sign_in_with_the_hub_and_get_independent_sessions() {
         principal: Principal::User { user_id: viewer.user_id.clone(), email: viewer.email.clone() },
         permissions: Permissions::VIEW,
     };
-    assert!(matches!(tab1.cloud(share), CloudResponse::Shares { .. }));
+    match tab1.cloud(share) {
+        CloudResponse::Shares { .. } => {}
+        other => panic!("{other:?}"),
+    }
     let mut tab3 = Tab::open(&gw, Some(ORIGIN)).unwrap();
     match tab3.call(ClientRequest::GatewayAuth(GatewayAuth::Password { email: viewer.email.clone(), password: PASSWORD.into() })) {
         ServerResponse::GatewaySignedIn { user, .. } => assert_eq!(user.user_id, viewer.user_id),

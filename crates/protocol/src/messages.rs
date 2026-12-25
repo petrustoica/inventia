@@ -14,7 +14,7 @@ pub const DEFAULT_SERVER_ADDR: &str = "127.0.0.1:7878";
 /// Version of the client <-> node wire contract (`ClientRequest` / `ServerResponse`). Sent in
 /// `ServerResponse::Pong`; a client must refuse a node with a different value (bincode enums
 /// are positional: a mismatched build silently mis-decodes). Bump on ANY wire change.
-pub const WIRE_PROTOCOL_VERSION: u32 = 23;
+pub const WIRE_PROTOCOL_VERSION: u32 = 24;
 /// Largest frame payload any reader accepts (1 GiB). Checked on write and on read.
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024 * 1024;
 /// Largest frame payload accepted from a peer that has not authenticated yet (hub connections
@@ -442,6 +442,9 @@ pub enum ClientRequest {
     /// Signs a web gateway connection in with a hub account (see `crate::gateway`). Refused
     /// by nodes; answered by `ServerResponse::GatewaySignedIn` or `Error`.
     GatewayAuth(crate::gateway::GatewayAuth),
+    /// Stop what the open document is computing now. Taken at once, also while an earlier
+    /// request of the same client is computed; a stopped edit changes nothing.
+    CancelWork,
 }
 
 /// Display state of one part in `ServerResponse::PartAppearanceUpdated`.
@@ -456,6 +459,24 @@ pub struct PartAppearance {
 
 /// `(instance_id, translation_mm, rotation_deg)` of one assembly instance.
 pub type InstancePose = (u64, [f64; 3], [f64; 3]);
+
+/// How far a long computation on the open document is.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WorkProgress {
+    /// The request, or opening the document.
+    pub what: String,
+    /// Who asked for it (0 = nobody in particular).
+    pub client_id: u64,
+    pub by: Option<String>,
+    /// The feature computed now.
+    pub step: String,
+    pub done: u32,
+    /// 0 = not known.
+    pub total: u32,
+    pub seconds: f32,
+    /// Somebody pressed Cancel.
+    pub stopping: bool,
+}
 
 /// Two bodies of an [`ClientRequest::InspectBodies`] answer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -552,6 +573,9 @@ pub enum ServerResponse {
         token: String,
         user: crate::cloud::UserInfo,
     },
+    /// Sent to every client of a document while a long computation runs on it, and `None` once
+    /// it ended.
+    Progress(Option<WorkProgress>),
 }
 
 pub type WireError = ProtocolError;

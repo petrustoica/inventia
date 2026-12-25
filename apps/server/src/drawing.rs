@@ -10,7 +10,8 @@ use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::Arc;
 
-use inventia_kernel::drawing::{PlacedView, ProjectedView, ViewCurve, export_sheet_dxf, export_sheet_pdf, project_shapes};
+use inventia_kernel::drawing::{EXACT_FACES, PlacedView, ProjectedView, ViewCurve, export_sheet_dxf, export_sheet_pdf, project_bodies, ViewBody};
+use inventia_kernel::mesh_view::PlacedMesh;
 use inventia_math::assembly_solver::{MateAnchor, MateAnchorKind};
 use inventia_math::{DVec2, DVec3, DimensionKind, SketchConstraint, SketchCurve};
 use inventia_protocol::mate_anchor::{carry_edge_anchor, edge_point_anchors, find_edge_anchor};
@@ -506,7 +507,7 @@ fn view_snaps(engine: &ServerEngine, view: &DrawingView) -> Vec<DrawingSnap> {
 
 /// One evaluated view: the kernel projection (kept for export) and its wire form.
 pub(crate) struct EvaluatedView {
-    projection: Option<ProjectedView>,
+    projection: Option<Arc<ProjectedView>>,
     pub(crate) geometry: DrawingViewGeometry,
 }
 
@@ -770,7 +771,8 @@ impl ServerEngine {
     /// Cache key of a view: its definition and the geometry revisions of everything it shows.
     fn drawing_view_key(&self, view: &DrawingView) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        format!("{view:?}").hash(&mut h);
+        // Not its name, scale or place: those move the picture, they do not change it.
+        format!("{:?} {:?}", view.source, view.direction).hash(&mut h);
         if let Some(t) = self.tabs.iter().find(|t| t.id == view.source.tab_id()) {
             t.geometry_rev.hash(&mut h);
             if t.is_assembly {
@@ -810,31 +812,36 @@ impl ServerEngine {
                 let Some(part) = tab.parts.iter().find(|p| p.part_id == part_id) else {
                     return fail(geometry, format!("Part #{part_id} no longer exists in \"{}\"", tab.name));
                 };
-                if !tab.kernel.cached_bodies.iter().any(|b| b.0 == part_id) {
-                    return fail(geometry, format!("Part \"{}\" has no exact geometry to project", part.name));
-                }
                 let bounds = part.mesh.bounds.map(|b| (b.min.as_dvec3(), b.max.as_dvec3()));
                 geometry.dimensions = view_dimensions(tab, bounds, view.direction);
-                tab.kernel.project_parts(&[part_id], view.direction)
+                let shape = tab.kernel.cached_bodies.iter().find(|b| b.0 == part_id).map(|b| b.3.clone());
+                let mesh = PlacedMesh { mesh: &part.mesh, rotation: glam::DQuat::IDENTITY, translation: DVec3::ZERO };
+                project_bodies(&[ViewBody { mesh, shape }], view.direction)
             }
             DrawingViewSource::Assembly { tab_id } => {
                 let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id && t.is_assembly) else {
                     return fail(geometry, format!("Assembly #{tab_id} no longer exists"));
                 };
-                let mut shapes = Vec::new();
-                let mut skipped = 0usize;
-                for inst in tab.assembly_instances.iter().filter(|i| i.visible) {
-                    match self.placed_shape(inst) {
-                        Some(s) => shapes.push(s),
-                        None => skipped += 1,
-                    }
+                let visible: Vec<(&AssemblyInstance, Arc<Vec<PartBody>>)> = tab
+                    .assembly_instances
+                    .iter()
+                    .filter(|i| i.visible)
+                    .map(|i| (i, self.evaluate_source_parts_cached(i.external_doc_path.as_deref(), i.source_tab_id, &i.config_overrides)))
+                    .collect();
+                let found: Vec<(&AssemblyInstance, &PartBody)> =
+                    visible.iter().filter_map(|(i, parts)| parts.iter().find(|p| p.part_id == i.source_part_id).map(|p| (*i, p))).collect();
+                if found.len() < visible.len() {
+                    geometry.error = Some(format!("{} instance(s) not shown: their part is missing", visible.len() - found.len()));
                 }
-                if skipped > 0 {
-                    geometry.error =
-                        Some(format!("{skipped} instance(s) not shown (linked, configured or derived parts are not projected yet)"));
-                }
-                let refs: Vec<&inventia_kernel::occt_ffi::OcctShape> = shapes.iter().collect();
-                project_shapes(&refs, view.direction)
+                let exact = found.iter().map(|(_, p)| p.mesh.faces.len()).sum::<usize>() <= EXACT_FACES;
+                let bodies: Vec<ViewBody> = found
+                    .iter()
+                    .map(|(i, p)| {
+                        let (_, rotation, translation) = instance_placement(i).to_scale_rotation_translation();
+                        ViewBody { mesh: PlacedMesh { mesh: &p.mesh, rotation, translation }, shape: if exact { self.placed_shape(i) } else { None } }
+                    })
+                    .collect();
+                project_bodies(&bodies, view.direction)
             }
         };
         match projected {
@@ -842,7 +849,7 @@ impl ServerEngine {
                 geometry.visible = p.visible.iter().map(curve_to_wire).collect();
                 geometry.hidden = p.hidden.iter().map(curve_to_wire).collect();
                 geometry.snaps = view_snaps(self, view);
-                EvaluatedView { projection: Some(p), geometry }
+                EvaluatedView { projection: Some(Arc::new(p)), geometry }
             }
             Err(e) => fail(geometry, format!("Projection failed: {e}")),
         }
@@ -851,17 +858,30 @@ impl ServerEngine {
     /// Evaluated views of Drawing tab `tab`, in `views` order (cached until the view or its
     /// source geometry changes).
     pub(crate) fn drawing_views(&self, tab: &StudioTab) -> Vec<Arc<EvaluatedView>> {
-        let Some(def) = &tab.drawing else { return Vec::new() };
+        let Some(def) = tab.drawing.as_ref().filter(|_| !self.outline_only) else { return Vec::new() };
         let lock = || self.drawing_cache.lock().unwrap_or_else(|p| p.into_inner());
+        let same = |key: u64| lock().values().find(|(k, _)| *k == key).map(|(_, v)| v.clone());
         let mut out = Vec::with_capacity(def.views.len());
         for view in &def.views {
             let key = self.drawing_view_key(view);
             let hit = lock().get(&view.id).filter(|(k, _)| *k == key).map(|(_, v)| v.clone());
             let ev = match hit {
                 Some(v) => v,
-                None => {
-                    let v = Arc::new(self.evaluate_drawing_view(view));
+                // Another view of the same.
+                None if let Some(v) = same(key) => {
+                    let geometry = DrawingViewGeometry { view_id: view.id, ..v.geometry.clone() };
+                    let v = Arc::new(EvaluatedView { projection: v.projection.clone(), geometry });
                     lock().insert(view.id, (key, v.clone()));
+                    v
+                }
+                None => {
+                    inventia_kernel::work::report(&format!("Drawing view \"{}\"", view.name));
+                    let t0 = std::time::Instant::now();
+                    let v = Arc::new(self.evaluate_drawing_view(view));
+                    log::info!("Drawing view {} projected in {} ms ({} curves)", view.id, t0.elapsed().as_millis(), v.geometry.visible.len() + v.geometry.hidden.len());
+                    if !inventia_kernel::work::is_cancelled() {
+                        lock().insert(view.id, (key, v.clone()));
+                    }
                     v
                 }
             };
@@ -883,7 +903,7 @@ impl ServerEngine {
         let mut placed = Vec::new();
         for (view, ev) in def.views.iter().zip(self.drawing_views(tab)) {
             let Some(p) = &ev.projection else { continue };
-            let mut projection = p.clone();
+            let mut projection = ProjectedView::clone(p);
             projection.visible.extend(ev.geometry.dimensions.iter().flat_map(dimension_lines));
             placed.push(PlacedView::new(view, projection).with_dimensions(&ev.geometry.dimensions));
         }

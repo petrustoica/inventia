@@ -55,6 +55,7 @@ typedef struct OcctMeshBufferC {
 
     uint32_t* edge_ids;         // num_edges (local_edge_index)
     uint64_t* edge_makers;      // 2 * num_edges (features of the adjacent faces, 0 = none)
+    uint8_t* edge_smooth;       // num_edges (1 = its two faces go on into each other)
     uint32_t* edge_offsets;     // num_edges + 1 (offsets into edge_points_xyz / 3)
     float* edge_points_xyz;     // 3 * total_edge_points
     size_t num_edges;
@@ -133,10 +134,19 @@ OcctShapeHandle* occt_revolve_planar_loops(
     char** out_error
 );
 
+double occt_volume(const OcctShapeHandle* h);
+void occt_watch_cancel(const uint8_t* flag);
+double occt_known_volume(const OcctShapeHandle* h);
+OcctShapeHandle* occt_empty_shape(void);
+int occt_shape_to_bytes(const OcctShapeHandle* h, uint8_t** data, size_t* len);
+void occt_free_bytes(uint8_t* data);
+OcctShapeHandle* occt_shape_from_bytes(const uint8_t* data, size_t len);
+
 OcctShapeHandle* occt_combine_shapes(
     const OcctShapeHandle* base,
-    const OcctShapeHandle* tool,
-    int op_mode, // 0 = Compound, 1 = Fuse, 2 = Cut, 3 = Intersect
+    const OcctShapeHandle* const* tools, // all applied in one operation
+    size_t tool_count,
+    int op_mode, // 0 = Compound, 1 = Fuse, 2 = Cut, 3 = Intersect with the union of the tools
     char** out_error
 );
 
@@ -153,10 +163,14 @@ void occt_free_shape_array(OcctShapeHandle** arr, size_t count);
 /// out = distance, point on a (3), point on b (3). Returns 1 on success.
 int occt_shape_distance(const OcctShapeHandle* a, const OcctShapeHandle* b, double out[7], char** out_error);
 
-int occt_shapes_intersect_or_touch(
+int occt_shapes_touch(
     const OcctShapeHandle* a,
-    const OcctShapeHandle* b
+    const OcctShapeHandle* b,
+    int exact // 0 = only whether their faces are near each other (quick)
 );
+
+/// out[i] = 1 when others[i] touches or crosses `a`. Returns 0 when that could not be found out.
+int occt_touching(const OcctShapeHandle* a, const OcctShapeHandle* const* others, size_t count, uint8_t* out);
 
 OcctShapeHandle* occt_fillet_edges(
     const OcctShapeHandle* shape,

@@ -73,8 +73,32 @@ fn copy_dlls_if_differ(src_dir: &Path, dst_dir: &Path) {
     }
 }
 
+/// Hash of everything that decides what the engine computes: its sources and those of the crates
+/// it computes with. Results kept on disk are only used by the engine that made them.
+fn engine_hash() -> String {
+    let mut files = Vec::new();
+    let mut dirs = vec![PathBuf::from("csrc"), PathBuf::from("src"), PathBuf::from("../math/src")];
+    for d in &dirs {
+        println!("cargo:rerun-if-changed={}", d.display());
+    }
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() { dirs.push(p) } else { files.push(p) }
+        }
+    }
+    files.sort();
+    let mut h = blake3::Hasher::new();
+    for f in files {
+        h.update(&std::fs::read(&f).unwrap_or_default());
+    }
+    h.update(env::var("TARGET").unwrap_or_default().as_bytes());
+    h.finalize().to_hex()[..32].to_string()
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rustc-env=INVENTIA_ENGINE_HASH={}", engine_hash());
     println!("cargo:rerun-if-changed=csrc/occt_common.h");
     println!("cargo:rerun-if-changed=csrc/occt_c_api.h");
     println!("cargo:rerun-if-changed=csrc/occt_naming.h");

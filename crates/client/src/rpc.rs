@@ -72,6 +72,10 @@ struct SharedQueue {
     sign_out: AtomicBool,
     /// Heavy requests (rebuilds, imports, exports) sent and not answered yet.
     in_flight: AtomicUsize,
+    /// The connection broke and is not back yet.
+    link_down: AtomicBool,
+    /// Changes the user made that never reached the node because the connection broke.
+    lost_changes: AtomicUsize,
     /// Preview requests sent on the current connection and not answered yet (at most one).
     in_flight_previews: AtomicUsize,
 }
@@ -88,6 +92,8 @@ impl SharedQueue {
             gateway_auth: Mutex::new(None),
             sign_out: AtomicBool::new(false),
             in_flight: AtomicUsize::new(0),
+            link_down: AtomicBool::new(false),
+            lost_changes: AtomicUsize::new(0),
             in_flight_previews: AtomicUsize::new(0),
         }
     }
@@ -188,6 +194,12 @@ impl RpcClientHandle {
             return;
         }
         let mut inbox = self.shared.inbox.lock().unwrap();
+        // The document is opened again once the connection is back; what was meant for the old
+        // one would arrive before that.
+        if self.shared.link_down.load(Ordering::SeqCst) && needs_open_document(&req) {
+            self.shared.lost_changes.fetch_add(usize::from(is_mutating_request(&req)), Ordering::SeqCst);
+            return;
+        }
         match req {
             ClientRequest::SetPreviewFeature { feature } => {
                 inbox.latest_preview = Some(feature);
@@ -200,6 +212,11 @@ impl RpcClientHandle {
             }
         }
         self.shared.cvar.notify_one();
+    }
+
+    /// How many changes were lost with the connection since the last call.
+    pub fn take_lost_changes(&self) -> usize {
+        self.shared.lost_changes.swap(0, Ordering::SeqCst)
     }
 
     pub fn set_preview(&self, feature: Option<FeatureNode>) {
@@ -295,6 +312,7 @@ impl TransportLink {
             store.on_reconnect();
         }
         self.shared.in_flight_previews.store(0, Ordering::SeqCst);
+        self.shared.link_down.store(false, Ordering::SeqCst);
         self.emit(NetEvent::Connected { addr: addr.to_string() });
         self.shared.cvar.notify_one();
     }
@@ -303,6 +321,16 @@ impl TransportLink {
     pub fn on_link_lost(&self, reason: String) {
         self.shared.in_flight_previews.store(0, Ordering::SeqCst);
         self.shared.in_flight.store(0, Ordering::SeqCst);
+        {
+            let mut inbox = self.shared.inbox.lock().unwrap();
+            self.shared.link_down.store(true, Ordering::SeqCst);
+            inbox.latest_preview = None;
+            inbox.ordered_cmds.retain(|r| {
+                let lost = needs_open_document(r);
+                self.shared.lost_changes.fetch_add(usize::from(lost && is_mutating_request(r)), Ordering::SeqCst);
+                !lost
+            });
+        }
         self.emit(NetEvent::Disconnected { reason });
         self.shared.cvar.notify_all();
     }
@@ -413,7 +441,13 @@ pub fn is_mutating_request(req: &ClientRequest) -> bool {
             | ClientRequest::Cloud(_)
             | ClientRequest::Sync(_)
             | ClientRequest::RequestMeshes { .. }
+            | ClientRequest::CancelWork
     )
+}
+
+/// Means something only to the document that is open on this connection.
+fn needs_open_document(req: &ClientRequest) -> bool {
+    !matches!(req, ClientRequest::Ping | ClientRequest::Cloud(_) | ClientRequest::Sync(_) | ClientRequest::GatewayAuth(_))
 }
 
 fn is_document_mutation(req: &ClientRequest) -> bool {

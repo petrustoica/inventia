@@ -16,6 +16,7 @@ use inventia_math::{DVec2, DVec3};
 use inventia_protocol::{DrawingAnnotationGeometry, DrawingDimension, DrawingSheet, DrawingView, DrawingViewDirection};
 
 use crate::KernelError;
+use crate::mesh_view::{PlacedMesh, project_meshes};
 use crate::occt_ffi::{OcctShape, project_hlr};
 
 /// Chordal deflection (model mm) of projected curves that are neither lines nor face-on circles.
@@ -64,6 +65,42 @@ impl ViewCurve {
                 Self::Arc { center: m(*center), radius: radius * scale, start_rad: *start_rad, end_rad: *end_rad }
             }
             Self::Polyline(pts) => Self::Polyline(pts.iter().map(|p| m(*p)).collect()),
+        }
+    }
+
+    /// Points along the curve, close enough to find it again.
+    fn points(&self) -> Vec<DVec2> {
+        let round = |center: DVec2, radius: f64, from: f64, to: f64| {
+            let n = (((to - from).abs() / 0.1) as usize).max(4);
+            (0..=n).map(|i| center + DVec2::from_angle(from + (to - from) * i as f64 / n as f64) * radius).collect()
+        };
+        match self {
+            Self::Line { a, b } => vec![*a, *b],
+            Self::Circle { center, radius } => round(*center, *radius, 0.0, TAU),
+            Self::Arc { center, radius, start_rad, end_rad } => round(*center, *radius, *start_rad, *end_rad),
+            Self::Polyline(pts) => pts.clone(),
+        }
+    }
+
+    /// The same for curves drawn at the same place (to 0.01 mm).
+    pub(crate) fn place_key(&self) -> [i64; 6] {
+        let q = |v: f64| (v * 100.0).round() as i64;
+        let ends = |kind, a: DVec2, b: DVec2, r: f64| {
+            let (a, b) = ([q(a.x), q(a.y)], [q(b.x), q(b.y)]);
+            let (a, b) = if a <= b { (a, b) } else { (b, a) };
+            [kind, a[0], a[1], b[0], b[1], q(r)]
+        };
+        match self {
+            Self::Line { a, b } => ends(0, *a, *b, 0.0),
+            Self::Circle { center, radius } => ends(1, *center, *center, *radius),
+            Self::Arc { center, radius, start_rad, end_rad } => {
+                let at = |t: f64| *center + DVec2::from_angle(t) * *radius;
+                ends(2, at(*start_rad), at(*end_rad), if end_rad - start_rad > std::f64::consts::PI { -*radius } else { *radius })
+            }
+            Self::Polyline(pts) => {
+                let (first, last) = (pts.first().copied().unwrap_or_default(), pts.last().copied().unwrap_or_default());
+                ends(3, first, last, pts.windows(2).map(|w| (w[1] - w[0]).length()).sum())
+            }
         }
     }
 
@@ -162,6 +199,78 @@ fn covers(outer: &ViewCurve, inner: &ViewCurve) -> bool {
 pub fn project_shapes(shapes: &[&OcctShape], direction: DrawingViewDirection) -> Result<ProjectedView, KernelError> {
     let (toward, up) = direction.view_axes();
     project_shapes_along(shapes, DVec3::from_array(toward), DVec3::from_array(up))
+}
+
+/// A body of a drawing view: its mesh where it stands, and its exact shape (placed the same) if
+/// there is one.
+pub struct ViewBody<'a> {
+    pub mesh: PlacedMesh<'a>,
+    pub shape: Option<OcctShape>,
+}
+
+/// Up to this many faces the exact projection is quick.
+pub const EXACT_FACES: usize = 150;
+/// Part of the visible lines the exact projection may lack before it is not believed.
+const MAY_LACK: f64 = 0.005;
+
+/// Projects `bodies` for a standard view: exactly when they are few and simple, from their
+/// meshes otherwise, or when the exact projection fails or loses lines.
+pub fn project_bodies(bodies: &[ViewBody], direction: DrawingViewDirection) -> Result<ProjectedView, KernelError> {
+    let (toward, up) = direction.view_axes();
+    let (toward, up) = (DVec3::from_array(toward), DVec3::from_array(up));
+    let meshes: Vec<&PlacedMesh> = bodies.iter().map(|b| &b.mesh).collect();
+    let from_meshes = project_meshes(&meshes, toward, up);
+    let shapes: Option<Vec<&OcctShape>> = bodies.iter().map(|b| b.shape.as_ref()).collect();
+    let faces: usize = bodies.iter().map(|b| b.mesh.mesh.faces.len()).sum();
+    let Some(shapes) = shapes.filter(|_| faces <= EXACT_FACES) else { return from_meshes };
+    let from_meshes = match from_meshes {
+        Err(KernelError::Cancelled) => return Err(KernelError::Cancelled),
+        r => r.ok(),
+    };
+    match (project_shapes_along(&shapes, toward, up), from_meshes) {
+        (Ok(exact), Some(m)) if lacks(&exact, &m) > MAY_LACK => {
+            log::info!("The exact projection of a view lost {:.1} % of its lines; drawn from the mesh", 100.0 * lacks(&exact, &m));
+            Ok(m)
+        }
+        (Ok(exact), _) => Ok(exact),
+        (Err(_), Some(m)) => Ok(m),
+        (Err(e), None) => Err(e),
+    }
+}
+
+/// Which part of the visible lines of `all` (by length) is nowhere near a line of `view`.
+fn lacks(view: &ProjectedView, all: &ProjectedView) -> f64 {
+    let drawn: Vec<(DVec2, DVec2, Vec<DVec2>)> = view
+        .visible
+        .iter()
+        .chain(&view.hidden)
+        .map(|c| {
+            let (lo, hi) = c.bounds();
+            (lo, hi, c.points())
+        })
+        .collect();
+    let near = |p: DVec2| {
+        const TOL: f64 = 0.5;
+        drawn.iter().any(|(lo, hi, pts)| {
+            p.cmpge(*lo - TOL).all()
+                && p.cmple(*hi + TOL).all()
+                && pts.windows(2).any(|w| {
+                    let d = w[1] - w[0];
+                    let t = ((p - w[0]).dot(d) / d.length_squared().max(1e-12)).clamp(0.0, 1.0);
+                    (w[0] + d * t - p).length() <= TOL
+                })
+        })
+    };
+    let (mut total, mut lost) = (0.0, 0.0);
+    for c in &all.visible {
+        for w in c.points().windows(2) {
+            let length = (w[1] - w[0]).length();
+            total += length;
+            let far = [0.1, 0.3, 0.5, 0.7, 0.9].iter().filter(|t| !near(w[0].lerp(w[1], **t))).count();
+            lost += length * far as f64 / 5.0;
+        }
+    }
+    if total > 0.0 { lost / total } else { 0.0 }
 }
 
 /// Projects `shapes` looking along `-toward_viewer` with `up` as the view's `+y` (both unit,

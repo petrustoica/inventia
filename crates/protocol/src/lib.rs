@@ -40,7 +40,7 @@ pub use modelling::{
 };
 pub use messages::{
     BodyPair, ClientRequest, DEFAULT_SERVER_ADDR, InstancePose, MAX_FRAME_BYTES, PartAppearance, PRE_AUTH_MAX_FRAME_BYTES, ProtocolError, ServerResponse,
-    WIRE_PROTOCOL_VERSION, WireError, decode_message, encode_message, read_frame, read_frame_limited, write_frame,
+    WIRE_PROTOCOL_VERSION, WireError, WorkProgress, decode_message, encode_message, read_frame, read_frame_limited, write_frame,
 };
 pub use inventia_math::{
     DimensionKind, ExactWireSeg2D, RebuildMetrics, SketchConstraint, SketchCurve, SketchRegion,

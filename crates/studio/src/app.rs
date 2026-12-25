@@ -190,6 +190,11 @@ impl StudioApp {
                     self.ui_state.status_banner = format!("Connected to {addr}");
                     // The node's vault is authoritative: never re-upload a local copy here.
                     self.ui_state.cloud.on_connected(&self.rpc);
+                    let lost = self.rpc.take_lost_changes();
+                    if lost > 0 {
+                        let text = format!("The connection was lost before {lost} of your changes got through; check them");
+                        self.ui_state.cloud.toast(crate::collab::state::ToastKind::Error, text);
+                    }
                 }
                 NetEvent::SignInRequired { addr, error } => {
                     self.ui_state.connected = false;
@@ -201,6 +206,7 @@ impl StudioApp {
                 }
                 NetEvent::Disconnected { reason } => {
                     self.ui_state.connected = false;
+                    self.ui_state.work = None;
                     self.ui_state.cloud.node_link_error = Some(reason.clone());
                     self.ui_state.status_banner = reason;
                     self.ui_state.cloud.on_disconnected();
@@ -297,6 +303,7 @@ impl StudioApp {
                         ServerResponse::Sync(_) => {}
                         // Web gateway only (the desktop talks to a node directly).
                         ServerResponse::GatewaySignedIn { .. } => {}
+                        ServerResponse::Progress(p) => self.ui_state.work = p,
                         // Asked for by agent tools only.
                         ServerResponse::BodiesInspected { .. } => {}
                         ServerResponse::ReplicateReport { created_instance_ids, skipped, skipped_edges } => {
@@ -410,6 +417,7 @@ impl StudioApp {
                 CloudEffect::EnterWorkspace { name, doc_changed } => {
                     if doc_changed {
                         assembly_drag::cancel_drag(&mut self.ui_state, &self.rpc);
+                        self.ui_state.work = None;
                         self.ui_state.clear_all_selection();
                         self.ui_state.on_document_switched();
                         self.viewport_scene.on_snapshot_replaced();
@@ -425,6 +433,7 @@ impl StudioApp {
                     self.launcher.in_launcher = false;
                 }
                 CloudEffect::DocumentClosed => {
+                    self.ui_state.work = None;
                     // View-only local changes end with the document.
                     self.ui_state.local_view.clear();
                     self.rpc.set_view_only(false);

@@ -25,9 +25,15 @@
 #include <BRepBuilderAPI_MakeVertex.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
 #include <BRepPrimAPI_MakePrism.hxx>
+#include <BRepAlgoAPI_BooleanOperation.hxx>
+#include <BRepAlgoAPI_Section.hxx>
 #include <BRepAlgoAPI_Fuse.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
 #include <BRepAlgoAPI_Common.hxx>
+#include <BRepCheck_Analyzer.hxx>
+#include <BRepGProp.hxx>
+#include <GProp_GProps.hxx>
+#include <TopExp_Explorer.hxx>
 #include <BRepFilletAPI_MakeFillet.hxx>
 #include <BRepFilletAPI_MakeChamfer.hxx>
 #include <Bnd_Box.hxx>
@@ -40,53 +46,296 @@
 #include <gp_Circ.hxx>
 #include <gp_Cylinder.hxx>
 
+#include <BinTools.hxx>
+#include <BinTools_FormatVersion.hxx>
+
+#include <sstream>
 #include <algorithm>
 #include <cmath>
+#include <memory>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
+namespace {
+
+double solid_volume(const TopoDS_Shape& s) {
+    GProp_GProps p;
+    BRepGProp::VolumeProperties(s, p);
+    return std::fabs(p.Mass());
+}
+
+double solid_volume(const OcctShapeHandle* h) {
+    std::lock_guard<std::mutex> hold(h->known->lock);
+    if (h->known->volume < 0.0) h->known->volume = solid_volume(h->shape);
+    return h->known->volume;
+}
+
+bool is_valid(const OcctShapeHandle* h) {
+    std::lock_guard<std::mutex> hold(h->known->lock);
+    if (h->known->valid < 0) h->known->valid = BRepCheck_Analyzer(h->shape, true, true).IsValid() ? 1 : 0;
+    return h->known->valid == 1;
+}
+
+bool has_solid(const TopoDS_Shape& s) { return TopExp_Explorer(s, TopAbs_SOLID).More(); }
+
+bool boxes_meet(const TopoDS_Shape& a, const TopoDS_Shape& b) {
+    Bnd_Box x, y;
+    BRepBndLib::Add(a, x);
+    BRepBndLib::Add(b, y);
+    return !x.IsVoid() && !y.IsVoid() && !x.IsOut(y);
+}
+
+using Tools = std::vector<const OcctShapeHandle*>;
+
+enum { OP_FUSE = 1, OP_CUT = 2, OP_COMMON = 3 };
+
+/// One boolean of `base` with all tools at once; null when OpenCASCADE gives up. The inputs are
+/// never changed (they are shared with other results). `fuzzy` = extra tolerance in mm.
+TopoDS_Shape run_boolean(const TopoDS_Shape& base, const Tools& tools, int op, double fuzzy, NameMap* names) {
+    TopTools_ListOfShape args, others;
+    args.Append(base);
+    for (const auto* t : tools) others.Append(t->shape);
+    BRepAlgoAPI_BooleanOperation b;
+    b.SetArguments(args);
+    b.SetTools(others);
+    b.SetOperation(op == OP_FUSE ? BOPAlgo_FUSE : op == OP_CUT ? BOPAlgo_CUT : BOPAlgo_COMMON);
+    b.SetRunParallel(true);
+    b.SetNonDestructive(true);
+    if (fuzzy > 0.0) b.SetFuzzyValue(fuzzy);
+    occ::handle<StopWhenCancelled> stop;
+    b.Build(StopWhenCancelled::range(stop));
+    if (is_cancelled() || !b.IsDone() || b.HasErrors()) return TopoDS_Shape();
+    if (names) *names = naming::propagate(*names, b, b.Shape());
+    return b.Shape();
+}
+
+/// Whether the result can be right, judged by volumes: a boolean that went wrong usually loses
+/// or keeps a whole body without reporting anything. `got` = the volume of `result`.
+bool volume_fits(const OcctShapeHandle* base, const Tools& tools, int op, const TopoDS_Shape& result, double& got) {
+    got = -1.0;
+    if (!has_solid(base->shape)) return true;
+    for (const auto* t : tools) if (!has_solid(t->shape)) return true;
+    const double own = solid_volume(base);
+    double all = 0.0, most = own;
+    for (const auto* t : tools) {
+        const double v = solid_volume(t);
+        all += v;
+        most = std::max(most, v);
+    }
+    got = solid_volume(result);
+    const double slack = 1e-3 * own + 1e-6;
+    if (op == OP_FUSE) return got >= most * (1.0 - 1e-3) && got <= (own + all) * 1.001 + 1e-6;
+    if (op == OP_COMMON) return got <= own + slack && got <= all * 1.001 + 1e-6;
+    if (got > own + slack || got < own - all * 1.001 - slack) return false;
+    // Nothing or a lot gone: what the tools share with the part must account for it.
+    const bool nothing = own - got <= 1e-9 * own + 1e-9, much = got < 0.5 * own;
+    if (!nothing && !much) return true;
+    bool near = false;
+    for (const auto* t : tools) near = near || boxes_meet(base->shape, t->shape);
+    if (!near) return nothing;
+    const TopoDS_Shape shared = run_boolean(base->shape, tools, OP_COMMON, 0.0, nullptr);
+    if (shared.IsNull()) return false;
+    const double due = solid_volume(shared);
+    return nothing ? due <= 1e-6 * own + 1e-6 : std::fabs(own - due - got) <= slack;
+}
+
+/// `s` with the solids that have a face named in `own` before the others: what a join left
+/// apart from the part it was meant for comes after the part itself.
+TopoDS_Shape base_first(const TopoDS_Shape& s, const NameMap& names, const std::unordered_set<uint64_t>& own) {
+    std::vector<TopoDS_Shape> mine, others;
+    for (TopExp_Explorer solid(s, TopAbs_SOLID); solid.More(); solid.Next()) {
+        bool found = false;
+        for (TopExp_Explorer f(solid.Current(), TopAbs_FACE); f.More() && !found; f.Next()) {
+            const auto n = names.find(f.Current());
+            found = n != names.end() && own.count(n->second.key) > 0;
+        }
+        (found ? mine : others).push_back(solid.Current());
+    }
+    if (mine.empty() || others.empty()) return s;
+    TopoDS_Compound all;
+    BRep_Builder builder;
+    builder.MakeCompound(all);
+    for (const auto& x : mine) builder.Add(all, x);
+    for (const auto& x : others) builder.Add(all, x);
+    return all;
+}
+
+/// The boolean with checked result: tried again with a small tolerance, then tool by tool.
+/// Null when no attempt gives a result that can be right.
+OcctShapeHandle* checked_boolean(const OcctShapeHandle* base, const Tools& tools, int op) {
+    // Face names of all operands, carried through the boolean and unify histories.
+    NameMap before = naming::names_of(base);
+    for (const auto* t : tools) naming::merge_into(before, naming::names_of(t));
+    std::unordered_set<uint64_t> own;
+    if (op == OP_FUSE) for (const auto& n : naming::names_of(base)) own.insert(n.second.key);
+    const auto finish = [&own](const TopoDS_Shape& r, NameMap names, double volume, bool valid) {
+        const TopoDS_Shape whole = base_first(naming::unify_named(r, names), names, own);
+        OcctShapeHandle* h = naming::make_handle(whole, std::move(names));
+        h->known->volume = volume;
+        // Joining faces may have changed that.
+        if (!valid) h->known->valid = 0;
+        return h;
+    };
+    // Flaws a part already has (imported ones often do) come back in every result.
+    bool sound = is_valid(base);
+    for (const auto* t : tools) sound = sound && is_valid(t);
+    TopoDS_Shape usable;
+    NameMap usable_names;
+    double usable_volume = -1.0;
+    for (const double fuzzy : {0.0, 1e-5, 1e-4}) {
+        if (is_cancelled()) return nullptr;
+        NameMap names = before;
+        TopoDS_Shape r;
+        double got = -1.0;
+        try {
+            r = run_boolean(base->shape, tools, op, fuzzy, &names);
+            if (r.IsNull() || !volume_fits(base, tools, op, r, got)) continue;
+        } catch (const Standard_Failure&) {
+            continue;
+        }
+        const bool valid = BRepCheck_Analyzer(r, true, true).IsValid();
+        if (valid || !sound) return finish(r, std::move(names), got, valid);
+        if (usable.IsNull()) { usable = r; usable_names = std::move(names); usable_volume = got; }
+    }
+    if (tools.size() > 1 && op != OP_COMMON) {
+        std::unique_ptr<OcctShapeHandle> r;
+        for (const auto* t : tools) {
+            r.reset(checked_boolean(r ? r.get() : base, Tools{t}, op));
+            if (!r) break;
+        }
+        if (r) return r.release();
+    }
+    return usable.IsNull() ? nullptr : finish(usable, std::move(usable_names), usable_volume, false);
+}
+
+} // namespace
+
+/// Volume in mm3 (kept with the shape); negative when it cannot be measured.
+extern "C" double occt_volume(const OcctShapeHandle* h) {
+    if (!h) return -1.0;
+    try { return solid_volume(h); } catch (...) { return -1.0; }
+}
+
+/// What is known of the volume without measuring it; negative = nothing.
+extern "C" double occt_known_volume(const OcctShapeHandle* h) {
+    if (!h) return -1.0;
+    std::lock_guard<std::mutex> hold(h->known->lock);
+    return h->known->volume;
+}
+
+thread_local const volatile uint8_t* g_cancel = nullptr;
+
+/// `flag` is read until another one (or null) is set on this thread.
+extern "C" void occt_watch_cancel(const uint8_t* flag) { g_cancel = flag; }
+
+extern "C" OcctShapeHandle* occt_empty_shape() {
+    TopoDS_Compound c;
+    BRep_Builder().MakeCompound(c);
+    return new OcctShapeHandle{c, nullptr};
+}
+
+// Bytes of a shape: volume, validity, the names of its faces in the order of the shape, then the
+// shape itself in OpenCASCADE's binary format (which keeps that order), without triangles.
+
+extern "C" int occt_shape_to_bytes(const OcctShapeHandle* h, uint8_t** data, size_t* len) {
+    if (!h || !data || !len) return 0;
+    try {
+        std::ostringstream out(std::ios::binary);
+        const auto put = [&out](const auto& v) { out.write(reinterpret_cast<const char*>(&v), sizeof v); };
+        {
+            std::lock_guard<std::mutex> hold(h->known->lock);
+            put(h->known->volume);
+            put(static_cast<int32_t>(h->known->valid));
+        }
+        const NameMap names = naming::names_of(h);
+        naming::ShapeIndex faces;
+        TopExp::MapShapes(h->shape, TopAbs_FACE, faces);
+        put(static_cast<uint32_t>(faces.Extent()));
+        for (int i = 1; i <= faces.Extent(); ++i) {
+            const SubName& n = names.at(faces(i));
+            put(n.key);
+            put(n.age);
+            put(n.maker);
+            put(n.whole);
+        }
+        BinTools::Write(h->shape, out, false, false, BinTools_FormatVersion_CURRENT);
+        if (!out) return 0;
+        const std::string s = out.str();
+        *data = new uint8_t[s.size()];
+        std::memcpy(*data, s.data(), s.size());
+        *len = s.size();
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
+extern "C" void occt_free_bytes(uint8_t* data) { delete[] data; }
+
+extern "C" OcctShapeHandle* occt_shape_from_bytes(const uint8_t* data, size_t len) {
+    if (!data) return nullptr;
+    try {
+        std::istringstream in(std::string(reinterpret_cast<const char*>(data), len), std::ios::binary);
+        const auto get = [&in](auto& v) { in.read(reinterpret_cast<char*>(&v), sizeof v); };
+        double volume = -1.0;
+        int32_t valid = -1;
+        uint32_t count = 0;
+        get(volume);
+        get(valid);
+        get(count);
+        if (!in || count > len / 28) return nullptr;
+        std::vector<SubName> list(count);
+        for (auto& n : list) {
+            get(n.key);
+            get(n.age);
+            get(n.maker);
+            get(n.whole);
+        }
+        TopoDS_Shape shape;
+        BinTools::Read(shape, in);
+        if (shape.IsNull()) return nullptr;
+        naming::ShapeIndex faces;
+        TopExp::MapShapes(shape, TopAbs_FACE, faces);
+        if (static_cast<uint32_t>(faces.Extent()) != count) return nullptr;
+        NameMap names;
+        for (uint32_t i = 0; i < count; ++i) names.emplace(faces(static_cast<int>(i) + 1), list[i]);
+        auto* h = new OcctShapeHandle{shape, std::make_shared<const NameMap>(std::move(names))};
+        h->known->volume = volume;
+        h->known->valid = valid;
+        return h;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
 extern "C" OcctShapeHandle* occt_combine_shapes(
-    const OcctShapeHandle* base, const OcctShapeHandle* tool, int op_mode, char** out_error
+    const OcctShapeHandle* base, const OcctShapeHandle* const* tools, size_t tool_count, int op_mode, char** out_error
 ) {
     if (out_error) *out_error = nullptr;
-    if (!base || !tool) { set_err(out_error, "Null shape handle passed to occt_combine_shapes."); return nullptr; }
+    const Tools list(tools, tools + (tools ? tool_count : 0));
+    if (!base || list.empty() || std::find(list.begin(), list.end(), nullptr) != list.end()) {
+        set_err(out_error, "Null shape handle passed to occt_combine_shapes.");
+        return nullptr;
+    }
     try {
-        TopoDS_Shape result;
-        // Face names of both operands, carried through the boolean and unify histories.
-        NameMap names = naming::names_of(base);
-        naming::merge_into(names, naming::names_of(tool));
         if (op_mode == 0) {
+            NameMap names = naming::names_of(base);
+            for (const auto* t : list) naming::merge_into(names, naming::names_of(t));
             TopoDS_Compound comp;
             BRep_Builder builder;
             builder.MakeCompound(comp);
             builder.Add(comp, base->shape);
-            builder.Add(comp, tool->shape);
-            result = comp;
-        } else if (op_mode == 1) {
-            BRepAlgoAPI_Fuse fuser(base->shape, tool->shape);
-            fuser.SetRunParallel(true);
-            fuser.Build();
-            if (!fuser.IsDone()) { set_err(out_error, "OCCT Boolean Fuse (Add) failed."); return nullptr; }
-            names = naming::propagate(names, fuser, fuser.Shape());
-            result = naming::unify_named(fuser.Shape(), names);
-        } else if (op_mode == 2) {
-            BRepAlgoAPI_Cut cutter(base->shape, tool->shape);
-            cutter.SetRunParallel(true);
-            cutter.Build();
-            if (!cutter.IsDone()) { set_err(out_error, "OCCT Boolean Cut (Remove) failed."); return nullptr; }
-            names = naming::propagate(names, cutter, cutter.Shape());
-            result = naming::unify_named(cutter.Shape(), names);
-        } else if (op_mode == 3) {
-            BRepAlgoAPI_Common common(base->shape, tool->shape);
-            common.SetRunParallel(true);
-            common.Build();
-            if (!common.IsDone()) { set_err(out_error, "OCCT Boolean Intersect failed."); return nullptr; }
-            names = naming::propagate(names, common, common.Shape());
-            result = naming::unify_named(common.Shape(), names);
-        } else {
-            set_err(out_error, "Unknown op_mode in occt_combine_shapes.");
-            return nullptr;
+            for (const auto* t : list) builder.Add(comp, t->shape);
+            return naming::make_handle(comp, std::move(names));
         }
-        return naming::make_handle(result, std::move(names));
+        if (op_mode < OP_FUSE || op_mode > OP_COMMON) { set_err(out_error, "Unknown op_mode in occt_combine_shapes."); return nullptr; }
+        OcctShapeHandle* done = checked_boolean(base, list, op_mode);
+        if (!done) {
+            set_err(out_error, std::string(op_mode == OP_FUSE ? "these bodies could not be joined" : op_mode == OP_CUT ? "this cut could not be made" : "the shared volume could not be computed")
+                + " correctly, so nothing was changed; move or resize it slightly (faces that almost touch are the usual cause)");
+        }
+        return done;
     } catch (const Standard_Failure& ex) {
         set_err(out_error, std::string("OCCT boolean exception: ") + (ex.GetMessageString() ? ex.GetMessageString() : "unknown"));
         return nullptr;
@@ -119,6 +368,7 @@ extern "C" int occt_explode_solids(
         for (int i = 1; i <= solid_map.Extent(); ++i) {
             arr[i - 1] = new OcctShapeHandle{solid_map(i), names};
         }
+        if (count == 1) arr[0]->known = handle->known;
         *out_solids = arr;
         *out_count = count;
         return 1;
@@ -156,18 +406,146 @@ extern "C" int occt_shape_distance(const OcctShapeHandle* a, const OcctShapeHand
     }
 }
 
-extern "C" int occt_shapes_intersect_or_touch(const OcctShapeHandle* a, const OcctShapeHandle* b) {
+namespace {
+
+constexpr double TOUCH_MM = 1e-4;
+
+struct BoxedFace {
+    TopoDS_Face face;
+    Bnd_Box box;
+};
+
+std::vector<BoxedFace> faces_near(const TopoDS_Shape& s, const Bnd_Box& where) {
+    std::vector<BoxedFace> out;
+    for (TopExp_Explorer ex(s, TopAbs_FACE); ex.More(); ex.Next()) {
+        BoxedFace f{TopoDS::Face(ex.Current()), {}};
+        BRepBndLib::Add(f.face, f.box);
+        f.box.Enlarge(TOUCH_MM);
+        if (!f.box.IsVoid() && !f.box.IsOut(where)) out.push_back(std::move(f));
+    }
+    return out;
+}
+
+/// Whether some solid of `outer` contains `s` (known not to cross its faces).
+bool contains(const TopoDS_Shape& outer, const TopoDS_Shape& s) {
+    for (TopExp_Explorer part(s, TopAbs_SHELL); part.More(); part.Next()) {
+        TopExp_Explorer v(part.Current(), TopAbs_VERTEX);
+        if (!v.More()) continue;
+        const gp_Pnt p = BRep_Tool::Pnt(TopoDS::Vertex(v.Current()));
+        for (TopExp_Explorer solid(outer, TopAbs_SOLID); solid.More(); solid.Next()) {
+            if (BRepClass3d_SolidClassifier(solid.Current(), p, TOUCH_MM).State() != TopAbs_OUT) return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+/// `exact` = 0: whether they may touch, judged by the boxes of their faces (quick; "no" is sure).
+/// Else the faces near each other are intersected.
+extern "C" int occt_shapes_touch(const OcctShapeHandle* a, const OcctShapeHandle* b, int exact) {
     if (!a || !b) return 0;
     try {
         Bnd_Box b1, b2;
         BRepBndLib::Add(a->shape, b1);
         BRepBndLib::Add(b->shape, b2);
         if (b1.IsVoid() || b2.IsVoid()) return 0;
+        b1.Enlarge(TOUCH_MM);
+        b2.Enlarge(TOUCH_MM);
         if (b1.IsOut(b2)) return 0;
-        BRepExtrema_DistShapeShape dist(a->shape, b->shape);
-        dist.Perform();
-        if (dist.IsDone() && dist.Value() <= 1e-4) return 1;
+        const auto fa = faces_near(a->shape, b2), fb = faces_near(b->shape, b1);
+        TopoDS_Compound near_a, near_b;
+        BRep_Builder builder;
+        builder.MakeCompound(near_a);
+        builder.MakeCompound(near_b);
+        std::vector<char> used(fb.size(), 0);
+        bool any = false;
+        for (const auto& x : fa) {
+            bool meets = false;
+            for (size_t i = 0; i < fb.size(); ++i) {
+                if (x.box.IsOut(fb[i].box)) continue;
+                if (!exact) return 1;
+                meets = true;
+                if (!used[i]) builder.Add(near_b, fb[i].face);
+                used[i] = 1;
+            }
+            if (meets) builder.Add(near_a, x.face);
+            any = any || meets;
+        }
+        if (any) {
+            BRepAlgoAPI_Section meet(near_a, near_b, false);
+            meet.SetRunParallel(true);
+            meet.SetNonDestructive(true);
+            meet.SetFuzzyValue(TOUCH_MM);
+            occ::handle<StopWhenCancelled> stop;
+            meet.Build(StopWhenCancelled::range(stop));
+            if (meet.IsDone() && TopExp_Explorer(meet.Shape(), TopAbs_VERTEX).More()) return 1;
+        }
+        return contains(a->shape, b->shape) || contains(b->shape, a->shape) ? 1 : 0;
+    } catch (...) {
         return 0;
+    }
+}
+
+/// Which of `others` touch or cross `a`, found with one intersection of everything that is near.
+extern "C" int occt_touching(const OcctShapeHandle* a, const OcctShapeHandle* const* others, size_t count, uint8_t* out) {
+    if (!a || !others || !out) return 0;
+    std::fill(out, out + count, uint8_t{0});
+    try {
+        Bnd_Box box;
+        BRepBndLib::Add(a->shape, box);
+        box.Enlarge(TOUCH_MM);
+        std::vector<std::vector<BoxedFace>> faces(count);
+        Bnd_Box all;
+        for (size_t i = 0; i < count; ++i) {
+            if (!others[i]) return 0;
+            faces[i] = faces_near(others[i]->shape, box);
+            for (const auto& f : faces[i]) all.Add(f.box);
+        }
+        TopoDS_Compound mine, theirs;
+        BRep_Builder builder;
+        builder.MakeCompound(mine);
+        builder.MakeCompound(theirs);
+        std::unordered_map<TopoDS_Shape, size_t, TopTools_ShapeMapHasher, TopTools_ShapeMapHasher> owner;
+        bool any = false;
+        if (!all.IsVoid()) {
+            for (const auto& x : faces_near(a->shape, all)) {
+                bool meets = false;
+                for (size_t i = 0; i < count; ++i) {
+                    for (const auto& y : faces[i]) {
+                        if (x.box.IsOut(y.box)) continue;
+                        meets = true;
+                        if (owner.emplace(y.face, i).second) builder.Add(theirs, y.face);
+                    }
+                }
+                if (meets) builder.Add(mine, x.face);
+                any = any || meets;
+            }
+        }
+        std::vector<char> unsure(count, 0);
+        if (any) {
+            BRepAlgoAPI_Section meet(mine, theirs, false);
+            meet.SetRunParallel(true);
+            meet.SetNonDestructive(true);
+            meet.SetFuzzyValue(TOUCH_MM);
+            occ::handle<StopWhenCancelled> stop;
+            meet.Build(StopWhenCancelled::range(stop));
+            for (const auto& o : owner) unsure[o.second] = 1;
+            if (meet.IsDone()) {
+                for (TopExp_Explorer e(meet.Shape(), TopAbs_EDGE); e.More(); e.Next()) {
+                    TopoDS_Shape face;
+                    if (!meet.HasAncestorFaceOn2(e.Current(), face)) continue;
+                    const auto of = owner.find(face);
+                    if (of != owner.end()) out[of->second] = 1;
+                }
+            }
+        }
+        for (size_t i = 0; i < count; ++i) {
+            // Contact in a point or along an existing edge leaves no edge of its own.
+            if (!out[i] && unsure[i]) out[i] = static_cast<uint8_t>(occt_shapes_touch(a, others[i], 1));
+            else if (!out[i]) out[i] = contains(a->shape, others[i]->shape) || contains(others[i]->shape, a->shape) ? 1 : 0;
+        }
+        return 1;
     } catch (...) {
         return 0;
     }

@@ -115,6 +115,10 @@ pub fn compute_mesh_hash(m: &BRepSceneMesh) -> MeshHash {
             h.update(&maker.to_le_bytes());
         }
     }
+    len(&mut h, m.smooth_edges.len());
+    for id in &m.smooth_edges {
+        h.update(&id.to_le_bytes());
+    }
     len(&mut h, m.edges.len());
     for e in &m.edges {
         h.update(&e.edge_id.to_le_bytes());

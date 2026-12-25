@@ -728,8 +728,10 @@ pub fn draw_ui(
         draw_view_cube(ctx, camera, crate::view_fit::fit_bounds(ui_state), region);
     }
 
-    // Non-blocking rotating spinner overlay when kernel compute RPC is busy
-    if rpc.is_busy() {
+    if let Some(work) = &ui_state.work {
+        draw_work(ctx, work, ui_state.connected_peers.len() > 1, rpc);
+    } else if rpc.is_busy() {
+        // Non-blocking rotating spinner overlay when kernel compute RPC is busy
         ctx.request_repaint();
         let time = ctx.input(|i| i.time);
         let angle = (time * 6.0) as f32;
@@ -760,10 +762,84 @@ pub fn draw_ui(
     ui_state.sync_view_only(rpc);
 }
 
+/// What the server computes for a while now, with a button to stop it. Everything else stays
+/// usable meanwhile.
+fn draw_work(ctx: &egui::Context, work: &inventia_protocol::WorkProgress, shared: bool, rpc: &RpcClientHandle) {
+    let screen = ctx.screen_rect();
+    egui::Area::new(egui::Id::new("work_progress"))
+        .pivot(egui::Align2::CENTER_BOTTOM)
+        .fixed_pos(egui::pos2(screen.center().x, screen.bottom() - 60.0))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.vertical(|ui| {
+                        let what = work_title(&work.what);
+                        let by = work.by.as_deref().filter(|_| shared).map(|b| format!(" ({b})")).unwrap_or_default();
+                        ui.label(egui::RichText::new(format!("{what}{by}  {:.0} s", work.seconds)).strong());
+                        let step = match (work.step.as_str(), work.total) {
+                            _ if work.stopping => "Stopping...".to_string(),
+                            ("", _) => String::new(),
+                            (step, 0) => format!("{step} (step {})", work.done),
+                            (step, total) => format!("{step} (step {} of {total})", work.done),
+                        };
+                        if !step.is_empty() {
+                            ui.add(egui::Label::new(egui::RichText::new(step).weak()).truncate());
+                        }
+                    });
+                    if ui.add_enabled(!work.stopping, egui::Button::new("Cancel")).on_hover_text("Stop this; the document stays as it was").clicked() {
+                        rpc.send(ClientRequest::CancelWork);
+                    }
+                });
+            });
+        });
+}
+
+/// The kind of request in words: "UpsertFeature.Extrude" -> "Computing Extrude".
+fn work_title(what: &str) -> String {
+    if what.contains(' ') {
+        return what.to_string();
+    }
+    let name = what.rsplit('.').next().unwrap_or(what);
+    let mut words = String::new();
+    for c in name.chars() {
+        if c.is_uppercase() && !words.is_empty() {
+            words.push(' ');
+        }
+        words.push(c);
+    }
+    format!("Computing {words}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use inventia_math::DatumPlane;
+
+    #[test]
+    fn a_long_computation_is_shown_and_can_be_stopped() {
+        let mut ui = ClientUiState::new("127.0.0.1:9099");
+        let work = |step: &str| inventia_protocol::WorkProgress {
+            what: "UpsertFeature.SheetMetal".into(),
+            client_id: 1,
+            by: None,
+            step: step.into(),
+            done: 3,
+            total: 12,
+            seconds: 4.0,
+            stopping: false,
+        };
+        ui.work = Some(work("Rib holes"));
+        let rpc = RpcClientHandle::detached_for_test();
+        let mut h = crate::test_ui::UiHarness::with_size(1000.0, 700.0);
+        let mut draw = |ctx: &egui::Context| draw_work(ctx, ui.work.as_ref().unwrap(), false, &rpc);
+        h.settle(&mut draw);
+        assert!(h.find_exact("Computing Sheet Metal  4 s").is_some());
+        assert!(h.find_exact("Rib holes (step 3 of 12)").is_some());
+        h.click_text("Cancel", &mut draw);
+        assert!(matches!(rpc.take_queued().0[..], [ClientRequest::CancelWork]));
+    }
 
     fn draw_studio(ui: &mut ClientUiState) -> impl FnMut(&egui::Context) + '_ {
         let mut launcher = crate::launcher::LauncherState::load();

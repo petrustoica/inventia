@@ -18,6 +18,7 @@ Reading: node permission VIEW. Editing: `--allow-edits`, not view-only, then the
 | Tool | What it does | Kind |
 | :--- | :--- | :--- |
 | `list_documents`, `open_document` | find and open a document (branch, named version or commit) | read |
+| `wait` | the result of a call that answered "still computing"; `cancel: true` stops it and nothing is changed | read |
 | `get_snapshot` | tabs, features (one line each; `feature_ids` gives the JSON for `upsert_feature`), parts with size and mass, variables, the cut list of frames, instances, mates, drawing or study results, rebuild error | read |
 | `get_geometry` | search faces and edges by kind, type, direction, size, place, part, `made_by` feature (`find.rs`); answers with reference strings | read |
 | `measure`, `check_overlaps` | distances and angles between faces, edges, points and bodies; bodies that go into each other or are closer than a clearance (`measure.rs`, node request `InspectBodies` on the exact shapes) | read |

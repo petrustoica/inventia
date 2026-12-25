@@ -58,6 +58,19 @@ fn main() -> ExitCode {
         None => log::info!("No configuration file found; using defaults (see --print-default-config)"),
     }
 
+    // Clients of the gateway have their nodes in this process too.
+    let data_dir = match settings.mode {
+        Mode::Node => Some(settings.node.resolved_data_dir()),
+        Mode::Hub => settings.gateway.enabled.then(|| settings.hub.data_dir.clone().into()),
+    };
+    let geometry = data_dir.and_then(|d: std::path::PathBuf| {
+        let _ = std::fs::create_dir_all(&d);
+        inventia_server::geometry_cache::open(&d.join("geometry.sqlite3"))
+    });
+    if let Some(g) = &geometry {
+        inventia_kernel::cache::share(std::sync::Arc::clone(g));
+    }
+
     let _maintenance = config::spawn_maintenance(settings.database_path(), settings.gc_interval, settings.backup.clone());
     match settings.mode {
         Mode::Hub => {
@@ -124,6 +137,9 @@ fn main() -> ExitCode {
                         handle.wait_until_unused(FIRST_CLIENT_WAIT, UNUSED_GRACE);
                         log::info!("No client left; exiting (--exit-when-unused)");
                         handle.shutdown();
+                        if let Some(g) = &geometry {
+                            g.flush(Duration::from_secs(20));
+                        }
                     }
                     handle.join();
                     ExitCode::SUCCESS
@@ -350,7 +366,7 @@ mod tests {
         }
 
         // 2. CollabHub broadcasts PartAppearanceUpdated to other clients
-        let mut hub = CollabHub::new();
+        let hub = CollabHub::new();
         let (tx_a, rx_a) = std::sync::mpsc::channel();
         let (tx_b, rx_b) = std::sync::mpsc::channel();
         let id_a = hub.register(tab_id, tx_a);

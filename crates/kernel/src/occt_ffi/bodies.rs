@@ -126,7 +126,7 @@ fn made(call: impl FnOnce(Err) -> Out) -> Result<OcctShape, KernelError> {
 }
 
 fn handles(shapes: &[&OcctShape]) -> Vec<Handle> {
-    shapes.iter().map(|s| s.ptr.as_ptr() as Handle).collect()
+    shapes.iter().map(|s| s.raw() as Handle).collect()
 }
 
 fn tags<'a>(shapes: &'a [&OcctShape]) -> impl ExactSizeIterator<Item = u64> + 'a {
@@ -134,10 +134,6 @@ fn tags<'a>(shapes: &'a [&OcctShape]) -> impl ExactSizeIterator<Item = u64> + 'a
 }
 
 impl OcctShape {
-    fn raw(&self) -> Handle {
-        self.ptr.as_ptr()
-    }
-
     /// The edges `refs` stand for, as `(index into refs, edge of part `part_id`)`; a reference may
     /// be answered by several edges or none. `only_key` looks by persistent name alone.
     pub fn find_edges(&self, part_id: PartId, refs: &[EdgeRef], only_key: bool) -> Result<Vec<(usize, EdgeRef)>, KernelError> {

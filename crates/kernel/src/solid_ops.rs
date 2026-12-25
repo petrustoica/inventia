@@ -563,7 +563,7 @@ pub(crate) fn merge_candidate_ids(
     merge_all: bool,
 ) -> Vec<PartId> {
     if merge_all {
-        bodies.iter().filter(|b| b.3.has_solid() && b.3.intersects_or_touches(tool_shape)).map(|b| b.0).collect()
+        bodies.iter().filter(|b| b.3.has_solid() && b.3.may_touch(tool_shape)).map(|b| b.0).collect()
     } else {
         bodies.iter().filter(|b| b.3.has_solid() && target_parts.contains(&b.0)).map(|b| b.0).collect()
     }
@@ -599,85 +599,122 @@ pub fn apply_solid_feature(
                 return Ok(());
             }
 
-            let mut candidate_ids = merge_candidate_ids(bodies, &tool_shape, target_parts, merge_all);
-
+            let candidate_ids = merge_candidate_ids(bodies, &tool_shape, target_parts, merge_all);
             let tool_solids = tool_shape.explode_solids()?;
             let solids = if tool_solids.is_empty() { vec![tool_shape] } else { tool_solids };
-
-            for t_solid in solids {
-                let touching_part_ids: Vec<PartId> = candidate_ids
-                    .iter()
-                    .filter(|&&id| {
-                        bodies.iter().find(|b| b.0 == id).is_some_and(|b| b.3.intersects_or_touches(&t_solid))
-                    })
-                    .copied()
-                    .collect();
-
-                if touching_part_ids.is_empty() {
-                    let part_id = part_ids.next();
-                    let name = format!("Part {part_id}");
-                    let color = PART_COLORS[(part_id as usize - 1) % PART_COLORS.len()];
-                    bodies.push((part_id, name, color, t_solid));
-                } else {
-                    // The merged body keeps a visible body's id (first in body order), so it stays
-                    // visible; hidden touching bodies are merged into it all the same.
-                    let primary_id = touching_part_ids
-                        .iter()
-                        .copied()
-                        .find(|&id| !hidden(id))
-                        .unwrap_or(touching_part_ids[0]);
-                    let primary_idx = bodies.iter().position(|b| b.0 == primary_id).unwrap();
-                    let mut fused = bodies[primary_idx].3.combine(&t_solid, ExtrudeMode::Add)?;
-
-                    for &sec_id in touching_part_ids.iter().filter(|&&id| id != primary_id) {
-                        if let Some(sec_idx) = bodies.iter().position(|b| b.0 == sec_id) {
-                            let sec_body = bodies.remove(sec_idx);
-                            fused = fused.combine(&sec_body.3, ExtrudeMode::Add)?;
-                        }
-                    }
-
-                    let mut primary_id = primary_id;
-                    if hidden(primary_id) {
-                        // Every touching body is hidden: the merged result is a new, visible part.
-                        let p_idx = bodies.iter().position(|b| b.0 == primary_id).unwrap();
-                        let new_id = part_ids.next();
-                        bodies[p_idx].0 = new_id;
-                        for id in candidate_ids.iter_mut().filter(|id| **id == primary_id) {
-                            *id = new_id;
-                        }
-                        primary_id = new_id;
-                    }
-
-                    let exploded = fused.explode_solids()?;
-                    let p_idx = bodies.iter().position(|b| b.0 == primary_id).unwrap();
-                    if exploded.is_empty() {
-                        bodies[p_idx].3 = fused;
-                    } else {
-                        bodies[p_idx].3 = exploded[0].clone();
-                        push_new_parts(bodies, exploded.into_iter().skip(1).collect(), part_ids);
-                    }
-                }
-            }
+            add_solids(bodies, solids, &candidate_ids, hidden, part_ids)?;
         }
         ExtrudeMode::Remove => {
             if bodies.is_empty() {
                 return Err(KernelError::NoBaseBodyForBoolean);
             }
-            let candidate_ids = merge_candidate_ids(bodies, &tool_shape, target_parts, merge_all);
-
-            for c_id in candidate_ids {
-                let Some(idx) = bodies.iter().position(|b| b.0 == c_id) else { continue; };
-                let cut_shape = bodies[idx].3.combine(&tool_shape, ExtrudeMode::Remove)?;
-                let pieces = cut_shape.explode_solids()?;
-                if pieces.is_empty() {
-                    bodies.remove(idx);
-                } else {
-                    bodies[idx].3 = pieces[0].clone();
-                    push_new_parts(bodies, pieces.into_iter().skip(1).collect(), part_ids);
-                }
-            }
+            cut_tools(bodies, &[tool_shape], target_parts, merge_all, part_ids)?;
         }
     }
+    Ok(())
+}
+
+/// Cuts all `tools` from the parts in one operation each. Returns whether that changed any part.
+fn cut_tools(bodies: &mut Vec<Body>, tools: &[OcctShape], target_parts: &[PartId], merge_all: bool, part_ids: &mut PartIds) -> Result<bool, KernelError> {
+    let jobs: Vec<(PartId, (OcctShape, Vec<&OcctShape>))> = bodies
+        .iter()
+        .filter(|b| b.3.has_solid() && (merge_all || target_parts.contains(&b.0)))
+        .map(|b| (b.0, (b.3.clone(), tools.iter().filter(|t| b.3.may_touch(t)).collect::<Vec<_>>())))
+        .filter(|(_, (_, near))| !near.is_empty())
+        .collect();
+    let (ids, jobs): (Vec<PartId>, Vec<_>) = jobs.into_iter().unzip();
+    let mut changed = false;
+    for ((id, cut), (whole, _)) in ids.into_iter().zip(OcctShape::cut_each(&jobs)).zip(&jobs) {
+        let cut = cut?;
+        let before = whole.volume()?;
+        let gone = before - cut.volume()?;
+        let pieces = cut.explode_solids()?;
+        // Untouched: keep the shape and everything known about it. (A cut may also take out
+        // nearly nothing and still part the body in two.)
+        if gone.abs() <= 1e-9 * before + 1e-9 && pieces.len() == whole.explode_solids()?.len() {
+            continue;
+        }
+        changed = true;
+        let Some(idx) = bodies.iter().position(|b| b.0 == id) else { continue };
+        let mut pieces = pieces.into_iter();
+        // Cutting a part away completely is a way to delete it.
+        let Some(first) = pieces.next() else {
+            bodies.remove(idx);
+            continue;
+        };
+        bodies[idx].3 = first;
+        push_new_parts(bodies, pieces.collect(), part_ids);
+    }
+    Ok(changed)
+}
+
+/// Joins `solids` to the candidate bodies they touch, everything that belongs together in one
+/// operation (a row of rivets is one join, not one per rivet). Solids that touch none of them
+/// become parts of their own.
+fn add_solids(
+    bodies: &mut Vec<Body>,
+    solids: Vec<OcctShape>,
+    candidates: &[PartId],
+    hidden: &dyn Fn(PartId) -> bool,
+    part_ids: &mut PartIds,
+) -> Result<(), KernelError> {
+    struct Group {
+        bodies: Vec<PartId>,
+        solids: Vec<OcctShape>,
+    }
+    let mut groups: Vec<Group> = Vec::new();
+    let mut alone: Vec<OcctShape> = Vec::new();
+    let mut near: Vec<Vec<PartId>> = solids.iter().map(|s| bodies.iter().filter(|b| candidates.contains(&b.0) && b.3.may_touch(s)).map(|b| b.0).collect()).collect();
+    // With one body near, the join itself shows whether they touch: if not, the solid is left as
+    // a piece of its own. Else each body is asked once about all solids that need to know.
+    let ask: Vec<bool> = near.iter().map(|n| n.len() > 1 || n.iter().any(|&id| hidden(id))).collect();
+    for b in bodies.iter() {
+        let these: Vec<usize> = (0..solids.len()).filter(|&i| ask[i] && near[i].contains(&b.0)).collect();
+        let touches = b.3.touching(&these.iter().map(|&i| &solids[i]).collect::<Vec<_>>());
+        for (&i, _) in these.iter().zip(&touches).filter(|(_, t)| !**t) {
+            near[i].retain(|id| *id != b.0);
+        }
+    }
+    for (solid, touched) in solids.into_iter().zip(near) {
+        if touched.is_empty() {
+            alone.push(solid);
+            continue;
+        }
+        // One solid may connect bodies (and groups) that were apart.
+        let (mine, rest): (Vec<Group>, Vec<Group>) = groups.into_iter().partition(|g| g.bodies.iter().any(|id| touched.contains(id)));
+        groups = rest;
+        let mut group = Group { bodies: touched, solids: Vec::new() };
+        for g in mine {
+            group.bodies.extend(g.bodies);
+            group.solids.extend(g.solids);
+        }
+        group.solids.push(solid);
+        groups.push(group);
+    }
+    // Solids that only touch an added one belong to it too.
+    while let Some((i, g)) = alone.iter().enumerate().find_map(|(i, s)| groups.iter().position(|g| g.solids.iter().any(|t| t.intersects_or_touches(s))).map(|g| (i, g))) {
+        let solid = alone.remove(i);
+        groups[g].solids.push(solid);
+    }
+    for g in groups {
+        // In body order; the merged body keeps the id of the first visible one, so it stays visible.
+        let members: Vec<PartId> = bodies.iter().map(|b| b.0).filter(|id| g.bodies.contains(id)).collect();
+        let primary = members.iter().copied().find(|&id| !hidden(id)).unwrap_or(members[0]);
+        let shape_of = |id: PartId| bodies.iter().find(|b| b.0 == id).map(|b| b.3.clone());
+        let base = shape_of(primary).ok_or(KernelError::EmptyScene)?;
+        let others: Vec<OcctShape> = members.iter().filter(|&&id| id != primary).filter_map(|&id| shape_of(id)).chain(g.solids).collect();
+        let joined = base.join_all(&others.iter().collect::<Vec<_>>())?;
+        let mut pieces = joined.explode_solids()?.into_iter();
+        bodies.retain(|b| b.0 == primary || !members.contains(&b.0));
+        let Some(body) = bodies.iter_mut().find(|b| b.0 == primary) else { continue };
+        if hidden(primary) {
+            // Every touching body is hidden: the merged result is a new, visible part.
+            body.0 = part_ids.next();
+        }
+        body.3 = pieces.next().unwrap_or(joined);
+        push_new_parts(bodies, pieces.collect(), part_ids);
+    }
+    push_new_parts(bodies, alone, part_ids);
     Ok(())
 }
 
@@ -782,11 +819,8 @@ pub fn apply_boolean_feature(
 
             let primary_idx = eligible_indices[0];
             let primary_id = bodies[primary_idx].0;
-            let mut fused = bodies[primary_idx].3.clone();
-
-            for &idx in &eligible_indices[1..] {
-                fused = fused.combine(&bodies[idx].3, ExtrudeMode::Add)?;
-            }
+            let others: Vec<&OcctShape> = eligible_indices[1..].iter().map(|&i| &bodies[i].3).collect();
+            let fused = bodies[primary_idx].3.join_all(&others)?;
 
             let to_remove: Vec<PartId> = eligible_indices[1..]
                 .iter()
@@ -816,18 +850,23 @@ pub fn apply_boolean_feature(
                 return Ok(());
             }
 
-            for target_id in &bool_data.targets {
-                let Some(idx) = bodies.iter().position(|b| b.0 == *target_id) else { continue; };
-                let mut current = bodies[idx].3.clone();
-                for tool in &tool_shapes {
-                    current = current.combine_op(tool, bool_data.op)?;
+            if bool_data.op == BooleanOp::Subtract {
+                if !cut_tools(bodies, &tool_shapes, &bool_data.targets, false, part_ids)? {
+                    return Err(KernelError::Occt("the tool parts do not cut into any of the target parts".into()));
                 }
-                let pieces = current.explode_solids()?;
-                if pieces.is_empty() {
-                    bodies.remove(idx);
-                } else {
-                    bodies[idx].3 = pieces[0].clone();
-                    push_new_parts(bodies, pieces.into_iter().skip(1).collect(), part_ids);
+            } else {
+                for target_id in &bool_data.targets {
+                    let Some(idx) = bodies.iter().position(|b| b.0 == *target_id) else { continue };
+                    let mut current = bodies[idx].3.clone();
+                    for tool in &tool_shapes {
+                        current = current.combine_op(tool, bool_data.op)?;
+                    }
+                    let mut pieces = current.explode_solids()?.into_iter();
+                    let Some(first) = pieces.next() else {
+                        return Err(KernelError::Occt(format!("'{}' shares no volume with the tool parts", bodies[idx].1)));
+                    };
+                    bodies[idx].3 = first;
+                    push_new_parts(bodies, pieces.collect(), part_ids);
                 }
             }
 
@@ -940,11 +979,19 @@ pub(crate) fn apply_tools(
     hidden: &dyn Fn(PartId) -> bool,
     part_ids: &mut PartIds,
 ) -> Result<(), KernelError> {
+    if mode == ExtrudeMode::Remove {
+        if bodies.is_empty() {
+            return Err(KernelError::NoBaseBodyForBoolean);
+        }
+        return if cut_tools(bodies, &tools, target_parts, merge_all, part_ids)? { Ok(()) } else { Err(KernelError::Occt(CUT_MISSES.into())) };
+    }
     for tool in tools {
         apply_solid_feature(bodies, tool, mode, target_parts, merge_all, hidden, part_ids)?;
     }
     Ok(())
 }
+
+pub(crate) const CUT_MISSES: &str = "the cut does not meet any part; check its direction, its depth and the parts it applies to";
 
 /// The tools of a hole feature; an error when they meet no part.
 pub(crate) const HOLE_MISSES: &str = "the holes do not meet any part; flip the direction or check the parts they apply to";
@@ -957,7 +1004,7 @@ pub(crate) fn hole_tools(
 ) -> Result<Vec<OcctShape>, KernelError> {
     let targets: Vec<&Body> = bodies.iter().filter(|b| b.3.has_solid() && (hole.merge_all || hole.target_parts.contains(&b.0))).collect();
     let tools = crate::hole::batch(hole, crate::hole::tools(hole, sketches, planes, &targets)?)?;
-    if !tools.iter().any(|t| targets.iter().any(|b| b.3.intersects_or_touches(t))) {
+    if !tools.iter().any(|t| targets.iter().any(|b| b.3.may_touch(t))) {
         return Err(KernelError::Occt(HOLE_MISSES.into()));
     }
     Ok(tools)

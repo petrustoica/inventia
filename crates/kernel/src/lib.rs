@@ -3,7 +3,10 @@
 pub mod drawing;
 mod frame;
 pub mod hole;
+pub mod cache;
 mod memo;
+pub mod mesh_view;
+pub mod work;
 pub mod occt_ffi;
 pub mod preview;
 mod refs;
@@ -85,6 +88,8 @@ pub enum KernelError {
     EmptyScene,
     #[error("{0}")]
     Occt(String),
+    #[error("Stopped before it was finished")]
+    Cancelled,
 }
 
 /// User edits of part metadata that win over the kernel's / script's values.
@@ -222,6 +227,11 @@ impl Default for OcctKernel {
 
 
 impl OcctKernel {
+    /// Results are looked up in `cache` and kept there from now on.
+    pub fn use_cache(&mut self, cache: Option<std::sync::Arc<cache::GeometryCache>>) {
+        self.memo.cache = cache;
+    }
+
     pub fn new(linear_deflection_mm: f64, angular_deflection_rad: f64) -> Self {
         Self {
             linear_deflection_mm,
@@ -232,7 +242,7 @@ impl OcctKernel {
             imported_step_cache: HashMap::new(),
             last_parts: Vec::new(),
             part_ids: PartIds::default(),
-            memo: memo::Memo::default(),
+            memo: memo::Memo::shared(),
             part_meshes: HashMap::new(),
             script_runs: HashMap::new(),
             solved_sketches: HashMap::new(),
@@ -546,7 +556,14 @@ impl CadKernel for OcctKernel {
     ) -> Result<KernelRebuildOutput, KernelError> {
         let mut memo = std::mem::take(&mut self.memo);
         let ids = self.part_ids.clone();
-        let out = memo.during(|| self.replay_features(features, preview_feature, rollback_before, overrides, variables));
+        let mut out = memo.during(|| self.replay_features(features, preview_feature, rollback_before, overrides, variables));
+        if memo.cache.as_ref().is_some_and(|c| c.is_damaged()) {
+            // A kept shape could not be read: compute everything, without the cache.
+            memo = memo::Memo::default();
+            self.part_meshes.clear();
+            self.part_ids = ids.clone();
+            out = memo.during(|| self.replay_features(features, preview_feature, rollback_before, overrides, variables));
+        }
         self.memo = memo;
         if out.is_err() {
             // The replay may have stopped half way.
@@ -612,9 +629,11 @@ impl OcctKernel {
         // updating nor later independent features from building.
         let mut feature_errors: Vec<(FeatureId, String, KernelError)> = Vec::new();
 
+        work::Work::expect_more(features.len());
         for idx in 0..features.len() {
             let node_id = features[idx].id();
             let node_name = features[idx].name().to_string();
+            work::step(&node_name)?;
 
             if let Some(stop_id) = rollback_before
                 && node_id == stop_id
@@ -942,6 +961,10 @@ impl OcctKernel {
         let has_step = features.iter().any(|f| matches!(f, FeatureNode::ImportStep(_)));
         let use_adaptive = bodies.len() > 8 || has_step;
 
+        // The last feature may have been cut short.
+        if work::cancelled() {
+            return Err(KernelError::Cancelled);
+        }
         let t_tess_start = Instant::now();
         let mut parts = Vec::with_capacity(bodies.len());
         let mut combined_scene = BRepSceneMesh::default();
@@ -1007,6 +1030,9 @@ impl OcctKernel {
             combined_scene.bounds = Some(combined_bounds);
         }
 
+        if work::cancelled() {
+            return Err(KernelError::Cancelled);
+        }
         let tessellate_ms = t_tess_start.elapsed().as_secs_f64() * 1000.0;
         let total_ms = t_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -1085,12 +1111,10 @@ fn apply_feature(node: &mut FeatureNode, b: Build, vars: &[(String, f64)]) -> Re
         FeatureNode::Hole(h) => {
             let tools = solid_ops::hole_tools(h, sketches, planes, bodies)?;
             // A drill that only touches a face, pointing away, takes nothing out.
-            let volume = |bodies: &[solid_ops::Body]| bodies.iter().map(|b| b.3.compute_mass_props().map(|m| m.volume_mm3)).sum::<Result<f64, _>>();
-            let before = volume(bodies)?;
-            solid_ops::apply_tools(bodies, tools, (ExtrudeMode::Remove, &h.target_parts, h.merge_all), hidden, part_ids)?;
-            if before - volume(bodies)? < 1e-6 {
-                return Err(KernelError::Occt(solid_ops::HOLE_MISSES.into()));
-            }
+            solid_ops::apply_tools(bodies, tools, (ExtrudeMode::Remove, &h.target_parts, h.merge_all), hidden, part_ids).map_err(|e| match e {
+                KernelError::Occt(m) if m == solid_ops::CUT_MISSES => KernelError::Occt(solid_ops::HOLE_MISSES.into()),
+                e => e,
+            })?;
         }
         FeatureNode::Loft(l) => solid_ops::apply_loft(bodies, l, sketches, hidden, part_ids)?,
         FeatureNode::Surface(s) => solid_ops::apply_surface(bodies, s, sketches, planes, hidden, part_ids)?,

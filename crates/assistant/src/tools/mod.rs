@@ -14,6 +14,7 @@
 
 use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use inventia_math::{AssemblyMateKind, AssemblyMateSpec, DVec3};
 use inventia_protocol::cloud::{
@@ -39,7 +40,7 @@ mod study;
 mod versions;
 
 use geometry::{GeomRef, parse_ref};
-use node::NodeLink;
+use node::{LinkError, NodeLink};
 
 /// What the tools may do. Everything that writes is off unless asked for.
 #[derive(Clone, Debug, PartialEq)]
@@ -74,8 +75,8 @@ pub fn check_loopback(addr: &str) -> Result<(), String> {
 }
 
 /// Names of the tools, in `tools/list` order.
-pub const TOOL_NAMES: [&str; 25] = [
-    "list_documents", "create_document", "open_document", "create_tab", "get_snapshot", "get_geometry", "measure", "check_overlaps", "view", "batch", "add_sketch",
+pub const TOOL_NAMES: [&str; 26] = [
+    "list_documents", "create_document", "open_document", "create_tab", "get_snapshot", "get_geometry", "measure", "check_overlaps", "view", "wait", "batch", "add_sketch",
     "upsert_feature", "delete_items", "undo", "redo", "set_variables", "set_part", "insert_part", "add_mate", "script_api", "add_script", "make_drawing", "simulate", "versions", "export",
 ];
 /// Tools that answer in full with `detail: true`.
@@ -86,6 +87,12 @@ const WITH_DETAIL: [&str; 13] = [
 const LISTED: usize = 40;
 /// Parts named one by one in a short answer.
 const PARTS_NAMED: usize = 12;
+
+/// How long a call waits for the node before it says that it is still computing: programs that
+/// use the tools give up on silent ones.
+const PATIENCE: Duration = Duration::from_secs(45);
+/// The same for tools that do many things in one call.
+const LONG_PATIENCE: Duration = Duration::from_secs(200);
 
 /// Longest export file name accepted by `export`.
 const MAX_EXPORT_NAME: usize = 128;
@@ -214,6 +221,14 @@ pub fn tool_definitions(cfg: &ToolsConfig) -> Value {
                 "section": { "type": "object", "properties": { "axis": { "type": "string", "enum": ["x", "y", "z"] }, "at_mm": number("Position of the cut on that axis.") }, "required": ["axis", "at_mm"], "additionalProperties": false, "description": "Cut the model open; the half nearer to you is removed." },
                 "sketches": { "type": "boolean", "description": "true = draw every visible sketch, false = none (default: those no feature uses yet)." }
             }),
+            &[],
+            true,
+        ),
+        tool(
+            "wait",
+            "Wait or stop",
+            "Only after another tool answered that it is still computing: wait for its result, or stop it. Answers with what the tool changed.".into(),
+            json!({ "cancel": { "type": "boolean", "description": "Stop it instead; a stopped edit changes nothing." } }),
             &[],
             true,
         ),
@@ -412,13 +427,17 @@ pub struct Tools {
     last: Option<DocumentSnapshot>,
     /// The current call asked for full answers.
     detail: bool,
+    /// The state before a call the node has not finished, and the tool's name.
+    unfinished: Option<(String, Option<DocumentSnapshot>)>,
     /// Inside `batch`: `last` is current, and undo steps are joined at the end.
     in_batch: bool,
+    /// The current call gives up waiting then.
+    deadline: Instant,
 }
 
 impl Tools {
     pub fn new(cfg: ToolsConfig) -> Self {
-        Self { cfg, link: None, open_doc: None, target: None, read_only: false, last: None, detail: false, in_batch: false }
+        Self { cfg, link: None, open_doc: None, target: None, read_only: false, last: None, detail: false, unfinished: None, in_batch: false, deadline: Instant::now() }
     }
 
     pub fn config(&self) -> &ToolsConfig {
@@ -436,6 +455,7 @@ impl Tools {
     /// Work in this document and tab (the chat's document is the one on the user's screen).
     /// Reconnects when the node was restarted.
     pub fn bind(&mut self, doc_id: &str, target: &OpenTarget, tab_id: u64) -> Result<(), String> {
+        self.deadline = Instant::now() + PATIENCE;
         self.connect()?;
         if self.open_doc.as_deref() != Some(doc_id) || self.target.as_ref() != Some(target) {
             self.open_target(doc_id, target.clone())?;
@@ -454,7 +474,72 @@ impl Tools {
     /// Run tool `name`. `None` = no such tool.
     pub fn call(&mut self, name: &str, args: &Value) -> Option<Result<Output, String>> {
         self.in_batch = false;
-        TOOL_NAMES.contains(&name).then(|| self.run(name, args.clone()))
+        TOOL_NAMES.contains(&name).then(|| {
+            let patience = if matches!(name, "batch" | "simulate" | "make_drawing" | "check_overlaps") { LONG_PATIENCE } else { PATIENCE };
+            self.deadline = Instant::now() + patience;
+            if name != "wait" {
+                self.catch_up()?;
+            }
+            let before = self.last.clone();
+            let out = self.run(name, args.clone());
+            if self.link.as_ref().is_some_and(NodeLink::is_owed) && self.unfinished.is_none() {
+                self.unfinished = Some((name.to_string(), before));
+            }
+            out
+        })
+    }
+
+    /// Takes in the result of a call that was given up on.
+    fn catch_up(&mut self) -> Result<(), String> {
+        let Some((tool, before)) = self.unfinished.take() else { return Ok(()) };
+        let Some(link) = self.link.as_mut() else { return Ok(()) };
+        link.deadline = self.deadline;
+        match link.late_answers() {
+            Ok(frames) => {
+                if let Some(s) = last_snapshot(&frames) {
+                    self.last = Some(s.clone());
+                }
+                match first_error(&frames) {
+                    Some(e) => Err(format!("{tool}, which was still computing, did not work: {e}. This call was not run")),
+                    None => Ok(()),
+                }
+            }
+            Err(LinkError::Busy(m)) => {
+                self.unfinished = Some((tool, before));
+                Err(format!("{m}. This call was not run"))
+            }
+            Err(LinkError::Broken(m)) => {
+                self.forget_link();
+                Err(m)
+            }
+        }
+    }
+
+    fn wait(&mut self, args: &Value) -> ToolResult {
+        self.connect()?;
+        if args.get("cancel").and_then(Value::as_bool).unwrap_or(false)
+            && let Some(link) = self.link.as_mut()
+        {
+            link.cancel()?;
+        }
+        let unfinished = self.unfinished.clone();
+        self.catch_up().map_err(|e| e.trim_end_matches(". This call was not run").to_string())?;
+        if self.open_doc.is_none() {
+            return Ok(json!({ "done": "nothing is being computed" }));
+        }
+        let after = self.current()?;
+        Ok(match unfinished {
+            Some((tool, Some(before))) if before.active_tab_id == after.active_tab_id => json!({ "done": tool, "changes": self.changed(&before, &after) }),
+            Some((tool, _)) => json!({ "done": tool, "snapshot": tab_summary(&after, self.detail) }),
+            None => json!({ "done": "nothing is being computed" }),
+        })
+    }
+
+    fn forget_link(&mut self) {
+        // A broken link loses the node's binding to the open document too.
+        self.link = None;
+        self.open_doc = None;
+        self.unfinished = None;
     }
 
     fn run(&mut self, name: &str, mut args: Value) -> Result<Output, String> {
@@ -467,6 +552,7 @@ impl Tools {
         let args = &args;
         let json = match name {
             "view" => return self.view(args),
+            "wait" => self.wait(args),
             "batch" => self.batch(args),
             "list_documents" => self.list_documents(args),
             "create_document" => self.create_document(args),
@@ -510,13 +596,13 @@ impl Tools {
     fn node_call(&mut self, req: &ClientRequest) -> Result<Vec<ServerResponse>, String> {
         self.connect()?;
         let Some(link) = self.link.as_mut() else { return Err("no node connection".into()) };
-        let r = link.call(req);
-        if r.is_err() {
-            // A broken link loses the node's binding to the open document too.
-            self.link = None;
-            self.open_doc = None;
-        }
-        r
+        link.deadline = self.deadline;
+        link.call(req).map_err(|e| {
+            if matches!(e, LinkError::Broken(_)) {
+                self.forget_link();
+            }
+            e.into()
+        })
     }
 
     /// `req`'s snapshot (kept as `last`), or the node's error.
@@ -527,7 +613,17 @@ impl Tools {
         }
         // Some edits (moving an instance, a part's looks) are answered with only what changed.
         let frames = if last_snapshot(&frames).is_some() { frames } else { self.node_call(&ClientRequest::GetSnapshot)? };
-        let snap = last_snapshot(&frames).ok_or_else(|| first_error(&frames).unwrap_or_else(|| "the node sent no snapshot".into()))?.clone();
+        let mut snap = last_snapshot(&frames).ok_or_else(|| first_error(&frames).unwrap_or_else(|| "the node sent no snapshot".into()))?.clone();
+        // An older state while somebody's edit is computed (or the document opens).
+        while snap.computing {
+            if Instant::now() > self.deadline {
+                return Err(self.link.as_ref().map(NodeLink::busy_message).unwrap_or_default());
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            if let Some(s) = last_snapshot(&self.node_call(&ClientRequest::GetSnapshot)?) {
+                snap = s.clone();
+            }
+        }
         self.read_only = snap.read_only;
         self.last = Some(snap.clone());
         Ok(snap)
@@ -646,12 +742,19 @@ impl Tools {
         self.read_only |= last_snapshot(&frames).is_some_and(|s| s.read_only);
         let snapshot = last_snapshot(&frames).map(|s| tab_summary(s, self.detail));
         self.last = last_snapshot(&frames).cloned();
-        Ok(json!({
+        let mut out = json!({
             "document": document_summary(&info),
             "target": target,
             "read_only": self.read_only,
             "snapshot": snapshot,
-        }))
+        });
+        if self.last.as_ref().is_some_and(|s| s.computing) {
+            match self.snapshot_of(&ClientRequest::GetSnapshot) {
+                Ok(s) => out["snapshot"] = tab_summary(&s, self.detail),
+                Err(e) => out["computing"] = json!(e),
+            }
+        }
+        Ok(out)
     }
 
     fn create_tab(&mut self, args: &Value) -> ToolResult {

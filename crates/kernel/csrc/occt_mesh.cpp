@@ -27,6 +27,10 @@
 #include <BRepAdaptor_Curve.hxx>
 #include <GCPnts_UniformDeflection.hxx>
 #include <Poly_Triangulation.hxx>
+#include <NCollection_IndexedDataMap.hxx>
+#include <NCollection_List.hxx>
+#include <gp_Pnt2d.hxx>
+#include <Geom2d_Curve.hxx>
 #include <BRepGProp.hxx>
 #include <GProp_GProps.hxx>
 #include <STEPControl_Reader.hxx>
@@ -58,6 +62,51 @@
 
 extern "C" const char* occt_get_version(void) { return OCC_VERSION_COMPLETE; }
 
+namespace {
+
+/// Unit normal of the surface (not turned with the face) at `uv`; false where it has none (a pole).
+bool surface_normal(const BRepAdaptor_Surface& s, const gp_Pnt2d& uv, gp_Vec& n) {
+    gp_Pnt p;
+    gp_Vec du, dv;
+    s.D1(uv.X(), uv.Y(), p, du, dv);
+    n = du.Crossed(dv);
+    const double len = n.Magnitude();
+    if (len < 1e-9 * (du.Magnitude() * dv.Magnitude() + 1e-12) || len < 1e-14) return false;
+    n /= len;
+    return true;
+}
+
+/// Whether the two faces beside `edge` go on into each other (less than about 1 degree) all along.
+bool is_smooth(const TopoDS_Edge& edge,
+               const NCollection_IndexedDataMap<TopoDS_Shape, NCollection_List<TopoDS_Shape>, TopTools_ShapeMapHasher>& faces_of) {
+    const int at = faces_of.FindIndex(edge);
+    if (at == 0) return false;
+    TopoDS_Face f[2];
+    int n = 0;
+    for (const TopoDS_Shape& s : faces_of(at)) {
+        if (n == 2 || (n == 1 && s.IsSame(f[0]))) return false;
+        f[n++] = TopoDS::Face(s);
+    }
+    if (n != 2) return false;
+    double a[2], b[2];
+    occ::handle<Geom2d_Curve> c[2];
+    for (int i = 0; i < 2; ++i) {
+        c[i] = BRep_Tool::CurveOnSurface(edge, f[i], a[i], b[i]);
+        if (c[i].IsNull()) return false;
+    }
+    const BRepAdaptor_Surface s0(f[0], false), s1(f[1], false);
+    const bool turned = (f[0].Orientation() == TopAbs_REVERSED) != (f[1].Orientation() == TopAbs_REVERSED);
+    for (double t : {0.1, 0.35, 0.6, 0.85}) {
+        gp_Vec n0, n1;
+        if (!surface_normal(s0, c[0]->Value(a[0] + (b[0] - a[0]) * t), n0)) continue;
+        if (!surface_normal(s1, c[1]->Value(a[1] + (b[1] - a[1]) * t), n1)) continue;
+        if ((turned ? -n0.Dot(n1) : n0.Dot(n1)) < 0.99985) return false;
+    }
+    return true;
+}
+
+} // namespace
+
 extern "C" OcctShapeHandle* occt_copy_shape(const OcctShapeHandle* handle) {
     if (!handle) return nullptr;
     return new OcctShapeHandle{handle->shape, handle->names};
@@ -70,6 +119,7 @@ extern "C" void occt_free_mesh(OcctMeshBufferC* m) {
     if (!m) return;
     delete[] m->positions_xyz; delete[] m->normals_xyz; delete[] m->vertex_face_ids;
     delete[] m->indices; delete[] m->faces; delete[] m->edge_ids; delete[] m->edge_makers;
+    delete[] m->edge_smooth;
     delete[] m->edge_offsets; delete[] m->edge_points_xyz;
     std::memset(m, 0, sizeof(OcctMeshBufferC));
 }
@@ -83,7 +133,12 @@ extern "C" int occt_tessellate_shape(
     std::memset(out_mesh, 0, sizeof(OcctMeshBufferC));
 
     try {
-        BRepMesh_IncrementalMesh mesher(handle->shape, linear_deflection_mm, false, angular_deflection_rad, true);
+        occ::handle<StopWhenCancelled> stop;
+        IMeshTools_Parameters how;
+        how.Deflection = linear_deflection_mm;
+        how.Angle = angular_deflection_rad;
+        how.InParallel = true;
+        BRepMesh_IncrementalMesh mesher(handle->shape, how, StopWhenCancelled::range(stop));
         // Stable local face / edge ids from the persistent names.
         const naming::SubIds ids = naming::compute_ids(handle);
         const naming::ShapeIndex& face_map = ids.faces;
@@ -151,8 +206,15 @@ extern "C" int occt_tessellate_shape(
                 gp_Vec fn = (p2 - p1).Crossed(p3 - p1);
                 local_normals[i1 - 1] += fn; local_normals[i2 - 1] += fn; local_normals[i3 - 1] += fn;
             }
+            const bool exact = tri->HasUVNodes();
             for (int n_i = 0; n_i < nb_nodes; ++n_i) {
                 gp_Vec vn = local_normals[n_i];
+                gp_Vec true_n;
+                if (exact && surface_normal(surf, tri->UVNode(n_i + 1), true_n)) {
+                    if (rev) true_n.Reverse();
+                    // The triangles know on which side the material is.
+                    if (true_n.Dot(vn) > 0.0) vn = true_n;
+                }
                 double mag = vn.Magnitude();
                 if (mag > 1e-12) vn /= mag; else vn = gp_Vec(0, 0, 1);
                 nrm.push_back((float)vn.X()); nrm.push_back((float)vn.Y()); nrm.push_back((float)vn.Z());
@@ -163,6 +225,9 @@ extern "C" int occt_tessellate_shape(
 
         std::vector<uint32_t> e_ids, e_offsets;
         std::vector<uint64_t> e_makers;
+        std::vector<uint8_t> e_smooth;
+        NCollection_IndexedDataMap<TopoDS_Shape, NCollection_List<TopoDS_Shape>, TopTools_ShapeMapHasher> faces_of;
+        TopExp::MapShapesAndAncestors(handle->shape, TopAbs_EDGE, TopAbs_FACE, faces_of);
         std::vector<float> e_pts;
         e_offsets.push_back(0);
 
@@ -208,6 +273,7 @@ extern "C" int occt_tessellate_shape(
             if (after - before >= 2) {
                 e_ids.push_back(ids.edge_ids[e_i - 1]);
                 e_makers.insert(e_makers.end(), ids.edge_makers[e_i - 1].begin(), ids.edge_makers[e_i - 1].end());
+                e_smooth.push_back(is_smooth(edge, faces_of) ? 1 : 0);
                 e_offsets.push_back(after);
             } else {
                 e_pts.resize(before * 3);
@@ -227,6 +293,7 @@ extern "C" int occt_tessellate_shape(
         out_mesh->total_edge_points = e_pts.size() / 3;
         copy_buf(e_ids, out_mesh->edge_ids);
         copy_buf(e_makers, out_mesh->edge_makers);
+        copy_buf(e_smooth, out_mesh->edge_smooth);
         copy_buf(e_offsets, out_mesh->edge_offsets);
         copy_buf(e_pts, out_mesh->edge_points_xyz);
         return 1;

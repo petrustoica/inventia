@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod assembly;
+pub mod clients;
 #[cfg(test)]
 mod assembly_tests;
 #[cfg(test)]
@@ -11,6 +12,7 @@ mod inspect;
 mod simulation;
 pub use simulation::{SimDensityField, SimulationNotify, TopologyStudy};
 pub mod gateway;
+pub mod geometry_cache;
 pub mod hub;
 pub mod mesh_ledger;
 #[cfg(test)]
@@ -33,18 +35,19 @@ mod scale_tests;
 #[cfg(test)]
 mod review_tests;
 
+pub use clients::CollabHub;
 pub use node::{NodeHandle, start_node};
 
 use std::collections::HashMap;
 use std::net::ToSocketAddrs;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 use std::time::Instant;
 
 use log::warn;
 use serde::{Deserialize, Serialize};
-use inventia_kernel::{CadKernel, OcctKernel, PartOverrides, refresh_sketch_loops};
+use inventia_kernel::{CadKernel, KernelError, OcctKernel, PartOverrides, refresh_sketch_loops};
 use inventia_math::{DVec2, DVec3, DatumPlane, PlaneFrame3, RebuildMetrics};
 use inventia_protocol::{
     AssemblyInstance, BRepSceneMesh, BranchInfo, CatalogPartEntry, ClientRequest,
@@ -443,6 +446,8 @@ impl StudioTab {
                 self.preview_is_cut = out.preview_is_cut;
                 self.metrics = out.metrics;
             }
+            // Stopped half-way: what was built before stays.
+            Err(err @ KernelError::Cancelled) => self.last_error = Some(err.to_string()),
             Err(err) => {
                 // Nothing at all was built: serve no stale geometry or preview.
                 self.parts.clear();
@@ -854,6 +859,8 @@ pub struct ServerEngine {
     pub pending_replies: Vec<ServerResponse>,
     pub document: Option<DocumentInfo>,
     pub read_only: bool,
+    /// Snapshots carry no geometry (nothing is built yet).
+    pub outline_only: bool,
     pub sync_state: Option<DocSyncState>,
     /// Cross-document reference resolver (vault documents). `None` = legacy file paths only.
     pub resolver: Option<Arc<xref::Resolver>>,
@@ -940,6 +947,7 @@ impl ServerEngine {
             read_only: false,
             sync_state: None,
             resolver: None,
+            outline_only: false,
             xref_pending: AtomicBool::new(false),
             drag_undo_bases: HashMap::new(),
             eval_cache: std::sync::Mutex::new(HashMap::new()),
@@ -974,10 +982,16 @@ impl ServerEngine {
         self.tabs.drain(..).map(|t| (t.id, t.kernel)).collect()
     }
 
-    /// Like [`Self::from_document_state`], reusing what `kernels` (of the same document, opened
-    /// earlier) computed: only what changed since is computed again.
-    pub fn from_document_state_with(state: &DocumentState, resolver: Option<Arc<xref::Resolver>>, mut kernels: Kernels) -> Self {
-        let mut engine = Self::from_document_state(&DocumentState { tabs: Vec::new(), ..state.clone() }, resolver);
+    /// The engine of a document with nothing built yet ([`Self::build`]); snapshots show its
+    /// outline. What `kernels` (of the same document, opened earlier) computed is used again.
+    pub fn outline(state: &DocumentState, resolver: Option<Arc<xref::Resolver>>, mut kernels: Kernels) -> Self {
+        let mut engine = Self::new(Box::new(OcctKernel::default()));
+        engine.history_states.clear();
+        engine.history_log.clear();
+        engine.branches.clear();
+        engine.vault_backed = true;
+        engine.resolver = resolver;
+        engine.outline_only = true;
         engine.tabs = state
             .tabs
             .iter()
@@ -987,8 +1001,52 @@ impl ServerEngine {
                 Some(tab)
             })
             .collect();
-        engine.load_document_state(state);
+        engine.prepare_document_state(state);
         engine
+    }
+
+    /// Builds every tab, `first` before the others; `built` is told about each Part Studio as
+    /// soon as it is done.
+    pub fn build(&mut self, first: StudioTabId, built: &(dyn Fn(&StudioTab) + Sync)) {
+        self.outline_only = false;
+        self.epoch += 1;
+        // What the first tab shows comes from the tabs it uses.
+        let uses: std::collections::HashSet<StudioTabId> =
+            self.tabs.iter().filter(|t| t.id == first).flat_map(|t| t.assembly_instances.iter().map(|i| i.source_tab_id)).collect();
+        let mut jobs: Vec<&mut StudioTab> = self.tabs.iter_mut().filter(|t| t.is_part_studio()).collect();
+        // Taken from the end.
+        jobs.sort_by_key(|t| if t.id == first { 2 } else { u8::from(uses.contains(&t.id)) });
+        let threads = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(1, 4)).min(jobs.len());
+        if let Some(w) = inventia_kernel::work::Work::current() {
+            w.plan(jobs.iter().map(|t| t.features.len()).sum());
+        }
+        let run = |tab: &mut StudioTab| {
+            tab.rebuild();
+            built(tab);
+        };
+        if threads <= 1 || jobs.iter().filter(|t| !t.features.is_empty()).count() <= 1 {
+            jobs.into_iter().rev().for_each(run);
+        } else {
+            let work = inventia_kernel::work::Work::current().unwrap_or_default();
+            let jobs = std::sync::Mutex::new(jobs);
+            let next = || jobs.lock().unwrap_or_else(|p| p.into_inner()).pop();
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(|| work.run(|| std::iter::from_fn(next).for_each(run)));
+                }
+            });
+        }
+        // Tabs with Derived features need the other tabs and external documents.
+        let derived: Vec<StudioTabId> =
+            self.tabs.iter().filter(|t| !t.is_assembly && t.features.iter().any(|f| matches!(f, FeatureNode::Derived(_)))).map(|t| t.id).collect();
+        for id in derived {
+            self.rebuild_tab(id);
+        }
+        // Anchored mate references are resolved again from the loaded geometry (legacy mates are
+        // upgraded to anchors: their frames are consistent with the geometry they were saved with).
+        for i in 0..self.tabs.len() {
+            self.refresh_and_solve_assembly(i, true);
+        }
     }
 
     /// Initial state of a brand-new document (Part Studio 1 + Assembly 1).
@@ -1033,13 +1091,18 @@ impl ServerEngine {
     }
 
     pub fn load_document_state(&mut self, state: &DocumentState) {
+        self.prepare_document_state(state);
+        self.build(self.active_tab_default, &|_| {});
+    }
+
+    fn prepare_document_state(&mut self, state: &DocumentState) {
         self.epoch += 1;
-        self.load_state(&SavedProjectState { tabs: state.tabs.clone(), active_tab_id: state.active_tab_id });
+        self.prepare_state(&SavedProjectState { tabs: state.tabs.clone(), active_tab_id: state.active_tab_id });
         // The document's scripts, exactly (no built-ins; de-duplicated by uuid, last wins).
         self.custom_scripts = dedupe_custom_scripts(&state.custom_scripts);
         if self.tabs.is_empty() {
             let fresh = Self::initial_document_state();
-            self.load_state(&SavedProjectState { tabs: fresh.tabs, active_tab_id: 1 });
+            self.prepare_state(&SavedProjectState { tabs: fresh.tabs, active_tab_id: 1 });
         }
         if !self.tabs.iter().any(|t| t.id == self.active_tab_default) {
             self.active_tab_default = self.tabs[0].id;
@@ -1098,6 +1161,12 @@ impl ServerEngine {
     }
 
     pub fn load_state(&mut self, state: &SavedProjectState) {
+        self.prepare_state(state);
+        self.build(self.active_tab_default, &|_| {});
+    }
+
+    /// The tabs of `state`, without geometry.
+    fn prepare_state(&mut self, state: &SavedProjectState) {
         self.active_tab_default = state.active_tab_id;
         // A reload (sync pull, merge, restore) invalidates every in-progress drag base: the
         // poses it would restore belong to the replaced state.
@@ -1145,26 +1214,7 @@ impl ServerEngine {
             tab.datum_display = st.datum_display.clone();
             tab.hidden_connectors = st.hidden_connectors.clone();
 
-            if !tab.is_assembly {
-                tab.rebuild();
-            }
             self.tabs.push(tab);
-        }
-        // Second pass: tabs with Derived features need the engine-level rebuild (other tabs and
-        // external documents must be available first).
-        let derived_tabs: Vec<StudioTabId> = self
-            .tabs
-            .iter()
-            .filter(|t| !t.is_assembly && t.features.iter().any(|f| matches!(f, FeatureNode::Derived(_))))
-            .map(|t| t.id)
-            .collect();
-        for id in derived_tabs {
-            self.rebuild_tab(id);
-        }
-        // Re-resolve anchored mate references from the loaded geometry (legacy mates are upgraded
-        // to anchors: their frames are consistent with the geometry they were saved with).
-        for i in 0..self.tabs.len() {
-            self.refresh_and_solve_assembly(i, true);
         }
         self.observe_ids();
     }
@@ -1298,6 +1348,9 @@ impl ServerEngine {
         source_tab_id: StudioTabId,
         config_overrides: &[(String, f64)],
     ) -> Arc<Vec<PartBody>> {
+        if self.outline_only {
+            return Arc::default();
+        }
         let mut ov: Vec<String> = config_overrides.iter().map(|(k, v)| format!("{k}={:016x}", v.to_bits())).collect();
         ov.sort();
         let key = match external_doc_path {
@@ -1553,13 +1606,14 @@ impl ServerEngine {
             hidden_connector_ids: if tab.is_assembly { tab.hidden_connectors.clone() } else { Vec::new() },
             drawing: tab.drawing.clone(),
             drawing_views: self.drawing_views(tab).iter().map(|v| v.geometry.clone()).collect(),
-            drawing_annotations: tab.drawing.as_ref().map(|d| self.drawing_annotations(d)).unwrap_or_default(),
+            drawing_annotations: tab.drawing.as_ref().filter(|_| !self.outline_only).map(|d| self.drawing_annotations(d)).unwrap_or_default(),
             simulation: tab.simulation.clone(),
             simulation_run: tab.simulation.as_ref().map(|def| {
                 let mut run = tab.simulation_run.clone();
                 (run.mesh_up_to_date, run.contacts_up_to_date) = self.simulation_readiness(tab.id, def);
                 run
             }),
+            computing: false,
         };
         self.fill_vc_fields(&mut snap);
         snap
@@ -1932,6 +1986,7 @@ impl ServerEngine {
                 let snap = self.snapshot_for_tab(*active_tab_id, connected_clients);
                 (ServerResponse::Snapshot(Box::new(snap)), false)
             }
+            ClientRequest::CancelWork => (ServerResponse::Progress(None), false),
             ClientRequest::RequestMeshes { hashes } => (ServerResponse::Meshes { meshes: self.find_meshes(&hashes) }, false),
             ClientRequest::ReplicateInstance { source_instance_id, seed_mate_id, target_faces, target_edges } => self
                 .handle_replicate_instance(*active_tab_id, source_instance_id, seed_mate_id, target_faces, target_edges, connected_clients),
@@ -3120,14 +3175,6 @@ pub fn dedupe_custom_scripts(list: &[CustomScriptManifest]) -> Vec<CustomScriptM
     out
 }
 
-struct ClientHandle {
-    id: u64,
-    active_tab_id: StudioTabId,
-    sender: mpsc::Sender<ServerResponse>,
-    pub email: String,
-    pub spectating_target: Option<u64>,
-}
-
 /// `seeds` plus every feature that (transitively) depends on them (planes / sketches on a
 /// deleted plane, extrudes / revolves / sweeps of a deleted sketch, ...). Only ids present
 /// in `features` are returned.
@@ -3264,179 +3311,6 @@ impl ServerEngine {
         self.record_mutation(format!("{tab_name} : Rename Variable #{} to #{new_clean}", clean_name(old_name)));
         let snap = self.snapshot_for_tab(tab_id, connected_clients);
         (ServerResponse::Snapshot(Box::new(snap)), true)
-    }
-}
-
-pub struct CollabHub {
-    clients: HashMap<u64, ClientHandle>,
-    next_client_id: u64,
-}
-
-impl Default for CollabHub {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl CollabHub {
-    pub fn new() -> Self {
-        Self {
-            clients: HashMap::new(),
-            next_client_id: 1,
-        }
-    }
-
-    pub fn register(&mut self, active_tab_id: StudioTabId, sender: mpsc::Sender<ServerResponse>) -> u64 {
-        let id = self.next_client_id;
-        self.register_with_id(id, active_tab_id, sender, "engineer@inventia.cad".to_string());
-        id
-    }
-
-    /// Register with a node-global client id (connections move between sessions).
-    pub fn register_with_id(&mut self, id: u64, active_tab_id: StudioTabId, sender: mpsc::Sender<ServerResponse>, email: String) {
-        self.next_client_id = self.next_client_id.max(id + 1);
-        self.clients.insert(
-            id,
-            ClientHandle {
-                id,
-                active_tab_id,
-                sender,
-                email,
-                spectating_target: None,
-            },
-        );
-    }
-
-    pub fn contains(&self, client_id: u64) -> bool {
-        self.clients.contains_key(&client_id)
-    }
-
-    pub fn client_ids(&self) -> Vec<u64> {
-        self.clients.keys().copied().collect()
-    }
-
-    pub fn email_of(&self, client_id: u64) -> Option<String> {
-        self.clients.get(&client_id).map(|c| c.email.clone())
-    }
-
-    /// Send to every client of this session.
-    pub fn send_to_all(&self, resp: &ServerResponse) {
-        for c in self.clients.values() {
-            let _ = c.sender.send(resp.clone());
-        }
-    }
-
-    pub fn send_to(&self, client_id: u64, resp: ServerResponse) {
-        if let Some(c) = self.clients.get(&client_id) {
-            let _ = c.sender.send(resp);
-        }
-    }
-
-    pub fn unregister(&mut self, client_id: u64) {
-        self.clients.remove(&client_id);
-        for c in self.clients.values_mut() {
-            if c.spectating_target == Some(client_id) {
-                c.spectating_target = None;
-            }
-        }
-    }
-
-    pub fn set_active_tab(&mut self, client_id: u64, tab_id: StudioTabId) {
-        if let Some(c) = self.clients.get_mut(&client_id) {
-            c.active_tab_id = tab_id;
-        }
-    }
-
-    pub fn set_email(&mut self, client_id: u64, email: String) {
-        if let Some(c) = self.clients.get_mut(&client_id) {
-            c.email = email;
-        }
-    }
-
-    pub fn set_spectating(&mut self, client_id: u64, target: Option<u64>) {
-        if let Some(c) = self.clients.get_mut(&client_id) {
-            c.spectating_target = target;
-        }
-    }
-
-    pub fn build_peers_list(&self, engine: &ServerEngine) -> Vec<ConnectedPeerInfo> {
-        let mut list: Vec<ConnectedPeerInfo> = self
-            .clients
-            .values()
-            .map(|c| {
-                let active_tab_name = engine
-                    .tabs
-                    .iter()
-                    .find(|t| t.id == c.active_tab_id)
-                    .map(|t| t.name.clone())
-                    .unwrap_or_else(|| "Unknown Tab".to_string());
-                ConnectedPeerInfo {
-                    client_id: c.id,
-                    email: c.email.clone(),
-                    active_tab_id: c.active_tab_id,
-                    active_tab_name,
-                }
-            })
-            .collect();
-        list.sort_by_key(|p| p.client_id);
-        list
-    }
-
-    pub fn broadcast_peers_list(&self, engine: &ServerEngine) {
-        let peers = self.build_peers_list(engine);
-        for client in self.clients.values() {
-            let spectator_count_for_you = self
-                .clients
-                .values()
-                .filter(|other| other.spectating_target == Some(client.id))
-                .count() as u32;
-            let _ = client.sender.send(ServerResponse::PeersListUpdated {
-                peers: peers.clone(),
-                spectator_count_for_you,
-            });
-        }
-    }
-
-    pub fn forward_spectate_frame(&self, source_client_id: u64, frame: ServerResponse) {
-        for client in self.clients.values() {
-            if client.spectating_target == Some(source_client_id) {
-                let _ = client.sender.send(frame.clone());
-            }
-        }
-    }
-
-    pub fn client_count(&self) -> u32 {
-        self.clients.len() as u32
-    }
-
-    pub fn broadcast_snapshot_to_all(&self, engine: &ServerEngine) {
-        self.broadcast_snapshots(None, engine);
-    }
-
-    pub fn broadcast_snapshot_to_others(&self, exclude_client_id: u64, engine: &ServerEngine) {
-        self.broadcast_snapshots(Some(exclude_client_id), engine);
-    }
-
-    /// One snapshot build per distinct active tab; clients share it (meshes are `Arc`s, so the
-    /// per-client copy is shallow; each connection writer stubs meshes its client holds).
-    fn broadcast_snapshots(&self, exclude_client_id: Option<u64>, engine: &ServerEngine) {
-        let count = self.client_count();
-        let mut built: HashMap<StudioTabId, DocumentSnapshot> = HashMap::new();
-        for client in self.clients.values() {
-            if Some(client.id) == exclude_client_id {
-                continue;
-            }
-            let snap = built.entry(client.active_tab_id).or_insert_with(|| engine.snapshot_for_tab(client.active_tab_id, count));
-            let _ = client.sender.send(ServerResponse::Snapshot(Box::new(snap.clone())));
-        }
-    }
-
-    pub fn broadcast_response_to_others(&self, exclude_client_id: u64, resp: ServerResponse) {
-        for client in self.clients.values() {
-            if client.id != exclude_client_id {
-                let _ = client.sender.send(resp.clone());
-            }
-        }
     }
 }
 

@@ -53,33 +53,14 @@ impl TcpConnect for RpcClientHandle {
 }
 
 fn connect_with(addr: String, allow_autospawn: bool, force_sign_in: bool) -> RpcClientHandle {
-    let mut spawn_error = None;
     let is_local = addr.starts_with("127.0.0.1") || addr.starts_with("localhost");
-
     let respawn = allow_autospawn && is_local;
-
-    if probe_server(&addr) {
-        info!("Connected to existing CAD server at {addr}");
-    } else if respawn {
-        kill_stale_local_servers(&addr);
-        match try_spawn_local_server(&addr) {
-            Ok(_) => {
-                for _ in 0..10 {
-                    thread::sleep(Duration::from_millis(40));
-                    if probe_server(&addr) {
-                        break;
-                    }
-                }
-            }
-            Err(e) => spawn_error = Some(e),
-        }
-    }
 
     // No `GetSnapshot` here or on reconnect: the node refuses engine requests before an
     // `OpenDocument` ("No document is open"), and opening / re-binding a document already
     // answers with a snapshot (`CloudState::on_connected` re-binds after a reconnect).
     RpcClientHandle::with_transport(move |link| {
-        thread::spawn(move || network_worker(addr, link, force_sign_in, respawn, spawn_error));
+        thread::spawn(move || network_worker(addr, link, force_sign_in, respawn));
         Box::new(TcpTransport)
     })
 }
@@ -109,59 +90,30 @@ fn connect_node(addr: &str, timeout: Duration, tls: &Result<ClientTls, String>) 
     }
 }
 
-fn probe_server(addr: &str) -> bool {
-    if let Ok(mut stream) = connect_node(addr, Duration::from_millis(150), &node_tls()) {
-        let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
-        if write_frame(&mut stream, &ClientRequest::Ping).is_ok() {
-            for _ in 0..4 {
-                match read_frame::<_, ServerResponse>(&mut stream) {
-                    // A node from another build answers Ping but speaks a different
-                    // protocol: treat it as absent so it gets replaced.
-                    Ok(ServerResponse::Pong { protocol_version, .. }) => {
-                        return protocol_version == inventia_protocol::WIRE_PROTOCOL_VERSION;
-                    }
-                    Ok(_) => continue,
-                    Err(_) => return false,
-                }
-            }
+/// How long a node may take to say which version it is. It answers that also while it computes.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Asks a local node for its version. `Err` = why this program cannot use it. A node that is
+/// already running is never stopped: others may be working with it.
+fn say_hello(stream: &mut NetStream, addr: &str) -> Result<(), String> {
+    let _ = stream.set_read_timeout(Some(HELLO_TIMEOUT));
+    let silent = |e: inventia_protocol::ProtocolError| format!("The Inventia server at {addr} does not answer ({e}); still trying");
+    write_frame(stream, &ClientRequest::Ping).map_err(silent)?;
+    let version = loop {
+        if let ServerResponse::Pong { protocol_version, .. } = read_frame::<_, ServerResponse>(stream).map_err(silent)? {
+            break protocol_version;
         }
+    };
+    let _ = stream.set_read_timeout(None);
+    let mine = inventia_protocol::WIRE_PROTOCOL_VERSION;
+    if version == mine {
+        return Ok(());
     }
-    false
-}
-
-/// Stop a stale local NODE bound to exactly `addr` (e.g. left over from an older build).
-/// Never touches hubs or nodes on other addresses: only processes whose command line
-/// contains `--bind <addr>` and not `--hub` are stopped.
-#[cfg(windows)]
-pub fn kill_stale_local_servers(addr: &str) {
-    // Only plain host:port values are interpolated into the PowerShell command.
-    if !addr.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '[' | ']' | '-')) {
-        return;
-    }
-    let script = format!(
-        "Get-CimInstance Win32_Process -Filter \"Name='inventia-server.exe'\" |          Where-Object {{ $_.CommandLine -like '*--bind {addr}*' -and $_.CommandLine -notlike '*--hub*' }} |          ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}"
-    );
-    let _ = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    thread::sleep(Duration::from_millis(150));
-}
-
-#[cfg(not(windows))]
-pub fn kill_stale_local_servers(addr: &str) {
-    let pattern = format!("inventia-server --bind {addr}");
-    let _ = Command::new("pkill")
-        .args(["-f", &pattern])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    thread::sleep(Duration::from_millis(150));
+    let other = if version < mine { "An older" } else { "A newer" };
+    Err(format!(
+        "{other} Inventia server is still running at {addr} (version {version}, this program needs {mine}). Close the other Inventia windows and AI agents that use it: \
+         it then ends by itself and this window goes on"
+    ))
 }
 
 /// Why a remote-node sign-in did not succeed.
@@ -210,11 +162,12 @@ fn gateway_sign_in(stream: &mut NetStream, auth: &GatewayAuth) -> Result<(String
 /// How long a respawned node gets to start listening before another one is started.
 const RESPAWN_INTERVAL: Duration = Duration::from_secs(10);
 
-/// `respawn`: start the local node again when it is gone (it crashed, or it exited as unused just
-/// as this client connected). `spawn_error`: why it could not be started, added to every "Cannot
-/// reach" reason.
-fn network_worker(addr: String, link: TransportLink, force_sign_in: bool, respawn: bool, mut spawn_error: Option<String>) {
-    let mut last_spawn = Instant::now();
+/// `respawn`: start the local node when there is none (nobody runs it, it crashed, or it exited
+/// as unused just as this client connected).
+fn network_worker(addr: String, link: TransportLink, force_sign_in: bool, respawn: bool) {
+    let mut last_spawn: Option<Instant> = None;
+    // Why it could not be started, added to every "Cannot reach" reason.
+    let mut spawn_error: Option<String> = None;
     let tls = node_tls();
     if let Err(e) = &tls {
         warn!("{e}");
@@ -227,11 +180,17 @@ fn network_worker(addr: String, link: TransportLink, force_sign_in: bool, respaw
         let stream = match connect_node(&addr, Duration::from_secs(5), &tls) {
             Ok(s) => s,
             Err(e) => {
-                // Without `kill_stale_local_servers`: another window may have started it already
-                // (a second node cannot bind the address and exits).
-                if respawn && last_spawn.elapsed() >= RESPAWN_INTERVAL {
-                    last_spawn = Instant::now();
+                // Another window may have started it already: a second node cannot bind the
+                // address and exits.
+                if respawn && last_spawn.is_none_or(|t| t.elapsed() >= RESPAWN_INTERVAL) {
+                    let first = last_spawn.replace(Instant::now()).is_none();
                     spawn_error = try_spawn_local_server(&addr).err();
+                    if first && spawn_error.is_none() {
+                        if !link.wait(Duration::from_millis(60)) {
+                            break;
+                        }
+                        continue;
+                    }
                 }
                 // A changed certificate is refused loudly (shown as is) and retried slowly.
                 let mismatch = e.starts_with(transport::PIN_MISMATCH_PREFIX);
@@ -244,7 +203,8 @@ fn network_worker(addr: String, link: TransportLink, force_sign_in: bool, respaw
                     format!("Cannot reach {addr}: {e}")
                 };
                 link.emit(NetEvent::Disconnected { reason });
-                let wait = Duration::from_millis(if mismatch { 5000 } else { 500 });
+                let starting = last_spawn.is_some_and(|t| t.elapsed() < Duration::from_secs(3));
+                let wait = Duration::from_millis(if mismatch { 5000 } else if starting { 60 } else { 500 });
                 if !link.wait(wait) {
                     break;
                 }
@@ -293,6 +253,16 @@ fn network_worker(addr: String, link: TransportLink, force_sign_in: bool, respaw
                     continue;
                 }
             }
+        }
+
+        if !remote && let Err(reason) = say_hello(&mut stream, &addr) {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            warn!("{reason}");
+            link.emit(NetEvent::Disconnected { reason });
+            if !link.wait(Duration::from_secs(1)) {
+                break;
+            }
+            continue;
         }
 
         link.on_connected(&addr);
@@ -455,7 +425,8 @@ mod tests {
                 thread::spawn(move || {
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
                     while let Ok(req) = read_frame::<_, ClientRequest>(&mut stream) {
-                        if tx.send(req).is_err() {
+                        let pong = ServerResponse::Pong { kernel_version: "fake".into(), protocol_version: inventia_protocol::WIRE_PROTOCOL_VERSION };
+                        if matches!(req, ClientRequest::Ping) && write_frame(&mut stream, &pong).is_err() || tx.send(req).is_err() {
                             break;
                         }
                     }
@@ -485,6 +456,30 @@ mod tests {
         }
         assert!(got.iter().any(|r| matches!(r, ClientRequest::Ping)), "the connection carries requests: {got:?}");
         assert!(!got.iter().any(|r| matches!(r, ClientRequest::GetSnapshot)), "no GetSnapshot before OpenDocument: {got:?}");
+    }
+
+    /// A node of another version is left alone, and used as soon as a fitting one is there.
+    #[test]
+    fn a_node_of_another_version_is_waited_for() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap().to_string();
+        thread::spawn(move || {
+            for (i, stream) in listener.incoming().enumerate() {
+                let Ok(mut stream) = stream else { continue };
+                let protocol_version = inventia_protocol::WIRE_PROTOCOL_VERSION - u32::from(i == 0);
+                thread::spawn(move || {
+                    while read_frame::<_, ClientRequest>(&mut stream).is_ok() {
+                        let _ = write_frame(&mut stream, &ServerResponse::Pong { kernel_version: "fake".into(), protocol_version });
+                    }
+                });
+            }
+        });
+        let handle = RpcClientHandle::connect_or_spawn(addr, true);
+        match next_event(&handle, 5) {
+            Some(NetEvent::Disconnected { reason }) => assert!(reason.contains("older Inventia server is still running"), "{reason}"),
+            _ => panic!("says why it cannot connect"),
+        }
+        assert!(matches!(next_event(&handle, 5), Some(NetEvent::Connected { .. })), "goes on by itself");
     }
 
     /// Next `NetEvent` within `secs`, skipping `Response`s.

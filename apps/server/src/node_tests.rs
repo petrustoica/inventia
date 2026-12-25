@@ -1722,3 +1722,130 @@ fn trusted_scripts_are_remembered_by_the_node() {
     node.join();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A plate with a row of pins, each its own feature: changing the plate computes them all again.
+fn pins_on_a_plate(c: &mut Client, pins: u64) -> (DocumentSnapshot, u64) {
+    use inventia_math::{DVec2, DatumPlane, PlaneFrame3, SketchCurve};
+    use inventia_protocol::{ExtrudeData, ExtrudeMode, SketchData, SketchPlaneRef};
+    let extrude = |id, sketch_id, depth_mm, mode| {
+        FeatureNode::Extrude(ExtrudeData {
+            id, name: format!("Extrude {id}"), sketch_id, selected_regions: vec![], selected_faces: vec![], depth_mm, symmetric: false, mode,
+            target_parts: vec![], merge_all: true, offset_mm: 0.0, depth_expr: None, offset_expr: None,
+        })
+    };
+    let mut plate = SketchData::new(0, "Plate".into(), SketchPlaneRef::Datum(DatumPlane::Top));
+    plate.points = [[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]].map(DVec2::from_array).to_vec();
+    plate.curves = (0..4).map(|i| SketchCurve::Line { id: i as u32 + 1, start_idx: i, end_idx: (i + 1) % 4 }).collect();
+    plate.recompute_loops();
+    let feature = |c: &mut Client, f| {
+        let s = c.request_snapshot(ClientRequest::UpsertFeature { feature: f });
+        (s.features.last().unwrap().id(), s)
+    };
+    let (sketch, _) = feature(c, FeatureNode::Sketch(plate));
+    let (body, mut last) = feature(c, extrude(0, sketch, 5.0, ExtrudeMode::New));
+    let frame = PlaneFrame3 { origin: glam::DVec3::new(0.0, 0.0, 2.0), ..PlaneFrame3::from_datum(DatumPlane::Top) };
+    for i in 0..pins {
+        let mut s = SketchData::new(0, format!("Pin {i}"), SketchPlaneRef::CustomPlane { plane_id: 0, frame });
+        s.points = vec![DVec2::new(4.0 + (i % 12) as f64 * 8.0, 4.0 + (i / 12) as f64 * 8.0)];
+        s.curves = vec![SketchCurve::Circle { id: 1, center_idx: 0, radius_mm: 2.0 }];
+        s.recompute_loops();
+        let (sketch, _) = feature(c, FeatureNode::Sketch(s));
+        last = feature(c, extrude(0, sketch, 20.0, ExtrudeMode::Add)).1;
+    }
+    assert_eq!(last.last_error, None);
+    (last, body)
+}
+
+/// While one client's edit is computed, others open the document, change tabs, list documents
+/// and leave, and anybody may stop it: then nothing is changed.
+#[test]
+fn a_long_computation_blocks_nobody_and_can_be_stopped() {
+    let dir = temp_dir("busy");
+    let node = start(&dir);
+    let mut a = Client::connect(node.local_addr);
+    let doc = new_local_doc(&mut a, "Pins");
+    let (before, body) = pins_on_a_plate(&mut a, 60);
+    let FeatureNode::Extrude(mut plate) = before.features.iter().find(|f| f.id() == body).unwrap().clone() else { panic!() };
+    let old_depth = plate.depth_mm;
+    plate.depth_mm = 6.5;
+
+    // Not waited for.
+    write_frame(&mut a.s, &ClientRequest::UpsertFeature { feature: FeatureNode::Extrude(plate) }).unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+
+    let quick = |what: &str, f: &mut dyn FnMut()| {
+        let t0 = Instant::now();
+        f();
+        assert!(t0.elapsed() < Duration::from_millis(1500), "{what} took {:?}", t0.elapsed());
+    };
+    let mut b = Client::connect(node.local_addr);
+    let assembly = before.tabs[1].id;
+    let mut shown = DocumentSnapshot::default();
+    quick("opening", &mut || {
+        let out = b.call(ClientRequest::Cloud(CloudRequest::OpenDocument { doc_id: doc.doc_id.clone(), target: OpenTarget::Branch("main".into()) }));
+        shown = Client::last_snapshot(&out).expect("the state before the edit");
+    });
+    assert!(shown.computing, "marked as older");
+    assert_eq!(shown.parts.len(), 1);
+    quick("changing tabs", &mut || assert_eq!(b.request_snapshot(ClientRequest::SelectTab { tab_id: assembly }).active_tab_id, assembly));
+
+    // The client that computes gets at its documents too.
+    write_frame(&mut a.s, &ClientRequest::Cloud(CloudRequest::ListDocuments { filter: DocFilter { scope: DocScope::All, search: String::new(), remote_id: None } })).unwrap();
+    quick("listing", &mut || while !matches!(read_frame(&mut a.s).unwrap(), ServerResponse::Cloud(CloudResponse::Documents { .. })) {});
+
+    write_frame(&mut b.s, &ClientRequest::CancelWork).unwrap();
+    quick("stopping", &mut || loop {
+        if let ServerResponse::Error { message } = read_frame(&mut a.s).unwrap() {
+            assert!(message.contains("nothing was changed"), "{message}");
+            break;
+        }
+    });
+    let after = a.snapshot();
+    let after = if after.computing { std::thread::sleep(Duration::from_secs(2)); a.snapshot() } else { after };
+    assert_eq!(after.last_error, None);
+    assert!(after.features.iter().any(|f| matches!(f, FeatureNode::Extrude(e) if e.id == body && e.depth_mm == old_depth)), "the edit is gone");
+    assert_eq!(after.parts[0].mass_props.volume_mm3, before.parts[0].mass_props.volume_mm3);
+    assert_eq!(after.undo_depth, before.undo_depth);
+
+    drop((a, b));
+    node.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A document that opens slowly shows its features first and its parts when they are done; two
+/// clients that open it at once wait for the same computation.
+#[test]
+fn opening_shows_the_outline_first() {
+    let dir = temp_dir("outline");
+    let doc_id = {
+        let node = start(&dir);
+        let mut a = Client::connect(node.local_addr);
+        let doc = new_local_doc(&mut a, "Pins");
+        pins_on_a_plate(&mut a, 60);
+        drop(a);
+        node.shutdown();
+        doc.doc_id
+    };
+    let node = start(&dir);
+    let open = |addr| {
+        let mut c = Client::connect(addr);
+        let out = c.call(ClientRequest::Cloud(CloudRequest::OpenDocument { doc_id: doc_id.clone(), target: OpenTarget::Branch("main".into()) }));
+        let first = Client::last_snapshot(&out).expect("a snapshot");
+        assert_eq!(first.features.len(), 122);
+        let mut s = first;
+        let t0 = Instant::now();
+        while s.computing {
+            assert!(t0.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(50));
+            s = c.snapshot();
+        }
+        assert_eq!(s.parts.len(), 1, "{:?}", s.last_error);
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| open(node.local_addr));
+        s.spawn(|| open(node.local_addr));
+    });
+    assert!(node.node.session_count() <= 1);
+    node.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

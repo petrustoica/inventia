@@ -420,6 +420,10 @@ pub fn evaluate_part_studio(
     let mut temp_kernel = OcctKernel::new(0.15, 0.25);
     temp_kernel.part_ids = inventia_kernel::PartIds::from_entries(part_ids);
     let snap = temp_kernel.rebuild_with_variables(&mut feats, None, &variables);
+    // Not a partial result: it would be cached.
+    if inventia_kernel::work::is_cancelled() {
+        return Err("stopped before it was finished".into());
+    }
     let mut parts = snap.parts;
     for f in features {
         if let FeatureNode::Derived(d) = f {

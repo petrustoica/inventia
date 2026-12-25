@@ -14,7 +14,7 @@ serde_json = { workspace = true, features = ["float_roundtrip"] }
 thiserror.workspace = true
 log.workspace = true
 rusqlite = { version = "0.43", features = ["bundled"] }
-blake3 = "1.5"
+blake3.workspace = true
 argon2 = "0.5"
 getrandom = "0.2"
 hex = "0.4"

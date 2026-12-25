@@ -2215,11 +2215,15 @@ dependencies = [
 name = "inventia-kernel"
 version = "0.0.1"
 dependencies = [
+ "bincode",
+ "blake3",
  "cc",
  "glam",
  "inventia-math",
  "inventia-protocol",
  "inventia-script",
+ "log",
+ "serde",
  "serde_json",
  "thiserror 2.0.21",
 ]

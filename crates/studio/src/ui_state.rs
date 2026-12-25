@@ -508,6 +508,8 @@ pub struct ClientUiState {
     // Live collaboration and spectating
     pub connected_peers: Vec<inventia_protocol::ConnectedPeerInfo>,
     pub spectator_count_for_you: u32,
+    /// A long computation on the open document, as the server last reported it.
+    pub work: Option<inventia_protocol::WorkProgress>,
     pub spectating_client_id: Option<u64>,
     pub spectated_cursor_world_mm: Option<[f64; 3]>,
     pub live_peers_popup_open: bool,
@@ -762,6 +764,7 @@ impl ClientUiState {
             last_selected_instance_anchor: None,
             connected_peers: Vec::new(),
             spectator_count_for_you: 0,
+            work: None,
             spectating_client_id: None,
             spectated_cursor_world_mm: None,
             live_peers_popup_open: false,

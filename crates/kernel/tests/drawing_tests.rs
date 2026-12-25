@@ -238,3 +238,110 @@ fn face_on_arcs_stay_exact_arcs_with_the_right_sweep() {
     let dxf = sheet_to_dxf(&DrawingSheet::default(), &[PlacedView { projection: top, scale: 1.0, position_mm: [50.0, 50.0], name: String::new(), texts: Vec::new() }], &[]).unwrap();
     assert!(dxf.contains("0\nARC\n8\nVISIBLE\n10\n50.000000\n20\n50.000000\n30\n0.0\n40\n10.000000\n50\n0.000000\n51\n180.000000\n"), "{dxf}");
 }
+
+/// Lengths of the visible and hidden lines, without telling curve kinds apart.
+fn lengths(v: &ProjectedView) -> [f64; 2] {
+    let of = |c: &ViewCurve| match c {
+        ViewCurve::Line { a, b } => (*b - *a).length(),
+        ViewCurve::Circle { radius, .. } => std::f64::consts::TAU * radius,
+        ViewCurve::Arc { radius, start_rad, end_rad, .. } => radius * (end_rad - start_rad),
+        ViewCurve::Polyline(p) => p.windows(2).map(|w| (w[1] - w[0]).length()).sum(),
+    };
+    [&v.visible, &v.hidden].map(|l| l.iter().map(of).sum())
+}
+
+#[test]
+fn the_projection_of_a_mesh_shows_the_same_as_the_exact_one() {
+    use inventia_kernel::mesh_view::{PlacedMesh, project_meshes};
+    let kernel = block_with_hole();
+    let body = kernel.cached_bodies[0].3.tessellate(0.05, 0.1).expect("mesh");
+    let mesh = PlacedMesh { mesh: &body, rotation: glam::DQuat::IDENTITY, translation: glam::DVec3::ZERO };
+    for (direction, exact) in views(&kernel) {
+        let (toward, up) = direction.view_axes();
+        let v = project_meshes(&[&mesh], glam::DVec3::from_array(toward), glam::DVec3::from_array(up)).expect("projection");
+        let ([ev, eh], [mv, mh]) = (lengths(&exact), lengths(&v));
+        assert!((ev - mv).abs() < 0.01 * ev, "{direction:?} visible: exact {ev}, mesh {mv}\n{:#?}\n{:#?}", exact.visible, v.visible);
+        assert!((eh - mh).abs() < 0.02 * (eh + ev), "{direction:?} hidden: exact {eh}, mesh {mh}\n{:#?}\n{:#?}", exact.hidden, v.hidden);
+        if direction == DrawingViewDirection::Top {
+            assert!(v.visible.iter().any(|c| matches!(c, ViewCurve::Circle { radius, .. } if (radius - 4.0).abs() < 1e-3)), "a circle stays one: {:?}", v.visible);
+        }
+    }
+}
+
+/// Points of a curve.
+fn points(c: &ViewCurve) -> Vec<DVec2> {
+    let round = |center: DVec2, r: f64, from: f64, to: f64| (0..=200).map(|i| center + DVec2::from_angle(from + (to - from) * f64::from(i) / 200.0) * r).collect();
+    match c {
+        ViewCurve::Line { a, b } => (0..=20).map(|i| a.lerp(*b, f64::from(i) / 20.0)).collect(),
+        ViewCurve::Circle { center, radius } => round(*center, *radius, 0.0, std::f64::consts::TAU),
+        ViewCurve::Arc { center, radius, start_rad, end_rad } => round(*center, *radius, *start_rad, *end_rad),
+        ViewCurve::Polyline(p) => p.clone(),
+    }
+}
+
+/// How far a line of `of` gets from every line of `from`.
+fn farthest(of: &[ViewCurve], from: &[ViewCurve]) -> f64 {
+    let lines: Vec<Vec<DVec2>> = from.iter().map(points).collect();
+    let near = |p: DVec2| {
+        let to = |w: &[DVec2]| {
+            let d = w[1] - w[0];
+            (w[0] + d * ((p - w[0]).dot(d) / d.length_squared().max(1e-18)).clamp(0.0, 1.0) - p).length()
+        };
+        lines.iter().flat_map(|l| l.windows(2).map(to)).fold(f64::INFINITY, f64::min)
+    };
+    of.iter().flat_map(points).map(near).fold(0.0, f64::max)
+}
+
+/// Rounded edges: no line where the round part begins, except where it is the outline.
+#[test]
+fn rounded_edges_look_the_same_from_the_mesh() {
+    use inventia_kernel::mesh_view::{PlacedMesh, project_meshes};
+    let kernel = block_with_hole();
+    let block = &kernel.cached_bodies[0].3;
+    let mesh = block.tessellate(0.05, 0.1).expect("mesh");
+    let edges: Vec<inventia_protocol::EdgeRef> = mesh
+        .edges
+        .iter()
+        .filter(|e| e.points_mm.len() == 2 && e.points_mm.iter().any(|p| p[2] > 5.0))
+        .map(|e| {
+            let (a, b) = (e.points_mm[0], e.points_mm[1]);
+            inventia_protocol::EdgeRef {
+                part_id: e.part_id,
+                edge_id: e.edge_id,
+                local_edge_index: e.local_edge_index,
+                midpoint_mm: std::array::from_fn(|i| 0.5 * f64::from(a[i] + b[i])),
+                pin: Default::default(),
+            }
+        })
+        .collect();
+    assert_eq!(edges.len(), 8, "four upright edges and four on top");
+    let (round, problem) = block.fillet_edges(&edges, 2.0, 77).expect("fillet");
+    assert!(problem.is_none(), "{problem:?}");
+    let mesh = round.tessellate(0.02, 0.1).expect("mesh");
+    let mesh = PlacedMesh { mesh: &mesh, rotation: glam::DQuat::IDENTITY, translation: glam::DVec3::ZERO };
+    for direction in [DrawingViewDirection::Front, DrawingViewDirection::Top, DrawingViewDirection::Right, DrawingViewDirection::Iso] {
+        let (toward, up) = direction.view_axes();
+        let exact = inventia_kernel::drawing::project_shapes(&[&round], direction).expect("exact");
+        let v = project_meshes(&[&mesh], glam::DVec3::from_array(toward), glam::DVec3::from_array(up)).expect("projection");
+        let (extra, missing) = (farthest(&v.visible, &exact.visible), farthest(&exact.visible, &v.visible));
+        assert!(extra < 0.05, "{direction:?}: a line {extra} mm from any true one");
+        assert!(missing < 0.05, "{direction:?}: a line is missing, {missing} mm from any drawn one");
+    }
+}
+
+#[test]
+fn a_body_in_front_hides_the_one_behind() {
+    use inventia_kernel::mesh_view::{PlacedMesh, project_meshes};
+    let kernel = block_with_hole();
+    let mesh = kernel.cached_bodies[0].3.tessellate(0.05, 0.1).expect("mesh");
+    let at = |y: f64| PlacedMesh { mesh: &mesh, rotation: glam::DQuat::IDENTITY, translation: glam::DVec3::new(10.0, y, 0.0) };
+    let (toward, up) = DrawingViewDirection::Front.view_axes();
+    let (toward, up) = (glam::DVec3::from_array(toward), glam::DVec3::from_array(up));
+    let one = lengths(&project_meshes(&[&at(0.0)], toward, up).unwrap());
+    let both = lengths(&project_meshes(&[&at(0.0), &at(100.0)], toward, up).unwrap());
+    assert!((one[0] - both[0]).abs() < 1e-3, "nothing of the second body shows: {one:?} {both:?}");
+    // Moved aside by half its length, half of it shows: two edges of 20 and one side of 10.
+    let aside = PlacedMesh { mesh: &mesh, rotation: glam::DQuat::IDENTITY, translation: glam::DVec3::new(30.0, 100.0, 0.0) };
+    let both = lengths(&project_meshes(&[&at(0.0), &aside], toward, up).unwrap());
+    assert!((both[0] - one[0] - 50.0).abs() < 0.01, "{one:?} {both:?}");
+}

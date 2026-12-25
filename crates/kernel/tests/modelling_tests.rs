@@ -97,6 +97,58 @@ fn a_hole_that_points_away_from_the_part_says_so() {
     }
 }
 
+// ---------------------------------------------------------------- many at once
+
+/// Pins of radius 1, at the given places.
+fn pins(id: FeatureId, z: f64, places: &[[f64; 2]]) -> SketchData {
+    let mut all = circle(id, plane_at(z), places[0], 1.0);
+    for (i, c) in places.iter().enumerate().skip(1) {
+        all.points.push(DVec2::from_array(*c));
+        all.curves.push(inventia_math::SketchCurve::Circle { id: 100 + i as u32, center_idx: all.points.len() - 1, radius_mm: 1.0 });
+    }
+    all.recompute_loops();
+    all
+}
+
+#[test]
+fn a_row_of_pins_joins_what_it_touches() {
+    // Two plates 5 mm apart in X; the pins stand on them, one stands beside them.
+    let mut second = rect(3, TOP, 10.0, 10.0);
+    second.points.iter_mut().for_each(|p| p.x += 15.0);
+    second.recompute_loops();
+    let mut f = plate(10.0, 10.0, 2.0);
+    f.extend([FeatureNode::Sketch(second), FeatureNode::Extrude(extrude(4, 3, 2.0, ExtrudeMode::New))]);
+    f.push(FeatureNode::Sketch(pins(5, 2.0, &[[3.0, 3.0], [7.0, 7.0], [18.0, 3.0], [40.0, 3.0]])));
+    f.push(FeatureNode::Extrude(ExtrudeData { merge_all: true, ..extrude(6, 5, 4.0, ExtrudeMode::Add) }));
+    let p = ok(f);
+    let pin = PI * 4.0;
+    let mut got: Vec<f64> = p.iter().map(volume).collect();
+    got.sort_by(f64::total_cmp);
+    assert_eq!(got.len(), 3, "the two plates stay apart: {got:?}");
+    near(got[0], pin, 1e-6);
+    near(got[1], 200.0 + pin, 1e-6);
+    near(got[2], 200.0 + 2.0 * pin, 1e-6);
+}
+
+#[test]
+fn cuts_say_so_when_they_change_nothing() {
+    let cut = |z: f64, depth: f64| {
+        let mut f = plate(20.0, 20.0, 5.0);
+        f.push(FeatureNode::Sketch(circle(3, plane_at(z), [10.0, 10.0], 2.0)));
+        f.push(FeatureNode::Extrude(ExtrudeData { merge_all: true, ..extrude(4, 3, depth, ExtrudeMode::Remove) }));
+        f
+    };
+    near(volume(&ok(cut(0.0, 5.0))[0]), 2000.0 - PI * 20.0, 1e-6);
+    assert!(error(cut(5.0, 5.0)).contains("does not meet any part"));
+    // Splitting in two counts, however little it takes out.
+    let mut f = plate(20.0, 20.0, 5.0);
+    let mut slit = rect(3, TOP, 0.05, 20.0);
+    slit.points.iter_mut().for_each(|p| p.x += 10.0);
+    slit.recompute_loops();
+    f.extend([FeatureNode::Sketch(slit), FeatureNode::Extrude(ExtrudeData { merge_all: true, ..extrude(4, 3, 5.0, ExtrudeMode::Remove) })]);
+    assert_eq!(ok(f).len(), 2);
+}
+
 // ---------------------------------------------------------------- lofts
 
 fn loft(sections: Vec<LoftSection>) -> LoftData {

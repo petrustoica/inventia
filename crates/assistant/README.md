@@ -5,7 +5,7 @@ AI access to Inventia: the CAD tools an agent works with, and the chat with a mo
 ## Tools (`tools/`, always built)
 Shared by `inventia-mcp` and the chat; the list, the rules for references, reported changes and units are in [`apps/mcp/README.md`](../../apps/mcp/README.md).
 - `mod.rs`: `ToolsConfig { node_addr, allow_edits, allow_scripts, export_dir }` (all off by default), `check_loopback`, `TOOL_NAMES`, `tool_definitions` (JSON schemas), `Tools::{call, bind, active_tab}`, `script_to_review`.
-- `node.rs`: `NodeLink`, a TCP connection to a node on this computer (`Ping` barrier per call).
+- `node.rs`: `NodeLink`, a TCP connection to a node on this computer (`Ping` barrier per call). A call waits 45 s at most (`PATIENCE`; opening, batches and simulations `LONG_PATIENCE`); then it answers what is still computed, and the tool `wait` gets the result later or stops it.
 - `geometry.rs`, `sketch.rs`, `picture.rs`: references and measurements, `add_sketch` shapes, PNG pictures without a GPU.
 - `find.rs`: the search for faces and edges behind `get_geometry` and every `{"find": {...}}`. `batch.rs`, `measure.rs`, `study.rs` (`make_drawing`, `simulate`), `versions.rs`: the tools of these names.
 - `modelling.rs`: short forms of holes, lofts, surfaces, sheet metal and frames (`complete`), screws and profiles by name, the cut list; `without_pins` leaves the kernel's reference notes out of answers.

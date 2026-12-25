@@ -55,6 +55,9 @@ pub struct BRepSceneMesh {
     /// The features of the faces beside an edge, by `local_edge_index`.
     #[serde(default)]
     pub edge_makers: Vec<(u32, FeatureId)>,
+    /// `local_edge_index` of the edges whose two faces go on into each other, sorted.
+    #[serde(default)]
+    pub smooth_edges: Vec<u32>,
 }
 
 impl BRepSceneMesh {
@@ -349,6 +352,10 @@ pub struct DocumentSnapshot {
     /// The active tab is a Simulation tab: run status and the last results (runtime only).
     #[serde(default)]
     pub simulation_run: Option<crate::simulation::SimulationRun>,
+    /// The document is being computed: this is an older (or, while it opens, still empty)
+    /// state, and the current one follows.
+    #[serde(default)]
+    pub computing: bool,
 }
 
 impl Default for DocumentSnapshot {
@@ -397,6 +404,7 @@ impl Default for DocumentSnapshot {
             drawing_views: Vec::new(),
             drawing_annotations: Vec::new(),
             simulation: None,
+            computing: false,
             simulation_run: None,
         }
     }

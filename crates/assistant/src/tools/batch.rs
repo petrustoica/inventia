@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use inventia_protocol::ClientRequest;
 use serde_json::{Map, Value, json};
 
+use super::node::NodeLink;
 use super::{ToolResult, Tools, changes};
 
 /// Tools a batch may use: edits of the active tab. Scripts are read by the person one by one.
@@ -70,6 +71,9 @@ impl Tools {
             }
         }
         self.in_batch = false;
+        if let Some(e) = failed.as_ref().filter(|_| self.link.as_ref().is_some_and(NodeLink::is_owed)) {
+            return Err(format!("{e}\nThe {} steps before it are done and stay. When this one is done too, send the steps after it as a new batch, with ids instead of $names. Done: {}", done.len(), json!(done)));
+        }
         let after = self.current()?;
         if let Some(e) = failed {
             if !keep {

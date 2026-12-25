@@ -24,7 +24,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -36,7 +36,7 @@ use inventia_protocol::cloud::{
 };
 use inventia_protocol::transport::{self, AcceptError, ClientTls, NetStream, PinStore, TlsServer};
 use inventia_protocol::{
-    ClientRequest, CustomScriptManifest, FeatureNode, HistoryEntry, MAX_FRAME_BYTES, ServerResponse, WireError,
+    ClientRequest, CustomScriptManifest, FeatureNode, HistoryEntry, MAX_FRAME_BYTES, ServerResponse, StudioTabId, WireError,
     read_frame_limited, write_frame,
 };
 use inventia_vault::{CommitMeta, DocRecord, Vault, merge_states, preview_merge};
@@ -44,12 +44,21 @@ use log::{info, warn};
 
 use crate::mesh_ledger::MeshLedger;
 use crate::remote_clients::{AccountHost, AccountHostConfig};
-use crate::session::{DocSession, SessionKey, TargetKey};
+use crate::clients::{CollabHub, WorkKind};
+use crate::session::{Busy, DocSession, Session, SessionKey, TargetKey};
 use crate::sync::{REQUEST_TIMEOUT, SyncManager, SyncNotice};
 use crate::xref::Resolver;
 use crate::{ServerConfig, ServerEngine, util};
 
-type SessionRef = Arc<Mutex<DocSession>>;
+type SessionRef = Arc<Session>;
+
+/// A document that opens faster than this is shown complete at once.
+const OPEN_PATIENCE: Duration = Duration::from_millis(800);
+/// Longest wait for a running computation before the last known state is shown instead.
+const VIEW_PATIENCE: Duration = Duration::from_millis(150);
+const REPORT_EVERY: Duration = Duration::from_millis(500);
+/// Requests slower than this are written to the log.
+const SLOW_REQUEST: Duration = Duration::from_millis(250);
 
 /// Closed documents whose computed geometry is kept.
 const WARM_DOCUMENTS: usize = 3;
@@ -77,6 +86,8 @@ pub enum NodeEvent {
     DocRefsChanged { doc: DocId, origin: Option<SessionKey> },
     /// A simulation worker of this session reported progress or finished: poll + broadcast.
     Simulation(SessionKey),
+    /// A client left while the document was computed: tidy up behind it.
+    Left(SessionKey),
 }
 
 struct ConnEntry {
@@ -85,6 +96,7 @@ struct ConnEntry {
 }
 
 pub struct Node {
+    me: Weak<Node>,
     pub config: ServerConfig,
     pub vault: Arc<Vault>,
     pub resolver: Arc<Resolver>,
@@ -292,7 +304,8 @@ impl Node {
         let resolver = Arc::new(Resolver::new(Arc::clone(&vault)));
         let sync = SyncManager::new(Arc::clone(&vault), node_id.clone(), config.node_name.clone(), hub_tls);
         let kernel_version = OcctKernel::default().version();
-        let node = Arc::new(Node {
+        let node = Arc::new_cyclic(|me| Node {
+            me: Weak::clone(me),
             config: config.clone(),
             vault,
             resolver,
@@ -331,26 +344,45 @@ impl Node {
             let weak = Arc::downgrade(&node);
             thread::Builder::new().name("node-events".into()).spawn(move || {
                 let mut last_tick = Instant::now();
+                // Events for documents that are being computed, in order.
+                let mut waiting: Vec<NodeEvent> = Vec::new();
                 loop {
-                    let ev = ev_rx.recv_timeout(Duration::from_secs(5));
+                    let ev = ev_rx.recv_timeout(Duration::from_millis(if waiting.is_empty() { 5000 } else { 200 }));
                     let Some(node) = weak.upgrade() else { break };
                     if node.stop.load(Ordering::SeqCst) {
                         break;
                     }
                     match ev {
-                        Ok(ev) => {
-                            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| node.process_event(ev)));
-                            if r.is_err() {
-                                warn!("Node event handler panicked (isolated)");
-                            }
-                        }
+                        Ok(ev) => waiting.push(ev),
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                    for ev in std::mem::take(&mut waiting) {
+                        if node.concerns_busy(&ev) {
+                            waiting.push(ev);
+                            continue;
+                        }
+                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| node.process_event(ev)));
+                        if r.is_err() {
+                            warn!("Node event handler panicked (isolated)");
+                        }
                     }
                     if last_tick.elapsed() > Duration::from_secs(30) {
                         last_tick = Instant::now();
                         node.sweep();
                     }
+                }
+            })?;
+            let weak = Arc::downgrade(&node);
+            thread::Builder::new().name("node-progress".into()).spawn(move || {
+                loop {
+                    thread::sleep(REPORT_EVERY);
+                    let Some(node) = weak.upgrade() else { break };
+                    if node.stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let hubs: Vec<Arc<CollabHub>> = lock(&node.sessions).values().map(|s| Arc::clone(&s.hub)).collect();
+                    hubs.iter().for_each(|h| h.report());
                 }
             })?;
         }
@@ -387,6 +419,7 @@ pub struct Conn {
     tx: mpsc::Sender<ServerResponse>,
     session: Option<SessionRef>,
     key: Option<SessionKey>,
+    shared: Arc<ConnShared>,
     active_tab_id: u64,
     last_presence: Instant,
     /// Mesh hashes already written to this client (shared with the writer thread).
@@ -397,15 +430,35 @@ pub struct Conn {
     remote: bool,
 }
 
+/// What the thread that receives a client's requests and the one that carries them out share.
+#[derive(Default)]
+struct ConnShared {
+    hub: Mutex<Option<Arc<CollabHub>>>,
+    /// Tab changes not carried out yet: older states are not worth sending.
+    tab_changes: AtomicUsize,
+    /// The client opened something else (or is gone): edits it already sent are still carried
+    /// out, but it is told nothing more about them.
+    left: AtomicBool,
+}
+
 impl Conn {
     fn send(&self, r: ServerResponse) -> bool {
-        self.tx.send(r).is_ok()
+        self.shared.left.load(Ordering::SeqCst) || self.tx.send(r).is_ok()
     }
     fn cloud(&self, r: CloudResponse) -> bool {
         self.send(ServerResponse::Cloud(r))
     }
     fn error(&self, message: impl Into<String>) -> bool {
         self.send(ServerResponse::Error { message: message.into() })
+    }
+}
+
+/// One tab change was carried out.
+struct CountDown(Arc<ConnShared>);
+
+impl Drop for CountDown {
+    fn drop(&mut self) {
+        let _ = self.0.tab_changes.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| Some(n.saturating_sub(1)));
     }
 }
 
@@ -432,7 +485,33 @@ fn is_mutating(req: &ClientRequest) -> bool {
             | ClientRequest::Sync(_)
             | ClientRequest::RequestMeshes { .. }
             | ClientRequest::TrustScript { .. }
+            | ClientRequest::CancelWork
     )
+}
+
+/// The kind of a request for the log (never what is in it).
+fn request_name(req: &ClientRequest) -> String {
+    match req {
+        ClientRequest::UpsertFeature { feature } => format!("UpsertFeature.{}", variant_name(feature)),
+        ClientRequest::SetPreviewFeature { feature: Some(feature) } => format!("Preview.{}", variant_name(feature)),
+        ClientRequest::Cloud(c) => format!("Cloud.{}", variant_name(c)),
+        _ => variant_name(req),
+    }
+}
+
+fn variant_name(v: &impl std::fmt::Debug) -> String {
+    struct Name(String);
+    impl std::fmt::Write for Name {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            let end = s.find(|c: char| !c.is_ascii_alphanumeric());
+            self.0.push_str(&s[..end.unwrap_or(s.len())]);
+            // Stops at the first field.
+            if end.is_some() { Err(std::fmt::Error) } else { Ok(()) }
+        }
+    }
+    let mut n = Name(String::new());
+    let _ = std::fmt::write(&mut n, format_args!("{v:?}"));
+    n.0
 }
 
 /// Merge `next` into `cur` when it supersedes it (latest-wins backpressure for a slow client):
@@ -453,7 +532,7 @@ fn coalesce(cur: &mut ServerResponse, next: ServerResponse) -> Option<ServerResp
             }
             None
         }
-        (cur @ ServerResponse::Snapshot(_), next @ ServerResponse::Snapshot(_)) => {
+        (cur @ ServerResponse::Snapshot(_), next @ ServerResponse::Snapshot(_)) | (cur @ ServerResponse::Progress(_), next @ ServerResponse::Progress(_)) => {
             *cur = next;
             None
         }
@@ -771,12 +850,92 @@ pub(crate) struct ServeOptions {
     pub end_check: Option<EndCheck>,
 }
 
-/// Request loop of one client connection: registers it on its first non-`Ping` request (own
-/// client id, writer thread, mesh ledger), dispatches requests on this thread and unregisters
-/// it when the link closes.
+/// Carries out the requests of one client in order, on a thread of its own.
+struct Lane {
+    tx: mpsc::Sender<ClientRequest>,
+    waiting: Arc<AtomicUsize>,
+    shared: Arc<ConnShared>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Lane {
+    fn start(node: &Arc<Node>, mut conn: Conn) -> std::io::Result<Self> {
+        let (tx, rx) = mpsc::channel::<ClientRequest>();
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let shared = Arc::clone(&conn.shared);
+        let node = Arc::clone(node);
+        let left = Arc::clone(&waiting);
+        let thread = thread::Builder::new().name("node-client-work".into()).spawn(move || {
+            while let Ok(req) = rx.recv() {
+                let name = request_name(&req);
+                let t0 = Instant::now();
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| node.dispatch(&mut conn, req)));
+                if r.is_err() {
+                    log::error!("Client {}: {name} failed inside the server", conn.id);
+                    conn.error("Something went wrong inside the server; the log says more. Nothing else was affected");
+                } else if t0.elapsed() >= SLOW_REQUEST {
+                    info!("Client {}: {name} took {} ms", conn.id, t0.elapsed().as_millis());
+                } else {
+                    log::debug!("Client {}: {name} took {} ms", conn.id, t0.elapsed().as_millis());
+                }
+                left.fetch_sub(1, Ordering::SeqCst);
+            }
+            node.unbind(&mut conn);
+        })?;
+        Ok(Self { tx, waiting, shared, thread: Some(thread) })
+    }
+
+    fn push(&self, req: ClientRequest) {
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        let _ = self.tx.send(req);
+    }
+
+    /// Still working after a short wait.
+    fn is_behind(&self) -> bool {
+        let t0 = Instant::now();
+        while self.waiting.load(Ordering::SeqCst) > 0 {
+            if t0.elapsed() > VIEW_PATIENCE {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        false
+    }
+
+    /// The client is not interested in this lane any more.
+    fn leave(&self, client_id: u64) {
+        self.shared.left.store(true, Ordering::SeqCst);
+        if let Some(hub) = lock(&self.shared.hub).take() {
+            hub.unregister(client_id);
+            hub.broadcast_peers_list();
+        }
+    }
+}
+
+/// Opens or closes a document: possible while the last one is still computed.
+fn changes_document(req: &ClientRequest) -> bool {
+    matches!(
+        req,
+        ClientRequest::Cloud(CloudRequest::OpenDocument { .. } | CloudRequest::OpenDocumentLink { .. } | CloudRequest::CreateDocument { .. } | CloudRequest::CloseDocument)
+    )
+}
+
+/// Reads lists only, of no particular document.
+fn reads_lists(req: &ClientRequest) -> bool {
+    matches!(
+        req,
+        ClientRequest::Cloud(CloudRequest::ListDocuments { .. } | CloudRequest::ListRemotes | CloudRequest::ListTeams { .. } | CloudRequest::SearchUsers { .. } | CloudRequest::GetShares { .. })
+    )
+}
+
+/// Receives the requests of one client: registers it on its first non-`Ping` request (own
+/// client id, writer thread, mesh ledger) and unregisters it when the link closes. A [`Lane`]
+/// carries the requests out in order; what must not wait for a long computation (cancelling,
+/// looking at another tab, opening something else) is answered here.
 pub(crate) fn serve_client(node: &Arc<Node>, link: &mut dyn ClientLink, opts: ServeOptions) {
-    let mut conn: Option<Conn> = None;
     let mut writer: Option<thread::JoinHandle<()>> = None;
+    let mut lane: Option<(Lane, u64, Box<dyn Fn() -> Conn>)> = None;
+    let mut finishing: Vec<Lane> = Vec::new();
 
     loop {
         let req: ClientRequest = match link.recv(MAX_FRAME_BYTES) {
@@ -787,7 +946,7 @@ pub(crate) fn serve_client(node: &Arc<Node>, link: &mut dyn ClientLink, opts: Se
                 break;
             }
             Err(err) => {
-                if conn.is_some() {
+                if lane.is_some() {
                     warn!("Client read error: {err}");
                 }
                 break;
@@ -800,9 +959,9 @@ pub(crate) fn serve_client(node: &Arc<Node>, link: &mut dyn ClientLink, opts: Se
             && let Some(reason) = check()
         {
             let msg = ServerResponse::Error { message: reason };
-            match &conn {
-                Some(c) => {
-                    c.send(msg);
+            match &lane {
+                Some((_, _, conn)) => {
+                    conn().send(msg);
                 }
                 None => {
                     let _ = link.send_now(&msg);
@@ -812,7 +971,7 @@ pub(crate) fn serve_client(node: &Arc<Node>, link: &mut dyn ClientLink, opts: Se
         }
 
         // Ping before registration: answer without registering (client liveness probes).
-        if conn.is_none() && matches!(req, ClientRequest::Ping) {
+        if lane.is_none() && matches!(req, ClientRequest::Ping) {
             let pong = ServerResponse::Pong { kernel_version: node.kernel_version.clone(), protocol_version: inventia_protocol::WIRE_PROTOCOL_VERSION };
             if link.send_now(&pong).is_err() {
                 break;
@@ -820,7 +979,7 @@ pub(crate) fn serve_client(node: &Arc<Node>, link: &mut dyn ClientLink, opts: Se
             continue;
         }
 
-        if conn.is_none() {
+        if lane.is_none() {
             let (tx, rx) = mpsc::channel::<ServerResponse>();
             let mut w = match link.writer() {
                 Ok(w) => w,
@@ -844,30 +1003,81 @@ pub(crate) fn serve_client(node: &Arc<Node>, link: &mut dyn ClientLink, opts: Se
             let id = node.next_client_id.fetch_add(1, Ordering::Relaxed);
             info!("Client {id} connected{}: {:?}", if opts.remote { " (remote, signed in)" } else { "" }, link.peer());
             lock(&node.conns).insert(id, ConnEntry { tx: tx.clone(), key: None });
-            conn = Some(Conn {
+            let remote = opts.remote;
+            let new_conn = Box::new(move || Conn {
                 id,
-                tx,
+                tx: tx.clone(),
                 session: None,
                 key: None,
+                shared: Arc::default(),
                 active_tab_id: 0,
                 last_presence: Instant::now() - PRESENCE_INTERVAL,
-                ledger,
-                remote: opts.remote,
+                ledger: Arc::clone(&ledger),
+                remote,
             });
+            match Lane::start(node, new_conn()) {
+                Ok(l) => lane = Some((l, id, new_conn)),
+                Err(e) => {
+                    warn!("Failed to start the client thread: {e}");
+                    break;
+                }
+            }
         }
-        let Some(c) = conn.as_mut() else { break };
-
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| node.dispatch(c, req)));
-        if r.is_err() {
-            c.error("Internal server error isolated");
+        let Some((l, id, new_conn)) = lane.as_mut() else { break };
+        let id = *id;
+        let hub = lock(&l.shared.hub).clone();
+        if let Some(hub) = &hub
+            && (is_mutating(&req) || matches!(req, ClientRequest::SetPreviewFeature { .. }))
+        {
+            hub.cancel_preview(id);
         }
+        match req {
+            ClientRequest::CancelWork => {
+                if let Some(Err(message)) = hub.map(|h| h.cancel(id)) {
+                    new_conn().error(message);
+                }
+            }
+            ClientRequest::SelectTab { tab_id } => {
+                l.shared.tab_changes.fetch_add(1, Ordering::SeqCst);
+                if l.is_behind()
+                    && let Some(hub) = hub
+                    && hub.show_last(id, tab_id)
+                {
+                    hub.broadcast_peers_list();
+                }
+                l.push(req);
+            }
+            _ if changes_document(&req) && l.is_behind() => {
+                l.leave(id);
+                match Lane::start(node, new_conn()) {
+                    Ok(next) => finishing.push(std::mem::replace(l, next)),
+                    Err(e) => warn!("Failed to start the client thread: {e}"),
+                }
+                l.push(req);
+            }
+            _ if reads_lists(&req) && l.is_behind() => {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| node.dispatch(&mut new_conn(), req)));
+            }
+            _ => l.push(req),
+        }
+        finishing.retain(|l| !l.thread.as_ref().is_some_and(|t| t.is_finished()));
     }
 
-    if let Some(mut c) = conn {
-        info!("Client {} disconnected.", c.id);
-        node.unbind(&mut c);
-        lock(&node.conns).remove(&c.id);
-        drop(c);
+    if let Some((l, id, new_conn)) = lane {
+        info!("Client {id} disconnected.");
+        if l.waiting.load(Ordering::SeqCst) > 0 {
+            l.leave(id);
+        }
+        lock(&node.conns).remove(&id);
+        drop(new_conn);
+        finishing.push(l);
+    }
+    // What the client asked for before it left is finished first.
+    for l in finishing {
+        drop(l.tx);
+        if let Some(t) = l.thread {
+            let _ = t.join();
+        }
     }
     if let Some(w) = writer {
         let _ = w.join();
@@ -1009,6 +1219,17 @@ impl Node {
         Ok(rec)
     }
 
+    /// An event for a document that is being computed waits: other documents go on.
+    fn concerns_busy(&self, ev: &NodeEvent) -> bool {
+        let busy = |pred: &dyn Fn(&SessionKey) -> bool| lock(&self.sessions).iter().any(|(k, s)| pred(k) && s.hub.is_busy());
+        match ev {
+            NodeEvent::Simulation(key) | NodeEvent::Left(key) => busy(&|k| k == key),
+            NodeEvent::Sync(SyncNotice::DocSyncState(doc) | SyncNotice::Presence(doc, _) | SyncNotice::DocumentChanged(doc)) => busy(&|k| k.doc_id == *doc),
+            NodeEvent::Sync(SyncNotice::TeamsChanged(_)) => false,
+            NodeEvent::Sync(_) | NodeEvent::DocRefsChanged { .. } => busy(&|_| true),
+        }
+    }
+
     fn sessions_of(&self, pred: impl Fn(&SessionKey) -> bool) -> Vec<SessionRef> {
         lock(&self.sessions).iter().filter(|(k, _)| pred(k)).map(|(_, s)| Arc::clone(s)).collect()
     }
@@ -1060,78 +1281,38 @@ impl Node {
         }
         let key = SessionKey { doc_id: doc_id.to_string(), target: self.target_key(doc_id, target)? };
         if conn.key.as_ref() == Some(&key) {
-            if let Some(s) = &conn.session {
-                let mut s = lock(s);
-                self.refresh_session_record(&mut s, &rec);
-                if !announce {
-                    return Ok(());
+            if let Some(sess) = conn.session.clone() {
+                if let Some(mut s) = sess.free(VIEW_PATIENCE) {
+                    self.refresh_session_record(&mut s, &rec);
                 }
-                conn.cloud(CloudResponse::DocumentOpened {
-                    info: s.engine.document.clone().unwrap_or_else(|| self.doc_info(&s.record)),
-                    target: s.target.clone(),
-                    read_only: s.read_only_reason.is_some(),
-                });
-                conn.send(s.snapshot_for(conn.active_tab_id));
+                if announce {
+                    self.announce(conn, &sess);
+                }
             }
             return Ok(());
         }
 
         let existing = lock(&self.sessions).get(&key).cloned();
         let mut sess = match existing {
-            Some(s) => {
-                {
-                    let mut g = lock(&s);
-                    self.refresh_session_record(&mut g, &rec);
-                    if g.reload_if_moved(self).unwrap_or(false) {
-                        g.refresh_vc(self);
-                        g.broadcast_snapshot_all();
-                    }
-                }
-                s
-            }
-            None => {
-                let s = DocSession::open(self, doc_id, target, origin_branch.clone())?;
-                // Prefetch referenced versions for offline use (background).
-                for item in crate::xref::refs_in_engine(&s.engine) {
-                    let (commit, _) = self.resolver.commit_for(&item.reference);
-                    if self.vault.state_at(&commit).is_err() {
-                        self.sync.fetch_background(&item.reference.doc_id, &commit);
-                    }
-                }
-                let s = Arc::new(Mutex::new(s));
-                let mut reg = lock(&self.sessions);
-                Arc::clone(reg.entry(key.clone()).or_insert(s))
-            }
+            Some(s) => s,
+            None => self.start_session(doc_id, target, origin_branch.clone(), conn.active_tab_id, &key)?,
         };
 
         self.unbind(conn);
         let email = self.author_for(&rec).1;
         loop {
-            {
-                let mut s = lock(&sess);
-                let tab = if s.engine.tabs.iter().any(|t| t.id == conn.active_tab_id) {
-                    conn.active_tab_id
-                } else {
-                    s.engine.active_tab_default
-                };
-                conn.active_tab_id = tab;
-                s.clients.register_with_id(conn.id, tab, conn.tx.clone(), email.clone());
+            if !sess.hub.has_tab(conn.active_tab_id) {
+                conn.active_tab_id = sess.hub.first_tab();
             }
-            let mut reg = lock(&self.sessions);
-            match reg.get(&key) {
-                Some(x) if Arc::ptr_eq(x, &sess) => break,
-                None => {
-                    reg.insert(key.clone(), Arc::clone(&sess));
-                    break;
-                }
-                Some(other) => {
-                    let other = Arc::clone(other);
-                    drop(reg);
-                    lock(&sess).clients.unregister(conn.id);
-                    sess = other;
-                }
+            sess.hub.register_with_id(conn.id, conn.active_tab_id, conn.tx.clone(), email.clone());
+            let current = lock(&self.sessions).entry(key.clone()).or_insert_with(|| Arc::clone(&sess)).clone();
+            if Arc::ptr_eq(&current, &sess) {
+                break;
             }
+            sess.hub.unregister(conn.id);
+            sess = current;
         }
+        *lock(&conn.shared.hub) = Some(Arc::clone(&sess.hub));
         conn.session = Some(Arc::clone(&sess));
         conn.key = Some(key.clone());
         if let Some(e) = lock(&self.conns).get_mut(&conn.id) {
@@ -1143,39 +1324,128 @@ impl Node {
         };
         self.sync.doc_opened(doc_id, branch);
 
-        let mut s = lock(&sess);
-        s.refresh_vc(self);
-        if announce {
-            conn.cloud(CloudResponse::DocumentOpened {
-                info: s.engine.document.clone().unwrap_or_else(|| self.doc_info(&s.record)),
-                target: s.target.clone(),
-                read_only: s.read_only_reason.is_some(),
+        sess.hub.wait_idle(OPEN_PATIENCE);
+        if let Some(mut s) = sess.free(VIEW_PATIENCE) {
+            self.refresh_session_record(&mut s, &rec);
+            let moved = s.compute(WorkKind::Other, "Open", conn.id, |s| {
+                let moved = s.reload_if_moved(self).unwrap_or(false);
+                if !moved && s.unfinished {
+                    s.build(conn.active_tab_id);
+                }
+                moved
             });
-            conn.send(s.snapshot_for(conn.active_tab_id));
-        }
-        if s.clients.client_count() > 1 {
-            s.clients.broadcast_snapshot_to_others(conn.id, &s.engine);
-        }
-        s.clients.broadcast_peers_list(&s.engine);
-        match s.take_changed_ref_updates(self) {
-            Some(ups) => s.clients.send_to_all(&ServerResponse::Cloud(CloudResponse::ReferenceUpdates(ups))),
-            None if !s.last_ref_updates.is_empty() => {
-                conn.cloud(CloudResponse::ReferenceUpdates(s.last_ref_updates.clone()));
+            s.refresh_vc(self);
+            if moved || s.clients.client_count() > 1 {
+                s.clients.broadcast_snapshot_to_others(conn.id, &s.engine);
             }
-            None => {}
+        } else {
+            self.post(NodeEvent::DocRefsChanged { doc: doc_id.to_string(), origin: None });
         }
-        if announce && s.record.remote_id != LOCAL_REMOTE_ID {
-            conn.cloud(CloudResponse::SyncStatus {
-                doc_id: doc_id.to_string(),
-                state: s.engine.sync_state.clone().unwrap_or(DocSyncState::Synced),
-                remote: self.sync.remote_info(&s.record.remote_id),
-            });
-            let p = s.presence_list();
-            if !p.is_empty() {
-                conn.cloud(CloudResponse::Presence(p));
+        if announce {
+            self.announce(conn, &sess);
+        }
+        sess.hub.broadcast_peers_list();
+        if let Some(mut s) = sess.free(VIEW_PATIENCE) {
+            match s.take_changed_ref_updates(self) {
+                Some(ups) => s.clients.send_to_all(&ServerResponse::Cloud(CloudResponse::ReferenceUpdates(ups))),
+                None if !s.last_ref_updates.is_empty() => {
+                    conn.cloud(CloudResponse::ReferenceUpdates(s.last_ref_updates.clone()));
+                }
+                None => {}
+            }
+            if announce && s.record.remote_id != LOCAL_REMOTE_ID {
+                conn.cloud(CloudResponse::SyncStatus {
+                    doc_id: doc_id.to_string(),
+                    state: s.engine.sync_state.clone().unwrap_or(DocSyncState::Synced),
+                    remote: self.sync.remote_info(&s.record.remote_id),
+                });
+                let p = s.presence_list();
+                if !p.is_empty() {
+                    conn.cloud(CloudResponse::Presence(p));
+                }
             }
         }
         Ok(())
+    }
+
+    /// `Cloud(DocumentOpened)` and the active tab: as it is, or as it was last while the
+    /// document is computed.
+    fn announce(&self, conn: &Conn, sess: &SessionRef) {
+        loop {
+            if let Some(s) = sess.free(VIEW_PATIENCE) {
+                conn.cloud(CloudResponse::DocumentOpened {
+                    info: s.engine.document.clone().unwrap_or_else(|| self.doc_info(&s.record)),
+                    target: s.target.clone(),
+                    read_only: s.read_only_reason.is_some(),
+                });
+                conn.send(s.snapshot_for(conn.active_tab_id));
+                return;
+            }
+            let Some(o) = sess.hub.opened() else { continue };
+            conn.cloud(CloudResponse::DocumentOpened { info: o.info, target: o.target, read_only: o.read_only });
+            if sess.hub.show_last(conn.id, conn.active_tab_id) {
+                return;
+            }
+        }
+    }
+
+    /// Loads a document and starts to compute it in the background, `first_tab` first.
+    fn start_session(
+        &self,
+        doc_id: &str,
+        target: &OpenTarget,
+        origin_branch: Option<String>,
+        first_tab: StudioTabId,
+        key: &SessionKey,
+    ) -> Result<SessionRef, String> {
+        let node = self.me.upgrade().ok_or("the node is stopping")?;
+        let s = DocSession::open(self, doc_id, target, origin_branch)?;
+        let name = s.record.name.clone();
+        let first = if s.clients.has_tab(first_tab) { first_tab } else { s.engine.active_tab_default };
+        let sess = Arc::new(Session::new(s));
+        let (locked_tx, locked) = mpsc::channel();
+        let (mine, key) = (Arc::clone(&sess), key.clone());
+        thread::Builder::new()
+            .name("node-open".into())
+            .spawn(move || {
+                node.load(&mine, first, &name, &locked_tx);
+                if mine.hub.client_count() == 0 {
+                    // Whoever opened it is registered by now, or gone.
+                    node.close_if_unused(&key, &mine);
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        // Nobody gets at the state before it is computed.
+        let _ = locked.recv();
+        Ok(sess)
+    }
+
+    fn load(&self, sess: &SessionRef, first: StudioTabId, name: &str, locked: &mpsc::Sender<()>) {
+        let hub = &sess.hub;
+        let mut s = lock(sess);
+        let _busy = Busy(hub);
+        let t0 = Instant::now();
+        // Prefetch referenced versions for offline use (background).
+        for item in crate::xref::refs_in_engine(&s.engine) {
+            let (commit, _) = self.resolver.commit_for(&item.reference);
+            if self.vault.state_at(&commit).is_err() {
+                self.sync.fetch_background(&item.reference.doc_id, &commit);
+            }
+        }
+        loop {
+            let work = hub.begin(WorkKind::Loading, format!("Opening \"{name}\""), 0);
+            let _ = locked.send(());
+            work.run(|| s.build(first));
+            // Stopped because nobody was there, and now somebody is.
+            if !s.unfinished || hub.stopped_by_user() || hub.client_count() == 0 {
+                break;
+            }
+        }
+        info!("Document {} {} after {} ms", s.key.doc_id, if s.unfinished { "stopped opening" } else { "is open" }, t0.elapsed().as_millis());
+        for t in &s.engine.tabs {
+            log::debug!("  tab {}: {:.0} ms, {} parts", t.id, t.rebuild_ms, t.parts.len());
+        }
+        hub.finish(&s.engine);
     }
 
     /// Apply a fresh record (and the current account's permissions) to a live session; clients
@@ -1197,57 +1467,67 @@ impl Node {
     /// (all its state is already committed).
     fn unbind(&self, conn: &mut Conn) {
         let (Some(sess), Some(key)) = (conn.session.take(), conn.key.take()) else { return };
-        if let Some(e) = lock(&self.conns).get_mut(&conn.id) {
-            e.key = None;
+        // The thread that receives this client's requests did the rest already.
+        let left = conn.shared.left.load(Ordering::SeqCst);
+        lock(&conn.shared.hub).take();
+        if !left {
+            if let Some(e) = lock(&self.conns).get_mut(&conn.id) {
+                e.key = None;
+            }
+            sess.hub.unregister(conn.id);
         }
-        let (remaining, remote_id, branch) = {
-            let mut s = lock(&sess);
-            // A client that vanished mid-drag: the transient poses were already shown to every
-            // client, so they are committed as one drag step (never left uncommitted to be
-            // folded into an unrelated commit, never leaking a stale undo base).
-            if s.engine.finalize_transient_drags() && s.branch().is_some() && s.read_only_reason.is_none() {
-                let label = s.engine.pending_mutations.pop().unwrap_or_else(|| "Drag".into());
-                s.engine.pending_mutations.clear();
-                if let Err(e) = s.commit_engine(self, &label, CommitKind::Edit) {
-                    warn!("Committing an interrupted drag failed: {e}");
+        let opened = sess.hub.opened();
+        match sess.free(VIEW_PATIENCE) {
+            Some(mut s) => {
+                self.finish_drags(&mut s);
+                if s.clients.client_count() > 0 {
+                    s.clients.broadcast_snapshot_to_all(&s.engine);
                 }
             }
-            s.clients.unregister(conn.id);
-            let remaining = s.clients.client_count();
-            if remaining > 0 {
-                s.clients.broadcast_snapshot_to_all(&s.engine);
-                s.clients.broadcast_peers_list(&s.engine);
-            }
-            (remaining, s.record.remote_id.clone(), s.branch().map(str::to_string))
-        };
-        if remote_id != LOCAL_REMOTE_ID {
-            self.sync.send_presence(&remote_id, &key.doc_id, self.left_presence(conn, branch.as_deref()));
+            None => self.post(NodeEvent::Left(key.clone())),
         }
-        if remaining == 0 {
-            let mut closed = None;
-            let mut reg = lock(&self.sessions);
-            if let Some(x) = reg.get(&key)
-                && Arc::ptr_eq(x, &sess)
-                && let Ok(s) = sess.try_lock()
-                && s.clients.client_count() == 0
-            {
-                drop(s);
-                closed = reg.remove(&key);
-            }
-            let still_open = reg.keys().any(|k| k.doc_id == key.doc_id);
-            drop(reg);
+        sess.hub.broadcast_peers_list();
+        let Some(o) = opened else { return };
+        let branch = matches!(key.target, TargetKey::Branch(_)).then_some(o.branch.as_str());
+        if o.record.remote_id != LOCAL_REMOTE_ID {
+            self.sync.send_presence(&o.record.remote_id, &key.doc_id, self.left_presence(conn, branch));
+        }
+        if sess.hub.client_count() == 0 {
+            self.close_if_unused(&key, &sess);
             drop(sess);
-            if let Some(s) = closed {
-                self.keep_warm(&key.doc_id, s);
-            }
-            self.sync.doc_closed(&key.doc_id, branch.as_deref(), still_open);
+            let still_open = lock(&self.sessions).iter().any(|(k, s)| k.doc_id == key.doc_id && s.hub.client_count() > 0);
+            self.sync.doc_closed(&key.doc_id, branch, still_open);
         }
     }
 
-    /// Keeps what a closed session computed, unless somebody still holds the session.
+    /// A client that vanished mid-drag: the transient poses were already shown to every client,
+    /// so they are committed as one drag step (never left uncommitted to be folded into an
+    /// unrelated commit, never leaking a stale undo base).
+    fn finish_drags(&self, s: &mut DocSession) {
+        if s.engine.finalize_transient_drags() && s.branch().is_some() && s.read_only_reason.is_none() {
+            let label = s.engine.pending_mutations.pop().unwrap_or_else(|| "Drag".into());
+            s.engine.pending_mutations.clear();
+            if let Err(e) = s.commit_engine(self, &label, CommitKind::Edit) {
+                warn!("Committing an interrupted drag failed: {e}");
+            }
+        }
+    }
+
+    /// Drops a session nobody uses (all its state is already committed).
+    fn close_if_unused(&self, key: &SessionKey, sess: &SessionRef) {
+        let mut reg = lock(&self.sessions);
+        let unused = reg.get(key).is_some_and(|x| Arc::ptr_eq(x, sess)) && sess.hub.client_count() == 0 && !sess.hub.is_busy();
+        let closed = if unused { reg.remove(key) } else { None };
+        drop(reg);
+        if let Some(s) = closed {
+            self.keep_warm(&key.doc_id, s);
+        }
+    }
+
+    /// Keeps what a closed session computed.
     fn keep_warm(&self, doc_id: &str, session: SessionRef) {
-        let Ok(session) = Arc::try_unwrap(session) else { return };
-        let kernels = session.into_inner().unwrap_or_else(|e| e.into_inner()).engine.take_kernels();
+        let kernels = lock(&session).engine.take_kernels();
+        drop(session);
         let mut warm = lock(&self.warm);
         let mut old: Vec<_> = warm.extract_if(.., |(id, _)| id == doc_id).collect();
         warm.push((doc_id.to_string(), kernels));
@@ -1287,21 +1567,14 @@ impl Node {
 
     /// Drop sessions without clients that could not be dropped eagerly; expire presence.
     fn sweep(&self) {
-        let mut reg = lock(&self.sessions);
-        let empty: Vec<SessionKey> = reg
-            .iter()
-            .filter(|(_, s)| s.try_lock().map(|s| s.clients.client_count() == 0).unwrap_or(false))
-            .map(|(k, _)| k.clone())
-            .collect();
-        let closed: Vec<_> = empty.into_iter().filter_map(|k| reg.remove(&k).map(|s| (k.doc_id, s))).collect();
-        let all: Vec<SessionRef> = reg.values().cloned().collect();
-        drop(reg);
-        for (doc_id, s) in closed {
-            self.keep_warm(&doc_id, s);
-        }
+        let all: Vec<(SessionKey, SessionRef)> = lock(&self.sessions).iter().map(|(k, s)| (k.clone(), Arc::clone(s))).collect();
         let now = util::now_ms();
-        for s in all {
-            let mut s = lock(&s);
+        for (key, sess) in all {
+            if sess.hub.client_count() == 0 {
+                self.close_if_unused(&key, &sess);
+                continue;
+            }
+            let Ok(mut s) = sess.try_lock() else { continue };
             let before = s.presence.len();
             s.presence.retain(|_, (_, t)| now - *t < PRESENCE_EXPIRY_MS);
             if s.presence.len() != before {
@@ -1349,10 +1622,12 @@ impl Node {
             | ClientRequest::MergeBranch { .. } => self.handle_vc(conn, req),
             ClientRequest::SendViewportState { tab_id, eye_mm, target_mm, up, ortho_scale, is_ortho, cursor_world_mm } => {
                 let Ok(sess) = self.ensure_bound(conn) else { return };
-                let (remote_id, doc_id, presence) = {
-                    let s = lock(&sess);
-                    let email = s.clients.email_of(conn.id).unwrap_or_else(local_profile_email);
-                    let frame = ServerResponse::SpectateFrame {
+                let hub = &sess.hub;
+                let Some(o) = hub.opened() else { return };
+                let email = hub.email_of(conn.id).unwrap_or_else(local_profile_email);
+                hub.forward_spectate_frame(
+                    conn.id,
+                    ServerResponse::SpectateFrame {
                         source_client_id: conn.id,
                         source_email: email.clone(),
                         tab_id,
@@ -1362,29 +1637,23 @@ impl Node {
                         ortho_scale,
                         is_ortho,
                         cursor_world_mm,
-                    };
-                    s.clients.forward_spectate_frame(conn.id, frame);
-                    let tab_name = s.engine.tabs.iter().find(|t| t.id == tab_id).map(|t| t.name.clone()).unwrap_or_default();
-                    let display_name = self.sync.user_of(&s.record.remote_id).map(|u| u.display_name).unwrap_or_else(|| email.clone());
-                    (
-                        s.record.remote_id.clone(),
-                        s.key.doc_id.clone(),
-                        PresenceInfo {
-                            user_email: email,
-                            display_name,
-                            branch: s.branch().unwrap_or(&s.origin_branch).to_string(),
-                            tab_id,
-                            tab_name,
-                            eye_mm,
-                            target_mm,
-                            up,
-                            ortho_scale,
-                            is_ortho,
-                            cursor_world_mm,
-                            session_id: format!("{}:{}", self.node_id, conn.id),
-                            left: false,
-                        },
-                    )
+                    },
+                );
+                let (remote_id, doc_id) = (o.record.remote_id.clone(), o.record.doc_id.clone());
+                let presence = PresenceInfo {
+                    display_name: self.sync.user_of(&remote_id).map(|u| u.display_name).unwrap_or_else(|| email.clone()),
+                    user_email: email,
+                    branch: o.branch,
+                    tab_id,
+                    tab_name: hub.tab_name(tab_id),
+                    eye_mm,
+                    target_mm,
+                    up,
+                    ortho_scale,
+                    is_ortho,
+                    cursor_world_mm,
+                    session_id: format!("{}:{}", self.node_id, conn.id),
+                    left: false,
                 };
                 if remote_id != LOCAL_REMOTE_ID && conn.last_presence.elapsed() >= PRESENCE_INTERVAL {
                     conn.last_presence = Instant::now();
@@ -1393,14 +1662,12 @@ impl Node {
             }
             ClientRequest::SpectatePeer { target_client_id } => {
                 let Ok(sess) = self.ensure_bound(conn) else { return };
-                let mut s = lock(&sess);
-                s.clients.set_spectating(conn.id, target_client_id);
-                s.clients.broadcast_peers_list(&s.engine);
+                sess.hub.set_spectating(conn.id, target_client_id);
+                sess.hub.broadcast_peers_list();
             }
             ClientRequest::RequestPeersList => {
                 let Ok(sess) = self.ensure_bound(conn) else { return };
-                let s = lock(&sess);
-                s.clients.broadcast_peers_list(&s.engine);
+                sess.hub.broadcast_peers_list();
             }
             ClientRequest::RequestMeshes { hashes } => {
                 // Meshes this connection was sent before and that are still alive anywhere on
@@ -1410,13 +1677,20 @@ impl Node {
                 if !missing.is_empty()
                     && let Some(sess) = conn.session.clone()
                 {
-                    let s = lock(&sess);
-                    let found = s.engine.find_meshes(&missing);
+                    let mut found = sess.hub.find_meshes(&missing);
                     if found.len() < missing.len() {
-                        // Gone everywhere: the client holds a stale snapshot. The requested
-                        // hashes are no longer in the ledger, so a fresh snapshot carries full
-                        // meshes for whatever is current.
-                        resync = Some(s.snapshot_for(conn.active_tab_id));
+                        match sess.free(VIEW_PATIENCE) {
+                            Some(s) => {
+                                found = s.engine.find_meshes(&missing);
+                                // Gone everywhere: the client holds a stale snapshot. The
+                                // requested hashes are no longer in the ledger, so a fresh
+                                // snapshot carries full meshes for whatever is current.
+                                if found.len() < missing.len() {
+                                    resync = Some(s.snapshot_for(conn.active_tab_id));
+                                }
+                            }
+                            None => sess.hub.mark_outdated(conn.id),
+                        }
                     }
                     meshes.extend(found);
                 }
@@ -1425,6 +1699,7 @@ impl Node {
                     conn.send(snap);
                 }
             }
+            ClientRequest::CancelWork => {}
             other => self.handle_engine_request(conn, other),
         }
     }
@@ -1473,8 +1748,41 @@ impl Node {
         let transient = is_transient(&req);
         let is_select_tab = matches!(req, ClientRequest::SelectTab { .. });
         let export = is_export(&req);
+        let undo_or_redo = matches!(req, ClientRequest::Undo | ClientRequest::Redo).then(|| matches!(req, ClientRequest::Undo));
+        let kind = match req {
+            ClientRequest::SetPreviewFeature { .. } => WorkKind::Preview,
+            _ if mutating => WorkKind::Edit,
+            _ => WorkKind::Other,
+        };
+        let what = request_name(&req);
 
-        let mut s = lock(&sess);
+        let looked_at = match req {
+            ClientRequest::SelectTab { tab_id } => Some(tab_id),
+            ClientRequest::GetSnapshot => Some(conn.active_tab_id),
+            _ => None,
+        };
+        let _tab_change = is_select_tab.then(|| CountDown(Arc::clone(&conn.shared)));
+        let free = looked_at.and_then(|tab| {
+            let s = sess.free(VIEW_PATIENCE);
+            if s.is_none() && sess.hub.show_last(conn.id, tab) {
+                conn.active_tab_id = tab;
+                if is_select_tab {
+                    sess.hub.broadcast_peers_list();
+                }
+                return Some(None);
+            }
+            s.map(Some)
+        });
+        let t0 = Instant::now();
+        let mut s = match free {
+            Some(None) => return,
+            Some(Some(s)) => s,
+            None => lock(&sess),
+        };
+        let waited = t0.elapsed();
+        if waited >= SLOW_REQUEST {
+            info!("Client {}: {what} waited {} ms for other work", conn.id, waited.as_millis());
+        }
         if mutating && let Some(reason) = &s.read_only_reason {
             conn.error(format!("Read-only: {reason}"));
             return;
@@ -1493,13 +1801,70 @@ impl Node {
                 return;
             }
         };
-        let count = s.clients.client_count();
+        let hub = Arc::clone(&sess.hub);
+        let count = hub.client_count();
         let mut tab = conn.active_tab_id;
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.engine.handle_client_request(conn.id, &mut tab, req, count)));
-        let (mut resp, should_broadcast) = match res {
+        let _busy = Busy(&hub);
+        if s.unfinished && !matches!(kind, WorkKind::Other) {
+            // An edit of half a model would be saved with ids that change later.
+            hub.begin(WorkKind::Other, "Finish opening", conn.id).run(|| s.build(tab));
+            if s.unfinished {
+                conn.error("Stopped before the document was computed: nothing was changed");
+                hub.finish(&s.engine);
+                return;
+            }
+        }
+        let undo_steps: Vec<(StudioTabId, usize)> = s.engine.tabs.iter().map(|t| (t.id, t.undo_stack.len())).collect();
+        let rollback = s.engine.tabs.iter().find(|t| t.id == tab).and_then(|t| t.rollback_before);
+        let work = hub.begin(kind, what.as_str(), conn.id);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.run(|| s.engine.handle_client_request(conn.id, &mut tab, req, count))));
+        let (mut resp, mut should_broadcast) = match res {
             Ok(r) => r,
-            Err(_) => (ServerResponse::Error { message: "Internal server error isolated".into() }, false),
+            Err(_) => {
+                log::error!("Client {}: {what} failed inside the engine", conn.id);
+                (ServerResponse::Error { message: "Something went wrong inside the server; the log says more".into() }, false)
+            }
         };
+        if work.is_cancelled() {
+            // Back to how it was, without a chance to stop that too.
+            should_broadcast = false;
+            s.engine.pending_replies.clear();
+            s.engine.pending_mutations.clear();
+            tab = conn.active_tab_id;
+            resp = ServerResponse::Error { message: "Stopped: nothing was changed".into() };
+            hub.begin(WorkKind::Other, "Undo what was stopped", 0).run(|| match (kind, undo_or_redo) {
+                (WorkKind::Preview, _) => {
+                    let i = s.engine.tab_index(tab);
+                    let t = &mut s.engine.tabs[i];
+                    t.preview_feature = None;
+                    t.preview_mesh = None;
+                    t.last_error = None;
+                    t.rebuild();
+                    resp = ServerResponse::PreviewUpdated { epoch: s.engine.epoch, preview_mesh: None, preview_is_cut: false, eval_ms: 0.0 };
+                }
+                (WorkKind::Edit, Some(undo)) => {
+                    let i = s.engine.tab_index(tab);
+                    let before = undo_steps.iter().find(|(id, _)| *id == tab).map(|x| x.1);
+                    let t = &mut s.engine.tabs[i];
+                    if before != Some(t.undo_stack.len()) {
+                        if undo { t.redo() } else { t.undo() };
+                    }
+                }
+                (WorkKind::Edit, None) => {
+                    if let Err(e) = s.drop_uncommitted(self, &undo_steps) {
+                        warn!("Undoing a stopped edit failed: {e}");
+                    }
+                }
+                _ => {
+                    let i = s.engine.tab_index(tab);
+                    s.engine.tabs[i].rollback_before = rollback;
+                    s.engine.rebuild_tab(tab);
+                }
+            });
+            if kind != WorkKind::Preview {
+                hub.mark_outdated(conn.id);
+            }
+        }
         if let Some(export) = &remote_export {
             resp = export.reply(resp);
         }
@@ -1524,14 +1889,21 @@ impl Node {
             resp = s.snapshot_for(tab);
         } else if let ServerResponse::Snapshot(snap) = &mut resp {
             s.engine.fill_vc_fields(snap);
+            hub.remember(snap);
         }
-        s.clients.set_active_tab(conn.id, tab);
+        // The client asked for another tab meanwhile.
+        let moved_on = conn.shared.tab_changes.load(Ordering::SeqCst) > usize::from(is_select_tab);
+        if !moved_on {
+            hub.set_active_tab(conn.id, tab);
+        }
         if is_select_tab {
-            s.clients.broadcast_peers_list(&s.engine);
+            hub.broadcast_peers_list();
         }
         let is_delta = matches!(resp, ServerResponse::PartAppearanceUpdated { .. } | ServerResponse::InstancePosesUpdated { .. });
         let delta = if is_delta { Some(resp.clone()) } else { None };
-        conn.send(resp);
+        if !(moved_on && matches!(resp, ServerResponse::Snapshot(_))) {
+            conn.send(resp);
+        }
         if should_broadcast {
             match delta {
                 Some(d) if !reloaded => s.clients.broadcast_response_to_others(conn.id, d),
@@ -1541,13 +1913,14 @@ impl Node {
         if should_broadcast && let Some(ups) = s.take_changed_ref_updates(self) {
             s.clients.send_to_all(&ServerResponse::Cloud(CloudResponse::ReferenceUpdates(ups)));
         }
+        hub.finish(&s.engine);
     }
 
     // ---- version control ---------------------------------------------------------------------
 
     fn bound_doc(&self, conn: &mut Conn) -> Result<(SessionRef, DocRecord), String> {
         let sess = self.ensure_bound(conn)?;
-        let rec = lock(&sess).record.clone();
+        let rec = sess.hub.opened().ok_or("the document is closing")?.record;
         Ok((sess, rec))
     }
 
@@ -1672,7 +2045,14 @@ impl Node {
                 if let Some(r) = &s.read_only_reason {
                     return Err(format!("Read-only: {r}"));
                 }
-                s.engine.load_document_state(&state);
+                s.compute(WorkKind::Other, "Restore", 0, |s| s.engine.load_document_state(&state));
+                if s.unfinished {
+                    let steps: Vec<_> = Vec::new();
+                    s.drop_uncommitted(self, &steps)?;
+                    s.unfinished = false;
+                    s.broadcast_snapshot_all();
+                    return Err("Stopped: nothing was restored".into());
+                }
                 if tab_hint != 0 && s.engine.tabs.iter().any(|t| t.id == tab_hint) {
                     conn.active_tab_id = tab_hint;
                     s.engine.active_tab_default = tab_hint;
@@ -1775,7 +2155,7 @@ impl Node {
             {
                 s.set_record(self, r.clone());
             }
-            let reloaded = match s.reload_if_moved(self) {
+            let reloaded = match s.compute(WorkKind::Other, "Update from others", 0, |s| s.reload_if_moved(self)) {
                 Ok(r) => r,
                 Err(e) => {
                     warn!("Reload of {:?} failed: {e}", s.key);
@@ -1798,7 +2178,7 @@ impl Node {
             }
             if follows {
                 // Only tabs that reference the moved document (not every Part Studio).
-                s.engine.rebuild_tabs_referencing(doc);
+                s.compute(WorkKind::Other, "Update linked parts", 0, |s| s.engine.rebuild_tabs_referencing(doc));
                 s.broadcast_snapshot_all();
             }
             if let Some(ups) = s.take_changed_ref_updates(self) {
@@ -1810,6 +2190,13 @@ impl Node {
     fn process_event(&self, ev: NodeEvent) {
         match ev {
             NodeEvent::DocRefsChanged { doc, origin } => self.refresh_doc_sessions(&doc, origin.as_ref()),
+            NodeEvent::Left(key) => {
+                let sess = lock(&self.sessions).get(&key).cloned();
+                if let Some(sess) = sess {
+                    self.finish_drags(&mut lock(&sess));
+                    self.close_if_unused(&key, &sess);
+                }
+            }
             NodeEvent::Simulation(key) => {
                 let sess = lock(&self.sessions).get(&key).cloned();
                 if let Some(sess) = sess {
@@ -1855,7 +2242,7 @@ impl Node {
                         let pending = s.engine.xref_pending.swap(false, Ordering::Relaxed);
                         let (refs, _) = s.references_doc(&doc);
                         if pending {
-                            s.engine.rebuild_all();
+                            s.compute(WorkKind::Other, "Update linked parts", 0, |s| s.engine.rebuild_all());
                             s.broadcast_snapshot_all();
                         }
                         if (pending || refs)
@@ -2549,7 +2936,7 @@ impl Node {
                 let Some(tab_id) = found_tab else { return Err(format!("Reference #{item_id} not found")) };
                 s.engine.epoch += 1;
                 if !is_instance {
-                    s.engine.rebuild_tab(tab_id);
+                    s.compute(WorkKind::Other, "Update linked parts", 0, |s| s.engine.rebuild_tab(tab_id));
                 }
                 s.commit_engine(self, &format!("Update reference \"{name}\""), CommitKind::Edit)?;
                 s.broadcast_snapshot_all();

@@ -15,18 +15,24 @@ use inventia_math::{DVec3, PlaneFrame3};
 use inventia_protocol::{BRepSceneMesh, BendLine, EdgeRef, FaceRef, FeatureId, PartId, PartIdEntry, PartMassProps};
 
 use crate::KernelError;
-use crate::occt_ffi::OcctShape;
+use crate::cache::{CacheKey, GeometryCache};
+use crate::occt_ffi::{OcctShape, VOLATILE};
 
 /// A result not used for this many rebuilds is dropped (undo and redo find theirs again).
 const KEEP_REBUILDS: u64 = 12;
 
 /// Exact inputs of one operation.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Key(Vec<u64>);
+pub(crate) struct Key(Vec<u64>, bool);
+
+/// Tag of the shape with this hash.
+pub(crate) fn tag_of(hash: &CacheKey) -> u64 {
+    u64::from_le_bytes(std::array::from_fn(|i| hash[i])) & !VOLATILE
+}
 
 impl Key {
     pub fn new(op: Op) -> Self {
-        Self(vec![op as u64])
+        Self(vec![op as u64], false)
     }
     pub fn int(mut self, v: u64) -> Self {
         self.0.push(v);
@@ -51,8 +57,23 @@ impl Key {
     pub fn frame(self, f: &PlaneFrame3) -> Self {
         self.vec(f.origin).vec(f.u_axis).vec(f.v_axis).vec(f.normal)
     }
-    pub fn shape(self, s: &OcctShape) -> Self {
+    pub fn shape(mut self, s: &OcctShape) -> Self {
+        self.1 |= s.tag() & VOLATILE != 0;
         self.int(s.tag())
+    }
+    pub fn shapes<'a>(self, s: impl ExactSizeIterator<Item = &'a OcctShape>) -> Self {
+        let k = self.int(s.len() as u64);
+        s.fold(k, Self::shape)
+    }
+    /// The same in every run, for every document.
+    fn hash(&self) -> CacheKey {
+        let bytes: Vec<u8> = self.0.iter().flat_map(|v| v.to_le_bytes()).collect();
+        crate::cache::hash(&[env!("INVENTIA_ENGINE_HASH").as_bytes(), &bytes])
+    }
+    /// Tag of the `i`-th shape this operation makes.
+    fn result_tag(&self, i: u64) -> u64 {
+        let own = tag_of(&crate::cache::hash(&[&self.hash(), &i.to_le_bytes()]));
+        if self.1 { own | VOLATILE } else { own }
     }
     pub fn edges(self, edges: &[EdgeRef]) -> Self {
         edges.iter().fold(self.int(edges.len() as u64), |k, e| k.int(u64::from(e.local_edge_index)).nums(&e.midpoint_mm))
@@ -71,6 +92,7 @@ pub(crate) enum Op {
     Combine,
     Explode,
     Touches,
+    Touching,
     Fillet,
     Chamfer,
     Mirror,
@@ -102,10 +124,11 @@ pub(crate) enum Op {
 }
 
 #[derive(Clone)]
-enum Value {
+pub(crate) enum Value {
     Shape(OcctShape, Option<String>),
     Shapes(Vec<OcctShape>),
     Flag(bool),
+    Flags(Vec<bool>),
     Mesh(Arc<BRepSceneMesh>),
     Props(PartMassProps),
     Edges(Vec<(usize, EdgeRef)>),
@@ -117,6 +140,7 @@ enum Value {
 pub struct Memo {
     rebuild: u64,
     results: HashMap<Key, (u64, Value)>,
+    pub(crate) cache: Option<Arc<GeometryCache>>,
 }
 
 thread_local! {
@@ -125,6 +149,11 @@ thread_local! {
 }
 
 impl Memo {
+    /// An empty one, with this program's cache on disk.
+    pub(crate) fn shared() -> Self {
+        Self { cache: crate::cache::shared(), ..Self::default() }
+    }
+
     /// Runs one rebuild with this memo.
     pub(crate) fn during<T>(&mut self, rebuild: impl FnOnce() -> T) -> T {
         self.rebuild += 1;
@@ -144,18 +173,40 @@ fn recall(key: &Key) -> Option<Value> {
         let mut a = a.borrow_mut();
         let memo = a.as_mut()?;
         let now = memo.rebuild;
-        let (used, v) = memo.results.get_mut(key)?;
-        *used = now;
-        Some(v.clone())
+        if let Some((used, v)) = memo.results.get_mut(key) {
+            *used = now;
+            return Some(v.clone());
+        }
+        let v = memo.cache.as_ref().filter(|_| !key.1)?.find(&key.hash())?;
+        memo.results.insert(key.clone(), (now, v.clone()));
+        Some(v)
     })
 }
 
 fn keep(key: Key, value: Value) {
+    // What was cut short may be wrong.
+    if crate::work::cancelled() {
+        return;
+    }
     ACTIVE.with(|a| {
         if let Some(memo) = a.borrow_mut().as_mut() {
+            if let Some(cache) = memo.cache.as_ref().filter(|c| !key.1 && !c.is_damaged()) {
+                cache.keep(key.hash(), value.clone());
+            }
             memo.results.insert(key, (memo.rebuild, value));
         }
     });
+}
+
+pub(crate) fn known_shape(key: &Key) -> Option<OcctShape> {
+    match recall(key) {
+        Some(Value::Shape(s, _)) => Some(s),
+        _ => None,
+    }
+}
+
+pub(crate) fn keep_shape(key: Key, s: &OcctShape) {
+    keep(key, Value::Shape(s.clone(), None));
 }
 
 pub(crate) fn shape(key: Key, run: impl FnOnce() -> Result<OcctShape, KernelError>) -> Result<OcctShape, KernelError> {
@@ -171,6 +222,7 @@ pub(crate) fn shape_with_note(
         return Ok((s, note.map(KernelError::Occt)));
     }
     let (s, note) = run()?;
+    let s = s.tagged(key.result_tag(0));
     keep(key, Value::Shape(s.clone(), note.as_ref().map(ToString::to_string)));
     Ok((s, note))
 }
@@ -179,9 +231,18 @@ pub(crate) fn shapes(key: Key, run: impl FnOnce() -> Result<Vec<OcctShape>, Kern
     if let Some(Value::Shapes(s)) = recall(&key) {
         return Ok(s);
     }
-    let s = run()?;
+    let s: Vec<OcctShape> = run()?.into_iter().zip(0..).map(|(s, i)| s.tagged(key.result_tag(i))).collect();
     keep(key, Value::Shapes(s.clone()));
     Ok(s)
+}
+
+pub(crate) fn flags(key: Key, run: impl FnOnce() -> Vec<bool>) -> Vec<bool> {
+    if let Some(Value::Flags(f)) = recall(&key) {
+        return f;
+    }
+    let f = run();
+    keep(key, Value::Flags(f.clone()));
+    f
 }
 
 pub(crate) fn flag(key: Key, run: impl FnOnce() -> bool) -> bool {
@@ -236,6 +297,7 @@ pub(crate) fn flat(key: Key, run: impl FnOnce() -> Result<Flat, KernelError>) ->
         return Ok((s, b, t));
     }
     let (s, b, t) = run()?;
+    let s = s.tagged(key.result_tag(0));
     keep(key, Value::Flat(s.clone(), b.clone(), t));
     Ok((s, b, t))
 }
