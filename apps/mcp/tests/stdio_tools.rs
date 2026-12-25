@@ -73,7 +73,7 @@ struct Mcp {
 
 impl Mcp {
     fn spawn(args: &[&str]) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_inventia-mcp"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_inventia-mcp")).env("INVENTIA_LOG_DIR", "off")
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -478,7 +478,7 @@ fn an_assembly_is_put_together_with_mates() {
 
 #[test]
 fn a_node_on_another_machine_is_refused() {
-    let out = Command::new(env!("CARGO_BIN_EXE_inventia-mcp")).args(["--node", "192.0.2.1:7878"]).output().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_inventia-mcp")).env("INVENTIA_LOG_DIR", "off").args(["--node", "192.0.2.1:7878"]).output().unwrap();
     assert_eq!(out.status.code(), Some(2));
 }
 

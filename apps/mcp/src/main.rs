@@ -21,6 +21,15 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into());
+    let _running = inventia_log::start(inventia_log::Setup {
+        name: "mcp",
+        version: inventia_protocol::APP_VERSION_LABEL,
+        dir: inventia_log::user_logs_dir(),
+        file: None,
+        filter: &filter,
+        echo: false,
+    });
     eprintln!(
         "inventia-mcp: serving MCP on stdio for the node at {} (edits {}, scripts {}, exports {})",
         cfg.node_addr,

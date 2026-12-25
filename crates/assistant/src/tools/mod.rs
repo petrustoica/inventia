@@ -481,7 +481,16 @@ impl Tools {
                 self.catch_up()?;
             }
             let before = self.last.clone();
+            let since = Instant::now();
             let out = self.run(name, args.clone());
+            let (what, bytes) = match &out {
+                Ok(o) => ("ok", o.json.to_string().len()),
+                Err(e) => ("error", e.len()),
+            };
+            log::info!("Tool {name}: {what}, {} ms, {bytes} bytes", since.elapsed().as_millis());
+            if let Err(e) = &out {
+                log::info!("Tool {name} answered: {}", e.chars().take(300).collect::<String>());
+            }
             if self.link.as_ref().is_some_and(NodeLink::is_owed) && self.unfinished.is_none() {
                 self.unfinished = Some((name.to_string(), before));
             }

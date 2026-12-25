@@ -14,10 +14,11 @@ path = "src/main.rs"
 # The tools themselves; without its `chat` feature.
 inventia-assistant.workspace = true
 base64 = "0.22"
+inventia-log.workspace = true
+inventia-protocol.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
 inventia-math.workspace = true
-inventia-protocol.workspace = true
 # Test node only (`start_node` on 127.0.0.1:0); the binary never links the server.
 inventia-server = { path = "../server" }

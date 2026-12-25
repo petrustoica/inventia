@@ -40,6 +40,7 @@ struct StudioApp {
     launcher: LauncherState,
     telemetry: ProfilerTelemetry,
     profiler_win: Option<EguiSecondaryWindow>,
+    watch: crate::platform::Watch,
     cursor_px: Vec2,
     lmb_down: bool,
     rmb_down: bool,
@@ -124,6 +125,7 @@ impl StudioApp {
             launcher,
             telemetry: ProfilerTelemetry::new(),
             profiler_win: None,
+            watch: crate::platform::watch_interface(),
             cursor_px: Vec2::ZERO,
             lmb_down: false,
             rmb_down: false,
@@ -801,6 +803,8 @@ impl ApplicationHandler<()> for StudioApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let watch = self.watch.clone();
+        let _busy = watch.busy("answers of the server");
         self.drain_network();
         if let Some(notice) = self.launcher.poll_startup_update() {
             self.ui_state.cloud.toast_link(collab::state::ToastKind::Info, notice.text(), notice.download_url);
@@ -843,6 +847,8 @@ impl ApplicationHandler<()> for StudioApp {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId, event: WindowEvent) {
+        let watch = self.watch.clone();
+        let _busy = watch.busy(if matches!(event, WindowEvent::RedrawRequested) { "drawing" } else { "input or a file window" });
         if let Some(pwin) = &mut self.profiler_win
             && window_id == pwin.window_id()
         {
@@ -1100,10 +1106,10 @@ impl ApplicationHandler<()> for StudioApp {
             WindowEvent::RedrawRequested => {
                 self.pacer.frame_drawn(web_time::Instant::now());
                 self.telemetry.begin_frame();
+                self.telemetry.open_separate_window |= std::mem::take(&mut self.launcher.open_profiler);
                 if !self.telemetry.open_separate_window {
                     self.profiler_win = None;
-                } else if ProfilerTelemetry::is_enabled()
-                    && !self.launcher.in_launcher
+                } else if !self.launcher.in_launcher
                     && self.profiler_win.is_none()
                     && let Some(gpu) = &self.gpu
                 {

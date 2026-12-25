@@ -28,6 +28,7 @@ mod hover_list;
 mod inspector_panels;
 mod launcher;
 mod logo;
+mod frame_log;
 mod profiler_window;
 use inventia_client_core::rpc as rpc_client;
 #[cfg(not(target_arch = "wasm32"))]

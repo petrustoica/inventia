@@ -142,7 +142,8 @@ fn plaintext_is_refused_when_tls_is_required() {
         matches!(transport::accept_with(tcp, &server, true), Err(AcceptError::PlaintextRefused(_)))
     });
     let mut c = TcpStream::connect(addr).unwrap();
-    write_frame(&mut c, &ClientRequest::Ping).unwrap();
+    // The refusal can come before the whole frame is sent.
+    let _ = write_frame(&mut c, &ClientRequest::Ping);
     assert!(h.join().unwrap(), "a non-loopback plaintext peer is refused");
     assert!(transport::requires_tls(&"192.168.1.20:7878".parse().unwrap()));
     assert!(transport::requires_tls(&"[2001:db8::1]:7878".parse().unwrap()));

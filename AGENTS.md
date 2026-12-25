@@ -27,7 +27,7 @@ text verdict. At most one before and one after per change.
 
 ## 1. Tech Stack Lock (Non-Negotiable)
 
-- **Core Language**: Rust workspace (`2024` edition; `#![forbid(unsafe_code)]` across `inventia-math`, `inventia-protocol`, `inventia-vault`, `inventia-script`, `inventia-fea`, `inventia-server`, `inventia-render`, `inventia-client-core`, `inventia-assistant`, and `inventia-client`; `#![deny(unsafe_code)]` in `crates/kernel/src/lib.rs` with `#![allow(unsafe_code)]` isolated in `crates/kernel/src/occt_ffi.rs` and its submodule).
+- **Core Language**: Rust workspace (`2024` edition; `#![forbid(unsafe_code)]` across `inventia-log`, `inventia-math`, `inventia-protocol`, `inventia-vault`, `inventia-script`, `inventia-fea`, `inventia-server`, `inventia-render`, `inventia-client-core`, `inventia-assistant`, and `inventia-client`; `#![deny(unsafe_code)]` in `crates/kernel/src/lib.rs` with `#![allow(unsafe_code)]` isolated in `crates/kernel/src/occt_ffi.rs` and its submodule).
 - **GPU Viewport**: `wgpu` + **WGSL** (`crates/render`), reversed-Z `Depth32Float` (`CompareFunction::GreaterEqual`, clear `0.0`), negative opaque face depth bias (`-2, -1.5`), 4x MSAA, retained instanced `GpuScene` arenas, and dynamic overlays.
 - **CAD Source of Truth**:
   1. **Parametric Geometry Kernel (CPU, `f64`)**: Feature graph, Levenberg-Marquardt 2D sketch solver, 6-DOF assembly solver (`inventia-math`), and exact B-Rep evaluation via the OpenCASCADE C++17 FFI bridge (`inventia-kernel`).
@@ -66,7 +66,7 @@ text verdict. At most one before and one after per change.
 Shared libraries live in `crates/`; shipped binaries live in `apps/`. Apps depend on crates, and a crate never depends on an app. Package and binary names keep the `inventia-` prefix; folder names drop it.
 
 ```
-crates/   math, protocol (types shared by client + server: wire, permissions, document format), kernel, render, vault, script, fea, client (client logic without a UI, builds for wasm32), assistant (AI tools and chat), studio (the user interface, shared by desktop and web)
+crates/   log, math, protocol (types shared by client + server: wire, permissions, document format), kernel, render, vault, script, fea, client (client logic without a UI, builds for wasm32), assistant (AI tools and chat), studio (the user interface, shared by desktop and web)
 apps/     desktop (inventia-client), server (inventia-server: node + --hub + --gateway), web (inventia-web, wasm32), mcp (inventia-mcp, MCP over stdio)
 deploy/   OCCT setup (Windows prebuilt SDK, Linux source build), release ZIP, NSIS installer, Linux AppImage + tar.gz, web build, version.json manifest (Python)
 docs/     architecture.md, PROJECT.md
@@ -76,6 +76,7 @@ assets/   logo SVG and .ico (used by crates/studio and apps/desktop)
 
 | Package (folder) | Responsibility | README |
 | :--- | :--- | :--- |
+| `inventia-log` (`crates/log`) | Log files of every program (times, renewal at 10 MB), crash reports, unfinished runs | [`crates/log/README.md`](./crates/log/README.md) |
 | `inventia-math` (`crates/math`) | `+Z` frames, `eval_cad_expression`, LM 2D sketch solver, planar loops, 6-DOF assembly solver, GPU POD structs | [`crates/math/README.md`](./crates/math/README.md) |
 | `inventia-protocol` (`crates/protocol`) | Framed TCP RPC, `DocumentSnapshot`, `SharedMesh`, mate anchors, datum display, `#var` rewrites, cloud/sync DTOs, `Permissions`, `DocumentState` | [`crates/protocol/README.md`](./crates/protocol/README.md) |
 | `inventia-kernel` (`crates/kernel`) | OpenCASCADE `8.0.2` C++17 FFI, `$OUT_DIR/occt_bin` staging, B-Rep features, custom-script op-lists, `STEP`/`DXF` | [`crates/kernel/README.md`](./crates/kernel/README.md) |

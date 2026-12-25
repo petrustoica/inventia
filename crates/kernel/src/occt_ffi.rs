@@ -207,6 +207,8 @@ unsafe extern "C" {
     ) -> c_int;
 
     fn occt_watch_cancel(flag: *const u8);
+    fn occt_note_step(name: *const c_char);
+    fn occt_report_crashes(dir: *const c_char);
     fn occt_known_volume(h: *const OcctShapeHandle) -> f64;
     fn occt_shape_to_bytes(h: *const OcctShapeHandle, data: *mut *mut u8, len: *mut usize) -> c_int;
     fn occt_shape_from_bytes(data: *const u8, len: usize) -> *mut OcctShapeHandle;
@@ -350,6 +352,19 @@ fn take_c_note(err_ptr: *mut c_char) -> Option<KernelError> {
 /// OpenCASCADE stops early on this thread as soon as `flag` is not 0.
 pub(crate) fn watch_cancel(flag: Option<&std::sync::atomic::AtomicU8>) {
     unsafe { occt_watch_cancel(flag.map_or(std::ptr::null(), |f| f.as_ptr().cast_const())) }
+}
+
+/// `name` is computed now: a crash report says so.
+pub(crate) fn note_step(name: &str) {
+    if let Ok(c) = CString::new(name) {
+        unsafe { occt_note_step(c.as_ptr()) }
+    }
+}
+
+pub(crate) fn report_crashes(dir: &Path) {
+    if let Ok(c) = CString::new(dir.to_string_lossy().as_bytes()) {
+        unsafe { occt_report_crashes(c.as_ptr()) }
+    }
 }
 
 fn take_c_error(err_ptr: *mut c_char, fallback: &str) -> KernelError {

@@ -48,11 +48,16 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if let Err(e) = config::init_logging(&settings) {
-        eprintln!("inventia-server: logging setup failed: {e}");
-        return ExitCode::from(2);
+    let running = match config::init_logging(&settings) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("inventia-server: logging setup failed: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Some(d) = running.log_file.as_ref().and_then(|p| p.parent()) {
+        inventia_kernel::work::write_crash_dumps(d);
     }
-    log::info!("Inventia server {}", inventia_protocol::APP_VERSION_LABEL);
     match &settings.config_file {
         Some(p) => log::info!("Configuration loaded from {}", p.display()),
         None => log::info!("No configuration file found; using defaults (see --print-default-config)"),

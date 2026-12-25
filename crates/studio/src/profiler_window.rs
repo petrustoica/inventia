@@ -40,12 +40,13 @@ pub struct ProfilerTelemetry {
     scene_line: String,
     /// Frames that ran the 3D passes / only composited the cached 3D frame.
     frame_paths: (u64, u64),
+    log: crate::frame_log::FrameLog,
 }
 
 impl ProfilerTelemetry {
     pub fn new() -> Self {
         Self {
-            open_separate_window: Self::is_enabled(),
+            open_separate_window: false,
             adapter_label: String::new(),
             recent_window: VecDeque::with_capacity(30),
             last_fps_text_update: None,
@@ -65,26 +66,16 @@ impl ProfilerTelemetry {
             events: VecDeque::with_capacity(80),
             scene_line: String::new(),
             frame_paths: (0, 0),
+            log: Default::default(),
         }
-    }
-
-    #[inline(always)]
-    pub fn is_enabled() -> bool {
-        cfg!(any(debug_assertions, feature = "profiler"))
     }
 
     pub fn begin_frame(&mut self) {
-        if !Self::is_enabled() {
-            return;
-        }
         self.frame_start = Some(Instant::now());
         self.current_spans.clear();
     }
 
     pub fn record_span(&mut self, name: &'static str, ms: f64) {
-        if !Self::is_enabled() {
-            return;
-        }
         self.current_spans.insert(name, ms);
         let stat = self.span_stats.entry(name).or_insert(SpanStat {
             min: ms,
@@ -106,9 +97,6 @@ impl ProfilerTelemetry {
     }
 
     pub fn record_counts(&mut self, tris: usize, edges: usize, parts: usize) {
-        if !Self::is_enabled() {
-            return;
-        }
         self.tris = tris;
         self.edges = edges;
         self.parts = parts;
@@ -117,9 +105,6 @@ impl ProfilerTelemetry {
     /// Per-frame retained-scene counters: draw calls, instances, triangles, culling,
     /// upload bytes, mesh streaming state.
     pub fn record_scene_stats(&mut self, scene: &inventia_render::SceneStats, frame: &inventia_render::SceneFrameStats) {
-        if !Self::is_enabled() {
-            return;
-        }
         self.scene_line = format!(
             "Draws: {} | Instances: {}/{} (culled {}, edge-LOD {}) | Tris drawn: {} | Unique meshes: {} resident {} pending {} waiting {} | Upload: geo {} KiB, inst {} B | Arena: {} MiB | CPU mesh: {} MiB",
             frame.draw_calls,
@@ -140,23 +125,14 @@ impl ProfilerTelemetry {
     }
 
     pub fn update_server_metrics(&mut self, epoch: u64, metrics: &RebuildMetrics) {
-        if !Self::is_enabled() {
-            return;
-        }
         self.server_metrics = Some((epoch, metrics.clone()));
     }
 
     pub fn record_preview_eval(&mut self, eval_ms: f64) {
-        if !Self::is_enabled() {
-            return;
-        }
         self.last_preview_eval_ms = eval_ms;
     }
 
     pub fn log_event(&mut self, msg: impl Into<String>) {
-        if !Self::is_enabled() {
-            return;
-        }
         if self.events.len() >= 80 {
             self.events.pop_front();
         }
@@ -195,9 +171,6 @@ impl ProfilerTelemetry {
     }
 
     pub fn end_frame(&mut self) {
-        if !Self::is_enabled() {
-            return;
-        }
         let now = Instant::now();
         if let Some(prev) = self.last_frame_end {
             let interval_ms = prev.elapsed().as_secs_f32() * 1000.0;
@@ -215,6 +188,10 @@ impl ProfilerTelemetry {
                 self.frame_times.pop_front();
             }
             self.frame_times.push_back(dur_ms);
+            let frame = crate::frame_log::Frame { ms: dur_ms.into(), parts: self.current_spans.iter().map(|(n, ms)| (*n, *ms)).collect(), triangles: self.tris };
+            for line in self.log.add(now, frame) {
+                log::info!("{line}");
+            }
         }
 
         // Truthful idle stage decay: any stage not recorded on this frame displays 0.00 ms
@@ -230,8 +207,9 @@ impl ProfilerTelemetry {
         }
     }
 
+    /// Only while the performance window is open, and in debug builds.
     pub fn draw_status_micro_bar(&mut self, ui: &mut Ui) {
-        if !Self::is_enabled() {
+        if !cfg!(debug_assertions) && !self.open_separate_window {
             return;
         }
         let smooth_ms = self.smooth_ms;

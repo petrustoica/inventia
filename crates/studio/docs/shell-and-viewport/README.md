@@ -49,7 +49,6 @@ resize, assembly drags, measure, view-only overrides and frame pacing.
 - The client never stops its node: it spawns it with `--exit-when-unused`, so the node exits 5 s after the last window (or other client) disconnects, unless it hosts a hub. The worker starts a missing local node again (at most every 10 s).
 - `in_flight` increments only for heavy requests (import / export / feature upserts) but every response decrements it, and `Snapshot` / `StepExported` / `Error` reset it.
 - `app.rs` has `#![allow(dead_code)]`: `GpuWindowContext::{init_with_size, render_frame_split_ex}`, `ProfilerTelemetry::draw_profiler_window` and `drag_instance_set` (tests only) have no callers.
-- `ProfilerTelemetry::is_enabled()` is true only in debug builds or with the `profiler` feature.
 - `assets/inventia.ico` is checked against `ico_bytes` by a test; regenerate with `INVENTIA_WRITE_ICO=1 cargo test -p inventia-client logo`. `build.rs` embeds it on Windows targets only and warns (no icon) if it is missing.
 
 ## Tests

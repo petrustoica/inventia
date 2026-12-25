@@ -136,6 +136,10 @@ OcctShapeHandle* occt_revolve_planar_loops(
 
 double occt_volume(const OcctShapeHandle* h);
 void occt_watch_cancel(const uint8_t* flag);
+/// What is computed now, for a crash report.
+void occt_note_step(const char* name);
+/// Crashes of this process are written to `dir` from now on.
+void occt_report_crashes(const char* dir);
 double occt_known_volume(const OcctShapeHandle* h);
 OcctShapeHandle* occt_empty_shape(void);
 int occt_shape_to_bytes(const OcctShapeHandle* h, uint8_t** data, size_t* len);

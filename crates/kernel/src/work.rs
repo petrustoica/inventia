@@ -24,6 +24,8 @@ pub struct Work {
 
 thread_local! {
     static CURRENT: RefCell<Option<Arc<Work>>> = const { RefCell::new(None) };
+    /// The step of this thread, to tell the log about slow ones.
+    static STEP: RefCell<Option<(String, Instant)>> = const { RefCell::new(None) };
 }
 
 impl Default for Work {
@@ -64,6 +66,8 @@ impl Work {
         struct Restore(Option<Arc<Work>>);
         impl Drop for Restore {
             fn drop(&mut self) {
+                end_step();
+                crate::occt_ffi::note_step("nothing");
                 let outer = self.0.take();
                 crate::occt_ffi::watch_cancel(outer.as_ref().map(|w| &w.cancelled));
                 CURRENT.with(|c| *c.borrow_mut() = outer);
@@ -81,6 +85,9 @@ impl Work {
 
 /// The next step begins; `Err` when the work was cancelled.
 pub(crate) fn step(name: &str) -> Result<(), KernelError> {
+    end_step();
+    STEP.with(|s| *s.borrow_mut() = Some((name.to_string(), Instant::now())));
+    crate::occt_ffi::note_step(name);
     CURRENT.with(|c| {
         let c = c.borrow();
         let Some(w) = c.as_ref() else { return Ok(()) };
@@ -91,6 +98,20 @@ pub(crate) fn step(name: &str) -> Result<(), KernelError> {
         w.done.fetch_add(1, Ordering::Relaxed);
         Ok(())
     })
+}
+
+fn end_step() {
+    if let Some((name, since)) = STEP.with(|s| s.borrow_mut().take())
+        && since.elapsed().as_millis() >= 1000
+    {
+        log::info!("Slow step \"{name}\": {:.1} s", since.elapsed().as_secs_f64());
+    }
+}
+
+/// A crash inside native code leaves `server-crashes.log` in `dir` (what was computed, where it
+/// failed), on Windows also a small dump for a debugger.
+pub fn write_crash_dumps(dir: &std::path::Path) {
+    crate::occt_ffi::report_crashes(dir);
 }
 
 /// Says what is computed now.

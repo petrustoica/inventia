@@ -8,13 +8,8 @@ publish.workspace = true
 [dependencies]
 inventia-protocol.workspace = true
 inventia-studio = { path = "../../crates/studio" }
-log.workspace = true
-env_logger.workspace = true
+inventia-log.workspace = true
 
 [build-dependencies]
 # Embeds assets/inventia.ico as the .exe icon on Windows. MIT.
 embed-resource = "3.0"
-
-[features]
-default = []
-profiler = ["inventia-studio/profiler"]

@@ -6,7 +6,7 @@
 
 use std::env;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::mpsc; // used by the tests below
@@ -323,7 +323,7 @@ fn network_worker(addr: String, link: TransportLink, force_sign_in: bool, respaw
 
 /// Start the local node next to the client. `Err` says why it could not be started (also printed,
 /// since the client then has no node and every server / document action waits on it).
-fn try_spawn_local_server(addr: &str) -> Result<Child, String> {
+fn try_spawn_local_server(addr: &str) -> Result<(), String> {
     let cur_exe = env::current_exe().map_err(|e| format!("Cannot locate the client executable: {e}"))?;
     let exe_dir = cur_exe.parent().ok_or("The client executable has no parent folder")?;
 
@@ -346,7 +346,7 @@ fn try_spawn_local_server(addr: &str) -> Result<Child, String> {
             exe_dir.display()
         );
         warn!("{msg}");
-        eprintln!("[inventia] {msg}");
+        log::error!("{msg}");
         return Err(msg);
     }
     let server_bin = candidate;
@@ -379,11 +379,21 @@ fn try_spawn_local_server(addr: &str) -> Result<Child, String> {
     }
 
     info!("Auto-spawning local CAD server: {}", server_bin.display());
-    cmd.spawn().map_err(|e| {
+    cmd.spawn().map(watch_server).map_err(|e| {
         let msg = format!("Could not start {}: {e}", server_bin.display());
-        eprintln!("[inventia] {msg}");
+        log::error!("{msg}");
         msg
     })
+}
+
+/// Tells the log how the server this app started ended.
+fn watch_server(mut child: std::process::Child) {
+    let pid = child.id();
+    let _ = std::thread::Builder::new().name("server-watch".into()).spawn(move || match child.wait() {
+        Ok(status) if status.success() => log::info!("The local server (process {pid}) ended"),
+        Ok(status) => log::error!("The local server (process {pid}) ended unexpectedly: {status}. Its own log tells more: server.log, server-crashes.log"),
+        Err(e) => log::warn!("Cannot watch the local server (process {pid}): {e}"),
+    });
 }
 
 /// OpenCASCADE runtime library dir of the vendored SDK (`deploy/setup_occt.py`) in one of the

@@ -110,7 +110,8 @@ allow_remote = false
 [logging]
 # error | warn | info | debug | trace, or an env_logger filter such as "info,inventia_server=debug".
 level = "info"
-# Append log output to this file instead of stderr.
+# Log file. Default: server.log / hub.log in the user's logs folder, or <data_dir>/logs when
+# data_dir is set. Renewed at 10 MB, four old ones are kept.
 # file = "./inventia-server.log"
 "#;
 
@@ -147,7 +148,7 @@ OPTIONS:
     --gateway-port <PORT>    Web gateway port ([gateway] port, default 7880).
     --gateway-origin <URL>   Allowed browser origin, repeatable ([gateway] allowed_origins).
     --log-level <FILTER>     error|warn|info|debug|trace or an env_logger filter.
-    --log-file <PATH>        Append logs to a file instead of stderr.
+    --log-file <PATH>        This log file instead of the usual one.
     -h, --help               Show this help.
 
 ENVIRONMENT (overrides the file, overridden by flags):
@@ -939,24 +940,27 @@ pub fn startup_lines(mode: Mode, listeners: &[(&str, std::net::SocketAddr)], lan
     lines
 }
 
-/// Install the global logger (stderr or an append-mode file).
-pub fn init_logging(settings: &Settings) -> Result<(), String> {
-    let filter = settings.log_level.clone().unwrap_or_else(|| "info".into());
-    let mut b = env_logger::Builder::new();
-    b.parse_filters(&filter);
-    b.filter_module("wgpu_hal::vulkan::conv", log::LevelFilter::Error);
-    if let Some(path) = &settings.log_file {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).map_err(|e| format!("cannot create log directory {}: {e}", parent.display()))?;
-        }
-        let f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .map_err(|e| format!("cannot open log file {}: {e}", path.display()))?;
-        b.target(env_logger::Target::Pipe(Box::new(f)));
-    }
-    b.try_init().map_err(|e| e.to_string())
+/// Starts the log (`inventia_log`): the configured file, else `server.log` / `hub.log` in the
+/// user's logs folder, or in `<data folder>/logs` when a data folder was chosen; and stderr. The
+/// answer is kept until the program ends.
+pub fn init_logging(settings: &Settings) -> Result<inventia_log::Running, String> {
+    let chosen = match settings.mode {
+        Mode::Node => settings.node.data_dir.clone(),
+        Mode::Hub => Some(settings.hub.data_dir.clone()),
+    };
+    let user = inventia_log::user_logs_dir();
+    inventia_log::start(inventia_log::Setup {
+        name: if settings.mode == Mode::Hub { "hub" } else { "server" },
+        version: inventia_protocol::APP_VERSION_LABEL,
+        // `INVENTIA_LOG_DIR` decides for every program.
+        dir: match chosen {
+            Some(d) if std::env::var_os("INVENTIA_LOG_DIR").is_none() => Some(PathBuf::from(d).join("logs")),
+            _ => user,
+        },
+        file: settings.log_file.clone(),
+        filter: settings.log_level.as_deref().unwrap_or("info"),
+        echo: true,
+    })
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -64,6 +64,31 @@ mod imp {
         std::fs::write(&path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
     }
 
+    pub use inventia_log::Watch;
+
+    /// Tells the log when the window does not answer.
+    pub fn watch_interface() -> Watch {
+        Watch::start("The window", std::time::Duration::from_secs(2))
+    }
+
+    pub fn logs_dir() -> Option<std::path::PathBuf> {
+        inventia_log::user_logs_dir()
+    }
+
+    /// Shows the log files in the file manager.
+    pub fn open_logs() -> Result<(), String> {
+        let dir = logs_dir().ok_or("there is no folder for logs")?;
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let program = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        std::process::Command::new(program).arg(&dir).spawn().map(|_| ()).map_err(|e| format!("cannot open {}: {e}", dir.display()))
+    }
+
+    /// The end of every log, to paste into a problem report.
+    pub fn diagnostics() -> String {
+        let head = format!("Inventia {}, {} {}\n", inventia_protocol::APP_VERSION_LABEL, std::env::consts::OS, std::env::consts::ARCH);
+        head + &logs_dir().map_or_else(String::new, |d| inventia_log::recent(&d, 40_000))
+    }
+
     pub fn load_settings() -> Option<String> {
         std::fs::read_to_string(crate::launcher::config_path()?).ok()
     }
@@ -170,6 +195,26 @@ mod imp {
 
     fn storage() -> Option<web_sys::Storage> {
         web_sys::window()?.local_storage().ok()?
+    }
+
+    /// A browser tells by itself when a page does not answer.
+    #[derive(Clone)]
+    pub struct Watch;
+
+    impl Watch {
+        pub fn busy(&self, _what: &'static str) {}
+    }
+
+    pub fn watch_interface() -> Watch {
+        Watch
+    }
+
+    pub fn open_logs() -> Result<(), String> {
+        Err("the log of a page is in the browser's developer tools".into())
+    }
+
+    pub fn diagnostics() -> String {
+        String::new()
     }
 
     pub fn load_settings() -> Option<String> {

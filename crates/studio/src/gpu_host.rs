@@ -258,7 +258,7 @@ impl GpuWindowContext {
         vsync: bool,
         gpu_adapter: Option<&str>,
     ) -> Self {
-        println!("[inventia] Creating window ({width}x{height})...");
+        log::info!("Creating window ({width}x{height})...");
         let attrs = window_attributes(title)
             .with_visible(false)
             .with_inner_size(PhysicalSize::new(width, height))
@@ -308,7 +308,7 @@ impl GpuWindowContext {
             })
             .collect();
         for c in &candidates {
-            println!("[inventia] GPU available: {} ({:?}, {:?})", c.name, c.device_type, c.backend);
+            log::info!("GPU available: {} ({:?}, {:?})", c.name, c.device_type, c.backend);
         }
         let adapter_names = adapter_names(&candidates);
         let (instance, surface, adapter, adapter_note) = match choose_adapter(&candidates, gpu_adapter) {
@@ -340,7 +340,7 @@ impl GpuWindowContext {
         drop(sessions);
         if let Some(note) = &adapter_note {
             log::warn!("{note}");
-            println!("[inventia] {note}");
+            log::warn!("{note}");
         }
 
         let ctx = pollster::block_on(Self::finish(window, instance, surface, adapter, adapter_names, adapter_note, vsync))
@@ -348,7 +348,7 @@ impl GpuWindowContext {
         ctx.window.set_visible(true);
         ctx.window.focus_window();
         ctx.window.request_redraw();
-        println!("[inventia] GPU initialized: {} ({})", ctx.adapter_name, ctx.backend_name);
+        log::info!("GPU initialized: {} ({})", ctx.adapter_name, ctx.backend_name);
         ctx
     }
 

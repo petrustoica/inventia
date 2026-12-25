@@ -251,6 +251,8 @@ pub struct LauncherState {
     pub update_status: Option<UpdateCheck>,
     /// Update check running on its worker thread.
     pub update_pending: Option<std::sync::mpsc::Receiver<UpdateCheck>>,
+    /// The performance window was asked for.
+    pub open_profiler: bool,
     /// Startup update check running on its worker thread; `None` once answered.
     pub startup_update_pending: Option<std::sync::mpsc::Receiver<Option<UpdateNotice>>>,
 }
@@ -281,6 +283,7 @@ impl LauncherState {
             last_autosave: Instant::now(),
             update_status: None,
             update_pending: None,
+            open_profiler: false,
             startup_update_pending: None,
         }
     }
@@ -556,6 +559,23 @@ impl LauncherState {
                         };
                         ui.label(RichText::new(result.message()).color(color));
                     }
+
+                    ui.add_space(8.0);
+                    ui.heading(RichText::new("When Something Goes Wrong").strong().font(FontId::proportional(14.0)));
+                    ui.horizontal(|ui| {
+                        if ui.button("Open log folder").on_hover_text("What the app and its server did, with times and crash reports. No passwords, no model contents.").clicked()
+                            && let Err(e) = platform::open_logs()
+                        {
+                            log::error!("{e}");
+                        }
+                        if ui.button("Copy diagnostics").on_hover_text("The end of every log, to paste into a problem report").clicked() {
+                            ui.ctx().copy_text(platform::diagnostics());
+                        }
+                        if ui.button("Performance window").on_hover_text("Times of every frame while you work").clicked() {
+                            self.open_profiler = true;
+                        }
+                    });
+                    ui.add_space(8.0);
 
                     }
 

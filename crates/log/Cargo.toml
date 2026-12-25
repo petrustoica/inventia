@@ -1,0 +1,10 @@
+[package]
+name = "inventia-log"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+env_logger.workspace = true
+log.workspace = true

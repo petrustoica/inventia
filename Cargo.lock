@@ -2185,10 +2185,9 @@ name = "inventia-client"
 version = "0.0.1"
 dependencies = [
  "embed-resource",
- "env_logger",
+ "inventia-log",
  "inventia-protocol",
  "inventia-studio",
- "log",
 ]
 
 [[package]]
@@ -2229,6 +2228,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "inventia-log"
+version = "0.0.1"
+dependencies = [
+ "env_logger",
+ "log",
+]
+
+[[package]]
 name = "inventia-math"
 version = "0.0.1"
 dependencies = [
@@ -2243,6 +2250,7 @@ version = "0.0.1"
 dependencies = [
  "base64 0.22.1",
  "inventia-assistant",
+ "inventia-log",
  "inventia-math",
  "inventia-protocol",
  "inventia-server",
@@ -2295,12 +2303,12 @@ name = "inventia-server"
 version = "0.0.1"
 dependencies = [
  "bincode",
- "env_logger",
  "getrandom 0.2.17",
  "glam",
  "image",
  "inventia-fea",
  "inventia-kernel",
+ "inventia-log",
  "inventia-math",
  "inventia-protocol",
  "inventia-render",
@@ -2325,6 +2333,7 @@ dependencies = [
  "image",
  "inventia-assistant",
  "inventia-client-core",
+ "inventia-log",
  "inventia-math",
  "inventia-protocol",
  "inventia-render",
