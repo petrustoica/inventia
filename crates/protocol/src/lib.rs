@@ -43,6 +43,7 @@ pub use features::{
     RevolveData, SketchData, SketchPlaneRef, SketchSegment, SweepData,
 };
 pub use modelling::{
+    BodyData, BodyOp, MAX_PATTERN,
     BeamInfo, BendLine, CurveSet, CutKeep, CutListRow, CutTool, EdgePin, FRAME_PROFILES, FacePin, FrameCorner, FrameData, FrameProfile,
     HoleData, HoleDepth, HoleFit, HolePlacement, HoleStyle, HoleThread, LoftData, LoftSection, PartInfo, RegionPin, SCREW_SIZES, ScrewSize,
     SheetMetalData, SheetMetalOp, SheetParams, SurfaceData, SurfaceOp, cut_list,

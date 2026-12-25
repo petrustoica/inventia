@@ -1431,7 +1431,7 @@ fn complete_feature(snap: &DocumentSnapshot, raw: &Map<String, Value>) -> Result
             "Sketch" => json!({ "segments": [], "constraints": [], "closed_loops": [], "regions": [], "visible": true }),
             other => match modelling::defaults(other, given) {
                 Some(d) => d?,
-                None => return Err(format!("{other:?} is not a feature kind this tool makes (Extrude, Revolve, Sweep, Loft, Hole, Fillet, Chamfer, Mirror, Boolean, Plane, Sketch, Surface, SheetMetal, Frame); it must be a FeatureNode name")),
+                None => return Err(format!("{other:?} is not a feature kind this tool makes (Extrude, Revolve, Sweep, Loft, Hole, Fillet, Chamfer, Mirror, Boolean, Plane, Sketch, Surface, SheetMetal, Frame, Body); it must be a FeatureNode name")),
             },
         };
         let mut d = d.as_object().cloned().unwrap_or_default();
@@ -1439,6 +1439,8 @@ fn complete_feature(snap: &DocumentSnapshot, raw: &Map<String, Value>) -> Result
         let label = match (kind, given.get("op").and_then(Value::as_str)) {
             ("Surface", Some(op)) => format!("Surface {op}"),
             ("SheetMetal", Some(op)) => format!("Sheet {op}"),
+            ("Body", Some(op @ ("Linear" | "Circular"))) => format!("{op} pattern"),
+            ("Body", Some(op)) => op.to_string(),
             _ => kind.to_string(),
         };
         d.insert("name".into(), json!(free_name(snap, &label)));
@@ -1509,6 +1511,7 @@ fn complete_feature(snap: &DocumentSnapshot, raw: &Map<String, Value>) -> Result
         FeatureNode::Extrude(e) if !e.merge_all => e.target_parts.clone(),
         FeatureNode::Hole(h) if !h.merge_all => h.target_parts.clone(),
         FeatureNode::Loft(l) if !l.merge_all => l.target_parts.clone(),
+        FeatureNode::Body(b) => b.op.parts(),
         FeatureNode::SheetMetal(SheetMetalData { op: SheetMetalOp::FlatPattern { part_id, .. }, .. }) => vec![*part_id],
         FeatureNode::Surface(s) => match &s.op {
             SurfaceOp::Cut { targets, .. } => targets.clone(),

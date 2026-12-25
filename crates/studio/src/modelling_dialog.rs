@@ -1,11 +1,11 @@
-//! One dialog for holes, lofts, surfaces, sheet metal and frames. The feature being made is the
+//! One dialog for holes, lofts, surfaces, sheet metal, frames, shells, moved parts and patterns. The feature being made is the
 //! state: its selection boxes, their contents and what a click does are read from and written to
 //! it, so new features and edits, preview and result are the same thing.
 
 use egui::{DragValue, RichText};
 use inventia_math::{DVec3, DatumPlane, PlaneFrame3};
 use inventia_protocol::{
-    ClientRequest, CurveSet, CutKeep, CutTool, EdgeRef, ExtrudeMode, FRAME_PROFILES, FaceRef, FaceSurfaceKind, FeatureId, FeatureNode, FrameCorner, FrameData,
+    BodyData, BodyOp, ClientRequest, CurveSet, CutKeep, CutTool, EdgeRef, ExtrudeMode, FRAME_PROFILES, FaceRef, FaceSurfaceKind, FeatureId, FeatureNode, FrameCorner, FrameData,
     FrameProfile, HoleData, HoleDepth, HoleFit, HolePlacement, HoleStyle, LoftData, LoftSection, PartId, RegionRef, RevolveAxis, SCREW_SIZES, ScrewSize,
     SheetMetalData, SheetMetalOp, SheetParams, SketchPlaneRef, SurfaceData, SurfaceOp,
 };
@@ -39,6 +39,12 @@ pub enum Kind {
     Flange,
     FlatPattern,
     Frame,
+    Shell,
+    MovePart,
+    CopyPart,
+    DeletePart,
+    LinearPattern,
+    CircularPattern,
 }
 
 /// Everything under the cursor when the user clicks.
@@ -53,6 +59,10 @@ pub struct Pick {
     pub point: Option<(FeatureId, usize)>,
     pub part: Option<PartId>,
     pub plane: Option<SketchPlaneRef>,
+    /// Of the straight edge or round face under the cursor.
+    pub axis: Option<RevolveAxis>,
+    /// A feature that adds or cuts material (clicked in the tree).
+    pub feature: Option<FeatureId>,
     /// Shift: the whole sketch of `curve`.
     pub whole: bool,
 }
@@ -67,11 +77,15 @@ pub struct Wants {
     pub point: bool,
     pub part: bool,
     pub plane: bool,
+    /// Lines, straight edges and round faces as a direction or axis.
+    pub axis: bool,
+    pub feature: bool,
 }
 
-const NOTHING: Wants = Wants { region: false, face: false, edge: false, curve: false, point: false, part: false, plane: false };
+const NOTHING: Wants = Wants { region: false, face: false, edge: false, curve: false, point: false, part: false, plane: false, axis: false, feature: false };
 const CURVES: Wants = Wants { edge: true, curve: true, ..NOTHING };
 const PARTS: Wants = Wants { part: true, ..NOTHING };
+const AXIS: Wants = Wants { edge: true, curve: true, face: true, axis: true, ..NOTHING };
 
 /// One selection box of a feature.
 struct Slot {
@@ -98,7 +112,19 @@ impl Kind {
                 _ => None,
             })
             .unwrap_or_default();
+        let body = |op: BodyOp| FeatureNode::Body(BodyData { id: 0, name: FeatureNode::new_name(features, op.label()), op });
+        let shift = |copy| BodyOp::Move { parts: Vec::new(), by_mm: [0.0; 3], axis: RevolveAxis::WorldZ, angle_deg: 0.0, copy };
         match self {
+            Kind::Shell => body(BodyOp::Shell { part_id: 0, faces: Vec::new(), thickness_mm: 2.0, outside: false }),
+            Kind::MovePart => body(shift(false)),
+            Kind::CopyPart => body(shift(true)),
+            Kind::DeletePart => body(BodyOp::Delete { parts: Vec::new() }),
+            Kind::LinearPattern => body(BodyOp::Linear {
+                parts: Vec::new(), features: Vec::new(), join: false, axis: RevolveAxis::WorldX, spacing_mm: 20.0, count: 3, axis2: None, spacing2_mm: 20.0, count2: 2,
+            }),
+            Kind::CircularPattern => {
+                body(BodyOp::Circular { parts: Vec::new(), features: Vec::new(), join: false, axis: RevolveAxis::WorldZ, angle_deg: 360.0, count: 6 })
+            }
             Kind::Hole => FeatureNode::Hole(HoleData {
                 id: 0,
                 name: FeatureNode::new_name(features, "Hole"),
@@ -193,6 +219,24 @@ fn slots(f: &FeatureNode) -> Vec<Slot> {
             SheetMetalOp::Flange { .. } => vec![slot("Edges", "Click straight edges of the plate, on the side the wall folds to.", Wants { edge: true, ..NOTHING })],
             SheetMetalOp::FlatPattern { .. } => vec![slot("Folded part", "Click the face that stays flat.", Wants { face: true, ..NOTHING })],
         },
+        FeatureNode::Body(b) => {
+            let parts = slot("Parts", "Click parts.", PARTS);
+            let features = slot("Features", "Click features in the tree: holes, cuts, ribs.", Wants { feature: true, ..NOTHING });
+            match &b.op {
+                BodyOp::Shell { .. } => vec![
+                    slot("Open faces", "Click the faces to leave open; none makes a closed hollow.", Wants { face: true, ..NOTHING }),
+                    slot("Part", "Click the part to hollow out.", PARTS),
+                ],
+                BodyOp::Move { .. } => vec![parts, slot("Turn about", "Click a sketch line, a straight edge or a round face, or choose an axis below.", AXIS)],
+                BodyOp::Delete { .. } => vec![parts],
+                BodyOp::Circular { .. } => vec![parts, features, slot("Around", "Click a sketch line, a straight edge or a round face, or choose an axis below.", AXIS)],
+                BodyOp::Linear { axis2, .. } => {
+                    let mut all = vec![parts, features, slot("Direction", "Click a sketch line, a straight edge or a round face, or choose an axis below.", AXIS)];
+                    all.extend(axis2.map(|_| slot("Second direction", "Click a sketch line, a straight edge or a round face, or choose an axis below.", AXIS)));
+                    all
+                }
+            }
+        }
         FeatureNode::Frame(_) => vec![slot("Lines", "Click sketch lines (Shift: the whole sketch) or straight edges.", CURVES)],
         _ => Vec::new(),
     }
@@ -274,6 +318,27 @@ fn same_place(a: &SketchPlaneRef, b: &SketchPlaneRef) -> bool {
     match (a, b) {
         (SketchPlaneRef::PlanarFace { source_face_id: x, .. }, SketchPlaneRef::PlanarFace { source_face_id: y, .. }) => x == y,
         _ => a == b,
+    }
+}
+
+fn pick_axis(axis: &mut RevolveAxis, p: &Pick) -> bool {
+    p.curve.map(|(sketch_id, curve_id)| RevolveAxis::SketchLine { sketch_id, curve_id }).or(p.axis).map(|a| *axis = a).is_some()
+}
+
+/// The axis that box `slot` of a move or pattern holds.
+fn axis_of(op: &mut BodyOp, slot: usize) -> Option<&mut RevolveAxis> {
+    match (op, slot) {
+        (BodyOp::Move { axis, .. }, 1) | (BodyOp::Linear { axis, .. } | BodyOp::Circular { axis, .. }, 2) => Some(axis),
+        (BodyOp::Linear { axis2, .. }, 3) => axis2.as_mut(),
+        _ => None,
+    }
+}
+
+fn axis_name(a: &RevolveAxis, ui: &ClientUiState) -> String {
+    match a {
+        RevolveAxis::SketchLine { sketch_id, curve_id } => format!("{}, line {curve_id}", sketch_name(ui, *sketch_id)),
+        RevolveAxis::Custom { .. } => "Picked edge or face".into(),
+        other => other.label(),
     }
 }
 
@@ -368,6 +433,33 @@ pub fn pick(f: &mut FeatureNode, slot: usize, p: &Pick) -> bool {
         FeatureNode::Hole(h) => pick_hole(h, p),
         FeatureNode::Loft(l) => pick_section(l, p),
         FeatureNode::Frame(fr) => pick_frame_line(&mut fr.paths, p),
+        FeatureNode::Body(b) => {
+            if let Some(axis) = axis_of(&mut b.op, slot) {
+                return pick_axis(axis, p);
+            }
+            match &mut b.op {
+                BodyOp::Shell { part_id, faces, .. } if slot == 0 => {
+                    let Some(face) = p.face else { return false };
+                    match faces.iter().position(|x| x.face_id == face.face_id) {
+                        Some(i) => drop(faces.remove(i)),
+                        None => {
+                            faces.retain(|x| x.part_id == face.part_id);
+                            faces.push(face);
+                            *part_id = face.part_id;
+                        }
+                    }
+                    true
+                }
+                BodyOp::Shell { part_id, faces, .. } => {
+                    let Some(id) = p.part else { return false };
+                    faces.retain(|f| f.part_id == id);
+                    *part_id = id;
+                    true
+                }
+                BodyOp::Linear { features, .. } | BodyOp::Circular { features, .. } if slot == 1 => p.feature.map(|id| toggle(features, id)).is_some(),
+                BodyOp::Move { parts, .. } | BodyOp::Delete { parts } | BodyOp::Linear { parts, .. } | BodyOp::Circular { parts, .. } => p.part.map(|id| toggle(parts, id)).is_some(),
+            }
+        }
         FeatureNode::Surface(s) => match &mut s.op {
             SurfaceOp::Revolve { axis, .. } if slot == 1 => p.curve.map(|(sketch_id, curve_id)| *axis = RevolveAxis::SketchLine { sketch_id, curve_id }).is_some(),
             SurfaceOp::Sweep { path, .. } if slot == 1 => pick_curves(path, p),
@@ -448,11 +540,19 @@ fn chips(f: &FeatureNode, slot: usize, ui: &ClientUiState) -> Vec<String> {
             out.extend((1..=fr.lines_mm.len()).map(|i| format!("Line {i}")));
             out
         }
+        FeatureNode::Body(b) => {
+            if let Some(a) = axis_of(&mut b.op.clone(), slot) {
+                return vec![axis_name(a, ui)];
+            }
+            match &b.op {
+                BodyOp::Shell { faces, .. } if slot == 0 => faces.iter().map(|f| format!("Face of {}", part_name(ui, f.part_id))).collect(),
+                BodyOp::Shell { part_id, .. } => one(*part_id),
+                op if slot == 1 => op.features().iter().map(|&id| sketch_name(ui, id)).collect(),
+                op => names(&op.parts()),
+            }
+        }
         FeatureNode::Surface(s) => match &s.op {
-            SurfaceOp::Revolve { axis, .. } if slot == 1 => match axis {
-                RevolveAxis::SketchLine { sketch_id, curve_id } => vec![format!("{}, line {curve_id}", sketch_name(ui, *sketch_id))],
-                other => vec![other.label()],
-            },
+            SurfaceOp::Revolve { axis, .. } if slot == 1 => vec![axis_name(axis, ui)],
             SurfaceOp::Sweep { path, .. } if slot == 1 => curve_chips(path, ui),
             SurfaceOp::Extrude { curves, .. } | SurfaceOp::Revolve { curves, .. } | SurfaceOp::Sweep { curves, .. } | SurfaceOp::Fill { curves } => curve_chips(curves, ui),
             SurfaceOp::Offset { faces, .. } => faces.iter().map(|f| format!("Face of {}", part_name(ui, f.part_id))).collect(),
@@ -494,6 +594,21 @@ fn remove(f: &mut FeatureNode, slot: usize, i: usize) {
             }
             fr.lines_mm.remove(i);
         }
+        FeatureNode::Body(b) => {
+            if let Some(axis) = axis_of(&mut b.op, slot) {
+                *axis = if slot == 3 { RevolveAxis::WorldY } else { RevolveAxis::WorldZ };
+                return;
+            }
+            match &mut b.op {
+                BodyOp::Shell { faces, .. } if slot == 0 => drop(faces.remove(i)),
+                BodyOp::Shell { part_id, faces, .. } => {
+                    faces.clear();
+                    *part_id = 0;
+                }
+                BodyOp::Linear { features, .. } | BodyOp::Circular { features, .. } if slot == 1 => drop(features.remove(i)),
+                BodyOp::Move { parts, .. } | BodyOp::Delete { parts } | BodyOp::Linear { parts, .. } | BodyOp::Circular { parts, .. } => drop(parts.remove(i)),
+            }
+        }
         FeatureNode::Surface(s) => match &mut s.op {
             SurfaceOp::Revolve { axis, .. } if slot == 1 => *axis = RevolveAxis::WorldZ,
             SurfaceOp::Sweep { path, .. } if slot == 1 => remove_curve(path, i),
@@ -534,6 +649,12 @@ fn missing(f: &FeatureNode) -> Option<&'static str> {
             SurfaceOp::Thicken { part_id, .. } => (*part_id == 0, "Pick a surface."),
             SurfaceOp::Sew { parts, .. } => (parts.len() < 2, "Pick two or more surfaces."),
         },
+        FeatureNode::Body(b) => match &b.op {
+            BodyOp::Shell { part_id, .. } => (*part_id == 0, "Pick a face or a part."),
+            BodyOp::Move { by_mm, angle_deg, parts, .. } if !parts.is_empty() => (*by_mm == [0.0; 3] && *angle_deg == 0.0, "Enter a distance or an angle."),
+            BodyOp::Move { .. } | BodyOp::Delete { .. } => (b.op.parts().is_empty(), "Pick parts."),
+            BodyOp::Linear { .. } | BodyOp::Circular { .. } => (b.op.parts().is_empty() && b.op.features().is_empty(), "Pick parts or features."),
+        },
         FeatureNode::SheetMetal(s) => match &s.op {
             SheetMetalOp::Base { sketch_id, .. } | SheetMetalOp::Contour { sketch_id, .. } => (*sketch_id == 0, "Pick a sketch."),
             SheetMetalOp::Flange { edges, .. } => (edges.is_empty(), "Pick edges."),
@@ -573,6 +694,7 @@ impl ModellingDialog {
                 }
             }
             FeatureNode::Frame(f) => f.paths.iter().for_each(|p| add(&p.edges)),
+            FeatureNode::Body(BodyData { op: BodyOp::Shell { faces: f, .. }, .. }) => faces.extend(f.iter().map(|f| (f.part_id, f.face_id))),
             FeatureNode::Surface(s) => match &s.op {
                 SurfaceOp::Extrude { curves, .. } | SurfaceOp::Revolve { curves, .. } | SurfaceOp::Fill { curves } => add(&curves.edges),
                 SurfaceOp::Sweep { curves, path } => {
@@ -613,10 +735,11 @@ impl ModellingDialog {
     pub fn click_in_tree(&mut self, node: &FeatureNode, rpc: &RpcClientHandle) -> bool {
         let wants = self.wants();
         let pick = match node {
+            f if wants.feature && f.id() != self.feature.id() && f.mode().is_some() => Pick { feature: Some(f.id()), ..Default::default() },
             FeatureNode::Plane(p) if wants.plane => Pick { plane: Some(SketchPlaneRef::CustomPlane { plane_id: p.id, frame: p.frame }), ..Default::default() },
             FeatureNode::Sketch(s) if wants.region || wants.curve => {
                 // An axis is one line; a plate is made of shapes, all others take the whole sketch.
-                let axis = matches!(self.feature, FeatureNode::Surface(SurfaceData { op: SurfaceOp::Revolve { .. }, .. })) && self.slot == 1;
+                let axis = wants.axis || matches!(self.feature, FeatureNode::Surface(SurfaceData { op: SurfaceOp::Revolve { .. }, .. })) && self.slot == 1;
                 let region = matches!(self.feature, FeatureNode::SheetMetal(SheetMetalData { op: SheetMetalOp::Base { .. }, .. }));
                 if (axis && s.curves.len() != 1) || (region && s.regions.is_empty()) {
                     return false;
@@ -918,12 +1041,56 @@ fn draw_frame(ui: &mut egui::Ui, f: &mut FrameData) -> bool {
     live | choice(ui, &mut f.corner, &[(FrameCorner::Miter, "Mitred"), (FrameCorner::Butt, "One runs through"), (FrameCorner::None, "Not trimmed")])
 }
 
+fn how_many(ui: &mut egui::Ui, label: &str, n: &mut u32) -> bool {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        ui.add(DragValue::new(n).speed(0.05).range(2..=inventia_protocol::MAX_PATTERN)).changed()
+    })
+    .inner
+}
+
+const XYZ: [(RevolveAxis, &str); 3] = [(RevolveAxis::WorldX, "X"), (RevolveAxis::WorldY, "Y"), (RevolveAxis::WorldZ, "Z")];
+
+fn draw_body(ui: &mut egui::Ui, op: &mut BodyOp) -> bool {
+    match op {
+        BodyOp::Shell { thickness_mm, outside, .. } => num(ui, "Wall thickness:", thickness_mm, LEN, MM) | ui.checkbox(outside, "Wall on the outside").changed(),
+        BodyOp::Move { by_mm, axis, angle_deg, copy, .. } => {
+            let mut live = by_mm.iter_mut().zip(["Along X:", "Along Y:", "Along Z:"]).fold(false, |l, (v, label)| num(ui, label, v, ANY, MM) || l);
+            live |= num(ui, "Turn by:", angle_deg, -360.0..=360.0, DEG);
+            ui.label("Turn about:");
+            live | choice(ui, axis, &XYZ) | ui.checkbox(copy, "Keep the original (copy)").changed()
+        }
+        BodyOp::Delete { .. } => {
+            ui.weak("The parts are gone from here on; delete this feature to have them back.");
+            false
+        }
+        BodyOp::Linear { parts, join, axis, spacing_mm, count, axis2, spacing2_mm, count2, .. } => {
+            let mut live = choice(ui, axis, &XYZ) | how_many(ui, "Number, with the original:", count) | num(ui, "Spacing:", spacing_mm, ANY, MM);
+            let mut grid = axis2.is_some();
+            if ui.checkbox(&mut grid, "Second direction").changed() {
+                *axis2 = grid.then_some(if *axis == RevolveAxis::WorldY { RevolveAxis::WorldX } else { RevolveAxis::WorldY });
+                *count2 = (*count2).max(2);
+                live = true;
+            }
+            if let Some(a) = axis2 {
+                ui.push_id("second", |ui| live |= choice(ui, a, &XYZ) | how_many(ui, "Number:", count2) | num(ui, "Spacing:", spacing2_mm, ANY, MM));
+            }
+            live | (!parts.is_empty() && ui.checkbox(join, "Join the copies with the original").changed())
+        }
+        BodyOp::Circular { parts, join, axis, angle_deg, count, .. } => {
+            let live = choice(ui, axis, &XYZ) | how_many(ui, "Number, with the original:", count) | num(ui, "Angle (360 = all around):", angle_deg, -360.0..=360.0, DEG);
+            live | (!parts.is_empty() && ui.checkbox(join, "Join the copies with the original").changed())
+        }
+    }
+}
+
 fn window_title(f: &FeatureNode) -> &'static str {
     match f {
         FeatureNode::Hole(_) => "Hole",
         FeatureNode::Loft(_) => "Loft",
         FeatureNode::Surface(s) => s.op.label(),
         FeatureNode::SheetMetal(s) => s.op.label(),
+        FeatureNode::Body(b) => b.op.label(),
         _ => "Frame",
     }
 }
@@ -964,6 +1131,7 @@ pub fn draw(ctx: &egui::Context, ui_state: &mut ClientUiState, rpc: &RpcClientHa
                 FeatureNode::Surface(s) => draw_surface(ui, &mut s.op),
                 FeatureNode::SheetMetal(s) => draw_sheet(ui, &mut s.op),
                 FeatureNode::Frame(f) => draw_frame(ui, f),
+                FeatureNode::Body(b) => draw_body(ui, &mut b.op),
                 _ => false,
             };
             let mut has_scope = false;
@@ -1195,6 +1363,7 @@ mod tests {
         for kind in [
             Kind::Hole, Kind::Loft, Kind::SurfaceExtrude, Kind::SurfaceRevolve, Kind::SurfaceSweep, Kind::Fill, Kind::Offset, Kind::Split, Kind::Thicken, Kind::Sew,
             Kind::SheetBase, Kind::Contour, Kind::Flange, Kind::FlatPattern, Kind::Frame,
+            Kind::Shell, Kind::MovePart, Kind::CopyPart, Kind::DeletePart, Kind::LinearPattern, Kind::CircularPattern,
         ] {
             let (mut ui, _, rpc) = studio();
             ui.open_modelling_dialog(kind, &rpc);
@@ -1231,6 +1400,41 @@ mod tests {
         assert!(matches!(&d.feature, FeatureNode::Surface(SurfaceData { op: SurfaceOp::Cut { tool: CutTool::Plane(SketchPlaneRef::Datum(DatumPlane::Right)), .. }, .. })));
         let plane = FeatureNode::Plane(inventia_protocol::PlaneData::new_offset(20, "P".into(), SketchPlaneRef::Datum(DatumPlane::Top), 5.0));
         assert!(pick(Kind::Split, 1, &plane).0);
+    }
+
+    #[test]
+    fn a_shell_takes_faces_or_a_whole_part() {
+        let (mut ui, mut cam, rpc) = studio();
+        ui.open_modelling_dialog(Kind::Shell, &rpc);
+        click(&mut ui, &mut cam, &rpc, [5.0, 5.0, 0.0]);
+        let shell = |ui: &ClientUiState| match feature(ui) {
+            FeatureNode::Body(BodyData { op: BodyOp::Shell { part_id, faces, .. }, .. }) => (*part_id, faces.len()),
+            f => panic!("{f:?}"),
+        };
+        assert_eq!(shell(&ui), (1, 1));
+        assert_eq!(ui.modelling_dialog.as_ref().unwrap().picked().0, vec![(1, 7)], "lit up in the view");
+        click(&mut ui, &mut cam, &rpc, [5.0, 5.0, 0.0]);
+        assert_eq!(shell(&ui), (1, 0), "closed all around");
+        assert!(matches!(create(&mut ui, &rpc, "Create"), FeatureNode::Body(_)));
+    }
+
+    /// Parts come from the view, features from the tree, the direction from an edge.
+    #[test]
+    fn a_pattern_takes_parts_features_and_a_direction() {
+        let (mut ui, mut cam, rpc) = studio();
+        ui.open_modelling_dialog(Kind::LinearPattern, &rpc);
+        click(&mut ui, &mut cam, &rpc, [5.0, 5.0, 0.0]);
+        let hole = Kind::Hole.new_feature(&[]);
+        let sketch = ui.snapshot.features[0].clone();
+        let d = ui.modelling_dialog.as_mut().unwrap();
+        d.slot = 1;
+        let mut hole = hole;
+        hole.set_id(9);
+        assert!(d.click_in_tree(&hole, &rpc) && !d.click_in_tree(&sketch, &rpc));
+        d.slot = 2;
+        click(&mut ui, &mut cam, &rpc, [5.0, 0.0, 0.0]);
+        let FeatureNode::Body(BodyData { op: BodyOp::Linear { parts, features, axis: RevolveAxis::Custom { dir, .. }, .. }, .. }) = feature(&ui) else { panic!("{:?}", feature(&ui)) };
+        assert_eq!((parts.as_slice(), features.as_slice(), dir.map(f64::abs)), ([1].as_slice(), [9].as_slice(), [1.0, 0.0, 0.0]));
     }
 
     #[test]

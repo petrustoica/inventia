@@ -109,6 +109,8 @@ unsafe extern "C" {
     fn occt_curves_fill(curves: Handle, feature_id: u64, err: Err) -> Out;
     fn occt_loft(sections: *const Handle, n: usize, solid: c_int, ruled: c_int, feature_id: u64, err: Err) -> Out;
     fn occt_offset_faces(shape: Handle, ids: *const u32, n: usize, distance_mm: f64, feature_id: u64, err: Err) -> Out;
+    fn occt_shell(solid: Handle, ids: *const u32, n: usize, thickness_mm: f64, outside: c_int, feature_id: u64, err: Err) -> Out;
+    fn occt_place_copy(shape: Handle, translation: *const f64, rotation_rad: *const f64, mark: u64, err: Err) -> Out;
     fn occt_thicken(surface: Handle, thickness_mm: f64, symmetric: c_int, feature_id: u64, err: Err) -> Out;
     fn occt_split(target: Handle, tool: Handle, keep: c_int, feature_id: u64, err: Err) -> Out;
     fn occt_plane_face(origin: *const f64, u: *const f64, normal: *const f64, half_size_mm: f64, feature_id: u64, err: Err) -> Out;
@@ -268,6 +270,21 @@ impl OcctShape {
     pub fn offset_faces(&self, local_ids: &[u32], distance_mm: f64, feature_id: u64) -> Result<Self, KernelError> {
         memo::shape(Key::new(Op::OffsetFaces).shape(self).list(local_ids.iter().map(|&i| u64::from(i))).num(distance_mm).int(feature_id), || {
             made(|e| unsafe { occt_offset_faces(self.raw(), local_ids.as_ptr(), local_ids.len(), distance_mm, feature_id, e) })
+        })
+    }
+
+    /// Hollowed out; the faces `open` stay open.
+    pub fn shell(&self, open: &[u32], thickness_mm: f64, outside: bool, feature_id: u64) -> Result<Self, KernelError> {
+        memo::shape(Key::new(Op::Shell).shape(self).list(open.iter().map(|&i| u64::from(i))).num(thickness_mm).int(outside.into()).int(feature_id), || {
+            made(|e| unsafe { occt_shell(self.raw(), open.as_ptr(), open.len(), thickness_mm, outside.into(), feature_id, e) })
+        })
+    }
+
+    /// Like `transform`, for a body that exists beside this one: its faces have names of their
+    /// own, different for every `mark`.
+    pub fn copied(&self, translation: DVec3, rotation_rad: DVec3, mark: u64) -> Result<Self, KernelError> {
+        memo::shape(Key::new(Op::Copy).shape(self).vec(translation).vec(rotation_rad).int(mark), || {
+            made(|e| unsafe { occt_place_copy(self.raw(), translation.to_array().as_ptr(), rotation_rad.to_array().as_ptr(), mark, e) })
         })
     }
 

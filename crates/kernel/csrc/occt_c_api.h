@@ -419,6 +419,10 @@ OcctShapeHandle* occt_curves_sweep(const OcctShapeHandle* curves, const OcctShap
 OcctShapeHandle* occt_curves_fill(const OcctShapeHandle* curves, uint64_t feature_id, char** out_error);
 OcctShapeHandle* occt_loft(const OcctShapeHandle* const* sections, size_t n, int solid, int ruled, uint64_t feature_id, char** out_error);
 OcctShapeHandle* occt_offset_faces(const OcctShapeHandle* shape, const uint32_t* local_ids, size_t n, double distance_mm, uint64_t feature_id, char** out_error);
+/// Hollows a solid out; the faces `local_ids` stay open (none = a closed hollow).
+OcctShapeHandle* occt_shell(const OcctShapeHandle* solid, const uint32_t* local_ids, size_t n, double thickness_mm, int outside, uint64_t feature_id, char** out_error);
+/// The shape moved like occt_transform_solid does, with names of its own (`mark` tells copies apart).
+OcctShapeHandle* occt_place_copy(const OcctShapeHandle* shape, const double translation[3], const double rotation_rad[3], uint64_t mark, char** out_error);
 OcctShapeHandle* occt_thicken(const OcctShapeHandle* surface, double thickness_mm, int symmetric, uint64_t feature_id, char** out_error);
 /// `keep`: 0 = both sides, 1 = the side the tool's normal points to, 2 = the other.
 OcctShapeHandle* occt_split(const OcctShapeHandle* target, const OcctShapeHandle* tool, int keep, uint64_t feature_id, char** out_error);

@@ -8,6 +8,7 @@
 #include <BRepClass3d_SolidClassifier.hxx>
 #include <BRepClass_FaceClassifier.hxx>
 #include <Bnd_Box.hxx>
+#include <BRepAlgoAPI_Cut.hxx>
 #include <BRepAlgoAPI_Splitter.hxx>
 #include <BRepBndLib.hxx>
 #include <BRepBuilderAPI_Copy.hxx>
@@ -205,6 +206,12 @@ bool holds_wall(const TopoDS_Shape& solid, const TopoDS_Shape& skin, double d) {
         }
     }
     return hits > 0 && misses == 0;
+}
+
+double solid_volume(const TopoDS_Shape& s) {
+    GProp_GProps g;
+    BRepGProp::VolumeProperties(s, g);
+    return g.Mass();
 }
 
 TopoDS_Shape shell_of(const std::vector<TopoDS_Shape>& faces) {
@@ -562,6 +569,89 @@ extern "C" OcctShapeHandle* occt_thicken(const OcctShapeHandle* surface, double 
             res = mk.Shape();
             carry(mk);
         }
+        fix_volume_orientation(res);
+        return naming::make_handle(res, std::move(names));
+    });
+}
+
+extern "C" OcctShapeHandle* occt_shell(const OcctShapeHandle* solid, const uint32_t* local_ids, size_t n, double thickness_mm, int outside, uint64_t feature_id, char** out_error) {
+    return guarded("The shell", out_error, [&]() -> OcctShapeHandle* {
+        const SubName feat = naming::feature_name(feature_id);
+        const naming::SubIds ids = naming::compute_ids(solid);
+        const NameMap in = naming::names_of(solid);
+        TopTools_ListOfShape open;
+        std::vector<TopoDS_Shape> kept;
+        for (size_t i = 0; i < n; ++i) {
+            const int f = ids.face_index_of_id(local_ids[i]);
+            if (f != 0) open.Append(ids.faces(f));
+        }
+        if (n > 0 && open.IsEmpty()) return fail(out_error, "The open faces do not exist any more; edit the feature and pick them again");
+        for (int i = 1; i <= ids.faces.Extent(); ++i) if (!open.Contains(ids.faces(i))) kept.push_back(ids.faces(i));
+        if (kept.empty()) return fail(out_error, "At least one face has to stay closed");
+        const TopoDS_Shape skin = shell_of(kept);
+        const double d = outside ? thickness_mm : -thickness_mm;
+        const double before = std::fabs(solid_volume(solid->shape));
+        // The offset tools report success for broken solids and missing walls too.
+        auto good = [&](const TopoDS_Shape& s) {
+            if (s.IsNull() || !TopExp_Explorer(s, TopAbs_SOLID).More() || !BRepCheck_Analyzer(s).IsValid()) return false;
+            const double v = std::fabs(solid_volume(s));
+            return v > 1e-9 && (outside || v < before * (1.0 - 1e-6)) && holds_wall(s, skin, d);
+        };
+        TopoDS_Shape res;
+        NameMap names;
+        for (const GeomAbs_JoinType join : {GeomAbs_Intersection, GeomAbs_Arc}) {
+            try {
+                names.clear();
+                std::vector<std::pair<TopoDS_Shape, SubName>> from;
+                for (const auto& kv : in) from.push_back({kv.first, naming::derive(feat, naming::ROLE_OFFSET, kv.second.key)});
+                if (open.IsEmpty()) {
+                    BRepOffsetAPI_MakeOffsetShape mk;
+                    mk.PerformByJoin(solid->shape, d, 1e-3, BRepOffset_Skin, false, false, join);
+                    if (!mk.IsDone()) continue;
+                    TopoDS_Shape other = mk.Shape();
+                    if (!TopExp_Explorer(other, TopAbs_SOLID).More()) {
+                        TopExp_Explorer sh(other, TopAbs_SHELL);
+                        if (!sh.More()) continue;
+                        other = BRepBuilderAPI_MakeSolid(TopoDS::Shell(sh.Current())).Solid();
+                    }
+                    fix_volume_orientation(other);
+                    NameMap both = in;
+                    naming::name_generated(both, mk, from, other);
+                    BRepAlgoAPI_Cut cut(outside ? other : solid->shape, outside ? solid->shape : other);
+                    if (!cut.IsDone()) continue;
+                    res = cut.Shape();
+                    names = naming::propagate(both, cut, res);
+                } else {
+                    BRepOffsetAPI_MakeThickSolid mk;
+                    mk.MakeThickSolidByJoin(solid->shape, open, d, 1e-3, BRepOffset_Skin, false, false, join);
+                    if (!mk.IsDone()) continue;
+                    res = mk.Shape();
+                    naming::ShapeIndex rf;
+                    TopExp::MapShapes(res, TopAbs_FACE, rf);
+                    for (const auto& kv : in) if (rf.Contains(kv.first)) put_name(names, kv.first, kv.second);
+                    naming::name_generated(names, mk, from, res);
+                }
+                if (good(res)) {
+                    naming::name_rest(names, res, feat);
+                    fix_volume_orientation(res);
+                    return naming::make_handle(res, std::move(names));
+                }
+            } catch (...) {}
+        }
+        return fail(out_error, "The part cannot be hollowed out with a wall this thick; use a thinner one, or make the shell before small fillets and details");
+    });
+}
+
+extern "C" OcctShapeHandle* occt_place_copy(const OcctShapeHandle* shape, const double t[3], const double r[3], uint64_t mark, char** out_error) {
+    return guarded("The copy", out_error, [&]() -> OcctShapeHandle* {
+        gp_Trsf x, y, z, trsf;
+        x.SetRotation(gp_Ax1(gp_Pnt(0, 0, 0), gp_Dir(1, 0, 0)), r[0]);
+        y.SetRotation(gp_Ax1(gp_Pnt(0, 0, 0), gp_Dir(0, 1, 0)), r[1]);
+        z.SetRotation(gp_Ax1(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1)), r[2]);
+        trsf.SetTranslation(gp_Vec(t[0], t[1], t[2]));
+        BRepBuilderAPI_Transform xform(shape->shape, trsf * z * y * x, true);
+        TopoDS_Shape res = xform.Shape();
+        NameMap names = naming::remap_transform(naming::names_of(shape), xform, naming::mix(naming::ROLE_COPY, mark));
         fix_volume_orientation(res);
         return naming::make_handle(res, std::move(names));
     });

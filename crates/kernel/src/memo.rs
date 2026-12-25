@@ -121,6 +121,8 @@ pub(crate) enum Op {
     Sew,
     ExplodeBodies,
     Unfold,
+    Shell,
+    Copy,
 }
 
 #[derive(Clone)]

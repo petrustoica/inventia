@@ -1024,3 +1024,29 @@ fn a_part_gets_a_material_of_its_own() {
     drop(mcp);
     node.shutdown();
 }
+
+/// Hollow, repeat, copy and delete, in the agent's short form.
+#[test]
+fn whole_parts_are_shelled_repeated_and_deleted() {
+    let (node, mut mcp, _dir) = session("bodies");
+    let sk = ok(&mut mcp, "add_sketch", json!({ "plane": "Top", "shapes": [{ "rect": { "x": 0, "y": 0, "width": 100, "height": 60 } }] }));
+    ok(&mut mcp, "upsert_feature", json!({ "feature": { "Extrude": { "sketch_id": sk["feature_id"], "depth_mm": 20 } } }));
+    let volume = |mcp: &mut Mcp| -> Vec<f64> {
+        ok(mcp, "get_snapshot", json!({}))["parts"].as_array().unwrap().iter().map(|p| p["volume_mm3"].as_f64().unwrap()).collect()
+    };
+    let feature = |mcp: &mut Mcp, f: Value| ok(mcp, "upsert_feature", json!({ "feature": f }));
+    let hole = feature(&mut mcp, json!({ "Hole": { "plane": "Top", "at_mm": [[10, 10, 0]], "diameter_mm": 4, "flip": true } }));
+    feature(&mut mcp, json!({ "Body": { "op": "Linear", "features": [hole["feature_id"]], "axis": "X", "spacing_mm": 20, "count": 5, "axis2": "Y", "spacing2_mm": 40, "count2": 2 } }));
+    let drilled = 100.0 * 60.0 * 20.0 - 10.0 * std::f64::consts::PI * 4.0 * 20.0;
+    assert!((volume(&mut mcp)[0] - drilled).abs() < 0.1, "{:?} is not {drilled}", volume(&mut mcp));
+    feature(&mut mcp, json!({ "Body": { "op": "Move", "parts": [1], "by_mm": [0, 0, 50], "copy": true } }));
+    feature(&mut mcp, json!({ "Body": { "op": "Shell", "part_id": 1, "thickness_mm": 1 } }));
+    let v = volume(&mut mcp);
+    assert!(v.len() == 2 && v[0] < 0.3 * v[1] && (v[1] - drilled).abs() < 0.1, "{v:?}");
+    feature(&mut mcp, json!({ "Body": { "op": "Delete", "parts": [1] } }));
+    assert_eq!(volume(&mut mcp).len(), 1);
+    let bad = mcp.tool("upsert_feature", json!({ "feature": { "Body": { "op": "Shell", "part_id": 2, "wall_mm": 1 } } }));
+    assert!(is_error(&bad) && text(&bad).contains("thickness_mm"), "{bad}");
+    drop(mcp);
+    node.shutdown();
+}

@@ -782,6 +782,7 @@ pub enum FeatureNode {
     Surface(SurfaceData),
     SheetMetal(SheetMetalData),
     Frame(FrameData),
+    Body(BodyData),
 }
 
 impl FeatureNode {
@@ -829,6 +830,7 @@ impl FeatureNode {
                 SheetMetalOp::Flange { .. } | SheetMetalOp::FlatPattern { .. } => {}
             },
             Self::Frame(f) => out.extend(f.paths.iter().map(|p| p.sketch_id)),
+            Self::Body(b) => out.extend(b.op.axes().iter().filter_map(|a| if let RevolveAxis::SketchLine { sketch_id, .. } = a { Some(*sketch_id) } else { None })),
             Self::Plane(_) | Self::Sketch(_) | Self::Fillet(_) | Self::Chamfer(_) | Self::Mirror(_) | Self::Boolean(_) | Self::ImportStep(_)
             | Self::Derived(_) | Self::CustomScript(_) | Self::AssemblySketch(_) => {}
         }
@@ -836,6 +838,11 @@ impl FeatureNode {
         out.sort_unstable();
         out.dedup();
         out
+    }
+
+    /// Earlier features it repeats.
+    pub fn used_features(&self) -> &[FeatureId] {
+        if let Self::Body(b) = self { b.op.features() } else { &[] }
     }
 
     /// Parts a feature works on that adds nothing of its own without them.
@@ -857,6 +864,7 @@ impl FeatureNode {
                 SheetMetalOp::FlatPattern { part_id, .. } => vec![*part_id],
                 _ => Vec::new(),
             },
+            Self::Body(b) if b.op.features().is_empty() => b.op.parts(),
             _ => Vec::new(),
         }
     }
@@ -894,6 +902,7 @@ impl FeatureNode {
     pub fn changes_part_count(&self) -> bool {
         self.mode() == Some(ExtrudeMode::New)
             || matches!(self, Self::Mirror(_) | Self::Boolean(_) | Self::Loft(LoftData { surface: true, .. }) | Self::Surface(_) | Self::Frame(_))
+            || matches!(self, Self::Body(b) if !matches!(b.op, BodyOp::Shell { .. }))
             || matches!(self, Self::SheetMetal(s) if !matches!(s.op, SheetMetalOp::Flange { .. }))
     }
 
@@ -917,6 +926,7 @@ impl FeatureNode {
             Self::Surface(f) => f.id,
             Self::SheetMetal(f) => f.id,
             Self::Frame(f) => f.id,
+            Self::Body(f) => f.id,
         }
     }
 
@@ -940,6 +950,7 @@ impl FeatureNode {
             Self::Surface(f) => f.id = id,
             Self::SheetMetal(f) => f.id = id,
             Self::Frame(f) => f.id = id,
+            Self::Body(f) => f.id = id,
         }
     }
 
@@ -970,6 +981,7 @@ impl FeatureNode {
             Self::Surface(f) => &f.name,
             Self::SheetMetal(f) => &f.name,
             Self::Frame(f) => &f.name,
+            Self::Body(f) => &f.name,
         }
     }
 
@@ -993,6 +1005,7 @@ impl FeatureNode {
             Self::Surface(f) => &mut f.name,
             Self::SheetMetal(f) => &mut f.name,
             Self::Frame(f) => &mut f.name,
+            Self::Body(f) => &mut f.name,
         }
     }
 }

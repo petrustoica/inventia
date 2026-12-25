@@ -1,8 +1,8 @@
-//! Short forms of the Hole, Loft, Surface, SheetMetal and Frame features: flat fields, references
+//! Short forms of the Hole, Loft, Surface, SheetMetal, Frame and Body features: flat fields, references
 //! as strings, screws and profiles by name.
 
 use inventia_math::DVec3;
-use inventia_protocol::{BRepSceneMesh, DocumentSnapshot, FRAME_PROFILES, HoleFit, HoleStyle, PartBody, SCREW_SIZES, ScrewSize, SheetParams, cut_list};
+use inventia_protocol::{BRepSceneMesh, DocumentSnapshot, FaceSurfaceKind, FRAME_PROFILES, HoleFit, HoleStyle, PartBody, SCREW_SIZES, ScrewSize, SheetParams, cut_list};
 use serde_json::{Map, Value, json};
 
 use super::{GeomRef, geometry, parse_ref, plane_arg, to_json};
@@ -12,7 +12,9 @@ pub const HELP: &str = r##"
 {"Loft": {"sections": [5, "1/3", {"sketch_id": 6, "region": 1}]}}: two or more sketches, flat faces or, as the first or last one, a tip {"sketch_id": 7, "point": 0}. ruled: true = straight between sections; surface: true = a skin instead of a solid; mode as for Extrude.
 {"Surface": {"op": "Extrude", "curves": 5, "depth_mm": 20}}: parts without thickness. curves and path: a sketch id, {"sketch_id": 5, "curve_ids": [1, 2]} or edges ["1/4/0"]; open outlines are fine. Other ops: Revolve (curves, axis, angle_deg), Sweep (curves, path), Fill (curves: a closed border), Offset (faces ["1/3"], distance_mm, 0 = copy in place), Cut (targets [1], tool: a plane or {"part_id": 2}, keep Both, Front or Back; also splits solids), Thicken (part_id, thickness_mm, symmetric, mode) makes a solid, Sew (parts [1, 2], tolerance_mm): a closed skin becomes a solid.
 {"SheetMetal": {"op": "Base", "sketch_id": 5, "thickness_mm": 2, "radius_mm": 2}} = plate; Contour (sketch_id of an open chain of lines, width_mm, thickness_mm, radius_mm) = folded strip with the corners as bends; Flange (edges, length_mm = outside height, angle_deg 90, inside: true keeps the plate's outside size, gap_start_mm, gap_end_mm, flip) folds walls up from edges, towards the face the edge is on: take the edges of the upper face to fold up; FlatPattern (part_id) adds the unfolded part beside it: export its top face as .dxf, bends are on BEND layers. Make holes and cuts before or after folding, the flat pattern has them all.
-{"Frame": {"paths": [5], "profile": "Square tube 40x40x3", "corner": "Miter"}}: one part per straight sketch line or edge; or lines_mm [[[x, y, z], [x, y, z]], ...] without a sketch. corner Miter, Butt or None; members that end on another one stop against it. rotation_deg turns the profile. get_snapshot then has the cut_list."##;
+{"Frame": {"paths": [5], "profile": "Square tube 40x40x3", "corner": "Miter"}}: one part per straight sketch line or edge; or lines_mm [[[x, y, z], [x, y, z]], ...] without a sketch. corner Miter, Butt or None; members that end on another one stop against it. rotation_deg turns the profile. get_snapshot then has the cut_list.
+{"Body": {"op": "Shell", "faces": ["1/3"], "thickness_mm": 2}}: hollows a part out, the faces stay open (or part_id alone = closed); outside: true = wall outwards. Move (parts [1], by_mm [x, y, z], axis and angle_deg, copy: true keeps the original: about the axis first, then by_mm). Delete (parts). Linear (parts or features to repeat, axis "X", spacing_mm, count with the original, optional axis2, spacing2_mm, count2 for a grid) and Circular (parts or features, axis, count, angle_deg 360 = all around): features are ids of holes, cuts and ribs, better than drawing each one; join: true makes copied parts one with the original. axis: X, Y, Z, {"SketchLine": {"sketch_id": 5, "curve_id": 1}}, a straight edge "1/4/0", a round face "1/3" or {"Custom": {"origin_mm": [0, 0, 0], "dir": [0, 0, 1]}}. Copies keep material and colour."##;
+const BODY_OPS: [&str; 5] = ["Shell", "Move", "Delete", "Linear", "Circular"];
 
 const SURFACE_OPS: [&str; 8] = ["Extrude", "Revolve", "Sweep", "Fill", "Offset", "Cut", "Thicken", "Sew"];
 const SHEET_OPS: [&str; 4] = ["Base", "Contour", "Flange", "FlatPattern"];
@@ -36,8 +38,12 @@ pub fn defaults(kind: &str, given: &Map<String, Value>) -> Option<Result<Value, 
         "Hole" => Ok(json!({ "diameter_mm": 0.0, "target_parts": [] })),
         "Loft" => Ok(json!({ "sections": [], "mode": "New", "target_parts": [] })),
         "Frame" => Ok(json!({ "corner": "Miter" })),
-        "Surface" | "SheetMetal" => {
-            let ops: &[&str] = if kind == "Surface" { &SURFACE_OPS } else { &SHEET_OPS };
+        "Surface" | "SheetMetal" | "Body" => {
+            let ops: &[&str] = match kind {
+                "Surface" => &SURFACE_OPS,
+                "Body" => &BODY_OPS,
+                _ => &SHEET_OPS,
+            };
             let op = given.get("op").and_then(Value::as_str).unwrap_or_default();
             let fields = match op {
                 "Revolve" => json!({ "angle_deg": 360.0 }),
@@ -45,6 +51,8 @@ pub fn defaults(kind: &str, given: &Map<String, Value>) -> Option<Result<Value, 
                 "Thicken" => json!({ "mode": "New" }),
                 "Sew" => json!({ "tolerance_mm": 0.01 }),
                 "Flange" => json!({ "angle_deg": 90.0 }),
+                "Move" => json!({ "axis": "WorldZ" }),
+                "Circular" => json!({ "angle_deg": 360.0 }),
                 "Base" | "Contour" => json!({ "params": SheetParams::default() }),
                 _ => json!({}),
             };
@@ -77,6 +85,36 @@ fn edge(snap: &DocumentSnapshot, v: &Value) -> Result<Value, String> {
         Some(_) => Err(format!("{v} is a face, not an edge \"part/edge/n\"")),
         None => Ok(v.clone()),
     }
+}
+
+/// "X", an edge or face reference, or a `RevolveAxis`.
+fn axis(snap: &DocumentSnapshot, v: &Value) -> Result<Value, String> {
+    let Some(s) = v.as_str() else { return Ok(v.clone()) };
+    if matches!(s, "X" | "Y" | "Z") {
+        return Ok(json!(format!("World{s}")));
+    }
+    if !s.contains('/') {
+        return Ok(v.clone());
+    }
+    let part = |id| snap.parts.iter().find(|p| p.part_id == id).ok_or_else(|| format!("there is no part {id}"));
+    let (o, d) = match parse_ref(s)? {
+        GeomRef::Edge { part: p, edge, .. } => {
+            let e = part(p)?.mesh.edges.iter().find(|e| e.edge_id == edge).ok_or_else(|| format!("there is no edge {s:?}"))?;
+            let at = |p: &[f32; 3]| DVec3::from_array(p.map(f64::from));
+            let (a, b) = e.points_mm.first().map(at).zip(e.points_mm.last().map(at)).ok_or("the edge has no points")?;
+            if e.points_mm.iter().any(|p| (at(p) - a).cross((b - a).normalize_or_zero()).length() > 1e-3) {
+                return Err(format!("{s:?} is not a straight edge"));
+            }
+            (a, b - a)
+        }
+        GeomRef::Face { part: p, face } => match part(p)?.mesh.faces.iter().find(|f| f.face_id == face).map(|f| f.kind) {
+            Some(FaceSurfaceKind::Cylinder { axis_origin, axis_dir, .. }) => (axis_origin, axis_dir),
+            Some(FaceSurfaceKind::Plane { origin, normal }) => (origin, normal),
+            _ => return Err(format!("{s:?} is neither a round nor a flat face")),
+        },
+    };
+    let d = d.try_normalize().ok_or("the edge has no direction")?;
+    Ok(json!({ "Custom": { "origin_mm": o.to_array(), "dir": d.to_array() } }))
 }
 
 type Each<'a> = &'a dyn Fn(&DocumentSnapshot, &Value) -> Result<Value, String>;
@@ -227,7 +265,7 @@ pub fn complete(snap: &DocumentSnapshot, kind: &str, given: &Map<String, Value>,
                 full.insert("profile".into(), json!(FRAME_PROFILES[4]));
             }
         }
-        "Surface" | "SheetMetal" => {
+        "Surface" | "SheetMetal" | "Body" => {
             let Some(op) = full.get_mut("op").and_then(Value::as_object_mut) else { return Ok(done) };
             let Some(now) = op.keys().next().cloned() else { return Ok(done) };
             if let Some(o) = given.get("op").filter(|o| o.as_str() != Some(&now)) {
@@ -242,6 +280,7 @@ pub fn complete(snap: &DocumentSnapshot, kind: &str, given: &Map<String, Value>,
                     "edges" => each(snap, v, &edge)?,
                     "faces" => each(snap, v, &face)?,
                     "face" => face(snap, v)?,
+                    "axis" | "axis2" => axis(snap, v)?,
                     "tool" => match v.get("part_id") {
                         Some(p) => json!({ "Part": p }),
                         None => json!({ "Plane": plane_arg(snap, v)? }),
@@ -257,6 +296,15 @@ pub fn complete(snap: &DocumentSnapshot, kind: &str, given: &Map<String, Value>,
                     _ => v.clone(),
                 };
                 fields.insert(k.clone(), value);
+            }
+            // The part is the one the open faces are on.
+            if now == "Shell" && !given.contains_key("part_id")
+                && let Some(p) = fields.get("faces").and_then(|f| f[0].get("part_id")).cloned()
+            {
+                fields.insert("part_id".into(), p);
+            }
+            if now == "Linear" && given.contains_key("axis2") && !fields.contains_key("count2") {
+                return Err("axis2 needs spacing2_mm and count2".into());
             }
             if now == "Revolve" && !fields.contains_key("axis") {
                 fields.insert("axis".into(), json!("WorldZ"));

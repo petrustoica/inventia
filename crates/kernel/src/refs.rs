@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use inventia_math::{DVec2, DVec3, PlaneFrame3, SketchCurve};
-use inventia_protocol::{
+use inventia_protocol::{BodyOp, 
     CurveSet, CutTool, EdgeRef, FaceRef, FeatureId, FeatureNode, HolePlacement, LoftSection, PartId, RegionPin, RegionRef, SheetMetalOp,
     SketchData, SketchPlaneRef, SurfaceOp,
 };
@@ -353,6 +353,13 @@ pub(crate) fn refresh(node: &mut FeatureNode, up: &Upstream, keys: &mut RegionKe
         FeatureNode::Frame(f) => {
             for p in &mut f.paths {
                 refresh_curves(bodies, p)?;
+            }
+        }
+        FeatureNode::Body(b) => {
+            if let BodyOp::Shell { faces, .. } = &mut b.op {
+                for f in faces {
+                    resolve_face(bodies, f)?;
+                }
             }
         }
         FeatureNode::Boolean(_) | FeatureNode::ImportStep(_) | FeatureNode::Derived(_) | FeatureNode::AssemblySketch(_) => {}

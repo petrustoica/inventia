@@ -3194,7 +3194,7 @@ pub(crate) fn feature_deletion_closure(features: &[FeatureNode], made: &[inventi
             let parts = f.works_on();
             let gone = |p: &PartId| made.iter().any(|m| m.part_id == *p && deleted.contains(&m.feature_id));
             let joined = || features[..i].iter().any(|g| g.mode() == Some(ExtrudeMode::Add) && !deleted.contains(&g.id()));
-            let is_dep = f.used_sketches().iter().chain(&f.used_plane()).any(|id| deleted.contains(id))
+            let is_dep = f.used_sketches().iter().chain(&f.used_plane()).chain(f.used_features()).any(|id| deleted.contains(id))
                 || (!parts.is_empty() && parts.iter().all(gone) && !joined());
             if is_dep {
                 deleted.push(f.id());

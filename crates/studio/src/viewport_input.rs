@@ -1611,7 +1611,7 @@ pub fn handle_viewport_left_down_ray(
         }
     }
 
-    // 3.5. Selection boxes of the hole / loft / surface / sheet metal / frame dialog
+    // 3.5. Selection boxes of the modelling dialog
     if let Some(wants) = ui_state.modelling_dialog.as_ref().map(|d| d.wants()) {
         let hit = pick_brep_face_from_parts(&ui_state.snapshot.parts, ro, rd);
         let plane = ui_state.hovered_datum.map(SketchPlaneRef::Datum).or_else(|| {
@@ -1632,6 +1632,8 @@ pub fn handle_viewport_left_down_ray(
             point: wants.point.then(|| sketch_point_at(&ui_state.snapshot, camera, cursor_px, vp_size)).flatten(),
             part: on_face.filter(|_| wants.part).map(|h| h.0),
             plane,
+            axis: wants.axis.then(|| axis_under_cursor(ui_state, hit.as_ref().filter(|_| !on_line).map(|(_, h)| h.face_id))).flatten(),
+            feature: None,
             whole: ui_state.shift_held,
         };
         if let Some(d) = &mut ui_state.modelling_dialog
@@ -2945,6 +2947,25 @@ pub fn delete_selection_request(ui_state: &ClientUiState) -> Option<ClientReques
     }
     let n = instance_ids.len() + mate_ids.len() + feature_ids.len() + folder_ids.len() + connector_ids.len();
     (n > 0).then_some(ClientRequest::DeleteItems { instance_ids, mate_ids, feature_ids, folder_ids, connector_ids })
+}
+
+/// The line along the hovered straight edge, or through the middle of round face `face_id`.
+fn axis_under_cursor(ui_state: &ClientUiState, face_id: Option<u32>) -> Option<RevolveAxis> {
+    let line = |o: DVec3, d: DVec3| Some(RevolveAxis::Custom { origin_mm: o.to_array(), dir: d.try_normalize()?.to_array() });
+    if let Some(e) = ui_state.hovered_edge {
+        let mesh = &ui_state.snapshot.parts.iter().find(|p| p.part_id == e.part_id)?.mesh;
+        let pts = &mesh.edges.iter().find(|x| x.edge_id == e.edge_id)?.points_mm;
+        let at = |p: &[f32; 3]| DVec3::from_array(p.map(f64::from));
+        let (a, b) = (at(pts.first()?), at(pts.last()?));
+        let straight = pts.iter().all(|p| (at(p) - a).cross((b - a).normalize_or_zero()).length() < 1e-3);
+        return if straight { line(a, b - a) } else { None };
+    }
+    let faces = ui_state.snapshot.parts.iter().flat_map(|p| &p.mesh.faces);
+    match faces.filter(|f| Some(f.face_id) == face_id).map(|f| f.kind).next()? {
+        FaceSurfaceKind::Cylinder { axis_origin, axis_dir, .. } => line(axis_origin, axis_dir),
+        FaceSurfaceKind::Plane { origin, normal } => line(origin, normal),
+        _ => None,
+    }
 }
 
 /// The point of a visible sketch under the cursor.

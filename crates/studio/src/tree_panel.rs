@@ -821,6 +821,13 @@ fn draw_part_studio_tree_panel(
                         FeatureNode::Surface(_) => ("[Surf]", String::new()),
                         FeatureNode::SheetMetal(_) => ("[Sheet]", String::new()),
                         FeatureNode::Frame(f) => ("[Frame]", f.profile.label()),
+                        FeatureNode::Body(b) => match &b.op {
+                            inventia_protocol::BodyOp::Shell { thickness_mm, .. } => ("[Shell]", format!("{thickness_mm:.1}mm")),
+                            inventia_protocol::BodyOp::Move { copy, .. } => (if *copy { "[Copy]" } else { "[Move]" }, String::new()),
+                            inventia_protocol::BodyOp::Delete { parts } => ("[Del]", format!("{} parts", parts.len())),
+                            inventia_protocol::BodyOp::Linear { count, axis2, count2, .. } => ("[Pat]", if axis2.is_some() { format!("{count} x {count2}") } else { format!("{count}x") }),
+                            inventia_protocol::BodyOp::Circular { count, .. } => ("[Pat]", format!("{count}x")),
+                        },
                         FeatureNode::Mirror(m) => ("[Mir]", format!("{} parts", m.target_parts.len())),
                         FeatureNode::Boolean(b) => ("[Bool]", format!("{:?}, {}t", b.op, b.targets.len())),
                         FeatureNode::ImportStep(_) => ("[STEP]", String::new()),
@@ -1602,7 +1609,7 @@ pub(crate) fn start_edit_feature(
     let preview = matches!(
         node,
         FeatureNode::Extrude(_) | FeatureNode::Revolve(_) | FeatureNode::Sweep(_) | FeatureNode::Fillet(_) | FeatureNode::Chamfer(_) | FeatureNode::Mirror(_) | FeatureNode::Boolean(_)
-            | FeatureNode::Hole(_) | FeatureNode::Loft(_) | FeatureNode::Surface(_) | FeatureNode::SheetMetal(_) | FeatureNode::Frame(_)
+            | FeatureNode::Hole(_) | FeatureNode::Loft(_) | FeatureNode::Surface(_) | FeatureNode::SheetMetal(_) | FeatureNode::Frame(_) | FeatureNode::Body(_)
     )
     .then(|| node.clone());
     match node {
@@ -1788,7 +1795,7 @@ pub(crate) fn start_edit_feature(
             crate::inspector_panels::open_custom_script_dialog_for_editing(ui_state, &fs);
             ui_state.overlay_dirty = true;
         }
-        node @ (FeatureNode::Hole(_) | FeatureNode::Loft(_) | FeatureNode::Surface(_) | FeatureNode::SheetMetal(_) | FeatureNode::Frame(_)) => {
+        node @ (FeatureNode::Hole(_) | FeatureNode::Loft(_) | FeatureNode::Surface(_) | FeatureNode::SheetMetal(_) | FeatureNode::Frame(_) | FeatureNode::Body(_)) => {
             ui_state.close_all_dialogs(rpc);
             rpc.send(ClientRequest::SetRollback { before_feature_id: Some(node.id()) });
             ui_state.modelling_dialog = Some(crate::modelling_dialog::ModellingDialog::new(node));

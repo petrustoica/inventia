@@ -763,6 +763,7 @@ pub fn apply_mirror_feature(
     mirror: &MirrorData,
     plane_frames: &HashMap<FeatureId, PlaneFrame3>,
     part_ids: &mut PartIds,
+    copies: &mut HashMap<PartId, PartId>,
 ) -> Result<(), KernelError> {
     let frame = plane_frame(&mirror.mirror_plane, plane_frames);
 
@@ -774,6 +775,7 @@ pub fn apply_mirror_feature(
 
     for target_id in target_ids {
         let Some(idx) = bodies.iter().position(|b| b.0 == target_id) else { continue; };
+        let already = part_ids.made().len();
         let mirrored_shape = bodies[idx].3.mirror(frame)?;
         if mirror.merge {
             let fused = bodies[idx].3.combine(&mirrored_shape, ExtrudeMode::Add)?;
@@ -794,6 +796,7 @@ pub fn apply_mirror_feature(
             let pieces = if exploded.is_empty() { vec![mirrored_shape] } else { exploded };
             push_new_parts(bodies, pieces, part_ids);
         }
+        copies.extend(part_ids.made()[already..].iter().map(|new| (*new, target_id)));
     }
     Ok(())
 }
@@ -1020,7 +1023,7 @@ pub(crate) fn push_surfaces(bodies: &mut Vec<Body>, shape: &OcctShape, part_ids:
     Ok(())
 }
 
-fn position(bodies: &[Body], id: PartId) -> Result<usize, KernelError> {
+pub(crate) fn position(bodies: &[Body], id: PartId) -> Result<usize, KernelError> {
     bodies.iter().position(|b| b.0 == id).ok_or_else(|| KernelError::Occt(format!("part {id} it works on no longer exists")))
 }
 
@@ -1031,6 +1034,7 @@ pub(crate) fn apply_surface(
     planes: &HashMap<FeatureId, PlaneFrame3>,
     hidden: &dyn Fn(PartId) -> bool,
     part_ids: &mut PartIds,
+    copies: &mut HashMap<PartId, PartId>,
 ) -> Result<(), KernelError> {
     use inventia_protocol::{CutTool, SurfaceOp};
     if let Some(shape) = crate::surfacing::surface(&s.op, s.id, sketches, bodies)? {
@@ -1058,6 +1062,7 @@ pub(crate) fn apply_surface(
                 let (name, color) = (bodies[i].1.clone(), bodies[i].2);
                 for p in pieces {
                     let id = part_ids.next();
+                    copies.insert(id, t);
                     bodies.push((id, format!("{name} ({id})"), color, p));
                 }
             }
@@ -1094,15 +1099,21 @@ pub(crate) fn apply_surface(
     Ok(())
 }
 
+/// Answers the solid or skin it made.
 pub(crate) fn apply_loft(
     bodies: &mut Vec<Body>,
     l: &inventia_protocol::LoftData,
     sketches: &HashMap<FeatureId, SketchData>,
     hidden: &dyn Fn(PartId) -> bool,
     part_ids: &mut PartIds,
-) -> Result<(), KernelError> {
+) -> Result<OcctShape, KernelError> {
     let shape = crate::surfacing::loft(l, sketches, bodies)?;
-    if l.surface { push_surfaces(bodies, &shape, part_ids) } else { apply_solid_feature(bodies, shape, l.mode, &l.target_parts, l.merge_all, hidden, part_ids) }
+    if l.surface {
+        push_surfaces(bodies, &shape, part_ids)?;
+    } else {
+        apply_solid_feature(bodies, shape.clone(), l.mode, &l.target_parts, l.merge_all, hidden, part_ids)?;
+    }
+    Ok(shape)
 }
 
 /// Sheet parts and flat patterns also get their data in `info`.

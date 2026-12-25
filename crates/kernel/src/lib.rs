@@ -3,6 +3,7 @@
 pub mod drawing;
 mod frame;
 pub mod hole;
+mod body_ops;
 pub mod cache;
 mod memo;
 pub mod mesh_view;
@@ -205,6 +206,7 @@ pub struct OcctKernel {
     pub cached_bodies: Vec<(PartId, String, [f32; 4], OcctShape, SharedMesh)>,
     pub cached_sketches: HashMap<FeatureId, SketchData>,
     pub cached_plane_frames: HashMap<FeatureId, PlaneFrame3>,
+    cached_tools: body_ops::ToolsOf,
     pub imported_step_cache: HashMap<String, OcctShape>,
     pub last_parts: Vec<PartBody>,
     /// Part ids given so far (saved with the tab).
@@ -239,6 +241,7 @@ impl OcctKernel {
             cached_bodies: Vec::new(),
             cached_sketches: HashMap::new(),
             cached_plane_frames: HashMap::new(),
+            cached_tools: HashMap::new(),
             imported_step_cache: HashMap::new(),
             last_parts: Vec::new(),
             part_ids: PartIds::default(),
@@ -577,6 +580,7 @@ impl CadKernel for OcctKernel {
             &self.cached_bodies,
             &self.cached_sketches,
             &self.cached_plane_frames,
+            &self.cached_tools,
             preview_feature,
         )
     }
@@ -622,6 +626,8 @@ impl OcctKernel {
         // Part metadata assigned by custom scripts to the parts they created.
         let mut script_part_meta: HashMap<PartId, script_ops::ScriptPartMeta> = HashMap::new();
         let mut part_info: HashMap<PartId, inventia_protocol::PartInfo> = HashMap::new();
+        let mut tools = body_ops::ToolsOf::new();
+        let mut copies: HashMap<PartId, PartId> = HashMap::new();
         let mut region_keys = std::mem::take(&mut self.region_keys);
         let mut rolled_back = false;
         // Features are evaluated strictly in order: a failing feature is skipped (its input bodies
@@ -918,6 +924,8 @@ impl OcctKernel {
                             part_ids: &mut part_ids,
                             info: &mut part_info,
                             script_runs: &mut self.script_runs,
+                            tools: &mut tools,
+                            copies: &mut copies,
                             script_meta: &mut script_part_meta,
                         },
                         &var_pairs,
@@ -955,6 +963,7 @@ impl OcctKernel {
             self.last_parts.clear();
             self.cached_sketches = sketch_cache;
             self.cached_plane_frames = plane_frames;
+            self.cached_tools = tools;
             return Err(feature_errors.swap_remove(0).2);
         }
 
@@ -976,11 +985,13 @@ impl OcctKernel {
 
         for (part_id, name, default_color, shape) in &bodies {
             let visible = *overrides.visibility.get(part_id).unwrap_or(&true);
-            let color_rgba = *overrides.colors.get(part_id).unwrap_or(default_color);
             let script_meta = script_part_meta.get(part_id);
+            // A copy looks like and is made of what its original is, unless told otherwise.
+            let line = || std::iter::successors(Some(part_id), |id| copies.get(id));
+            let color_rgba = line().find_map(|id| overrides.colors.get(id)).copied().unwrap_or(*default_color);
             // Override > script material > none.
-            let material = overrides.materials.get(part_id)
-                .or_else(|| script_meta.and_then(|m| m.material.as_ref()))
+            let material = line()
+                .find_map(|id| overrides.materials.get(id).or_else(|| script_part_meta.get(id).and_then(|m| m.material.as_ref())))
                 .cloned();
             let transparent = script_meta.and_then(|m| m.transparent).unwrap_or(false);
             let (mesh, mass_props) = if let Some((_, cached_mesh, cached_props)) = pre_computed_step_parts.remove(part_id).filter(|p| p.0 == shape.tag()) {
@@ -1039,6 +1050,7 @@ impl OcctKernel {
         self.cached_bodies = new_cached_bodies;
         self.cached_sketches = sketch_cache;
         self.cached_plane_frames = plane_frames;
+        self.cached_tools = tools;
         self.last_parts = parts.clone();
 
         let (preview_mesh, preview_is_cut) = self.update_preview(preview_feature);
@@ -1074,6 +1086,9 @@ struct Build<'a> {
     part_ids: &'a mut PartIds,
     info: &'a mut HashMap<PartId, inventia_protocol::PartInfo>,
     script_runs: &'a mut ScriptRuns,
+    /// What earlier features added or cut, for patterns.
+    tools: &'a mut body_ops::ToolsOf,
+    copies: &'a mut HashMap<PartId, PartId>,
     script_meta: &'a mut HashMap<PartId, script_ops::ScriptPartMeta>,
 }
 
@@ -1083,6 +1098,9 @@ type ScriptRuns = HashMap<FeatureId, (inventia_protocol::CustomScriptData, Plane
 /// After an error `b.bodies` is in an undefined state.
 fn apply_feature(node: &mut FeatureNode, b: Build, vars: &[(String, f64)]) -> Result<Option<KernelError>, KernelError> {
     let Build { bodies, sketches, planes, hidden, part_ids, info, .. } = b;
+    let mut keep = |id: FeatureId, shapes: &[OcctShape], mode: ExtrudeMode, targets: &[PartId], merge_all: bool| {
+        b.tools.insert(id, body_ops::Tools { shapes: shapes.to_vec(), mode, targets: targets.to_vec(), merge_all });
+    };
     match node {
         FeatureNode::Extrude(ext) => {
             for (expr, value) in [(&ext.depth_expr, &mut ext.depth_mm), (&ext.offset_expr, &mut ext.offset_mm)] {
@@ -1094,34 +1112,46 @@ fn apply_feature(node: &mut FeatureNode, b: Build, vars: &[(String, f64)]) -> Re
                 }
             }
             let tools = solid_ops::build_extrude_tool_shapes(ext, sketches, bodies)?;
+            keep(ext.id, &tools, ext.mode, &ext.target_parts, ext.merge_all);
             solid_ops::apply_tools(bodies, tools, (ext.mode, &ext.target_parts, ext.merge_all), hidden, part_ids)?;
         }
         FeatureNode::Revolve(rev) => {
             let tools = solid_ops::build_multi_sketch_revolve_shapes(rev, sketches)?;
+            keep(rev.id, &tools, rev.mode, &rev.target_parts, rev.merge_all);
             solid_ops::apply_tools(bodies, tools, (rev.mode, &rev.target_parts, rev.merge_all), hidden, part_ids)?;
         }
         FeatureNode::Sweep(sw) => {
             let tools = solid_ops::build_sweep_tool_shapes(sw, sketches, bodies)?;
+            keep(sw.id, &tools, sw.mode, &sw.target_parts, sw.merge_all);
             solid_ops::apply_tools(bodies, tools, (sw.mode, &sw.target_parts, sw.merge_all), hidden, part_ids)?;
         }
         FeatureNode::Fillet(f) => return solid_ops::apply_fillet_feature(bodies, f),
         FeatureNode::Chamfer(c) => return solid_ops::apply_chamfer_feature(bodies, c),
-        FeatureNode::Mirror(m) => solid_ops::apply_mirror_feature(bodies, m, planes, part_ids)?,
+        FeatureNode::Mirror(m) => solid_ops::apply_mirror_feature(bodies, m, planes, part_ids, b.copies)?,
         FeatureNode::Boolean(d) => solid_ops::apply_boolean_feature(bodies, d, part_ids)?,
         FeatureNode::Hole(h) => {
             let tools = solid_ops::hole_tools(h, sketches, planes, bodies)?;
+            keep(h.id, &tools, ExtrudeMode::Remove, &h.target_parts, h.merge_all);
             // A drill that only touches a face, pointing away, takes nothing out.
             solid_ops::apply_tools(bodies, tools, (ExtrudeMode::Remove, &h.target_parts, h.merge_all), hidden, part_ids).map_err(|e| match e {
                 KernelError::Occt(m) if m == solid_ops::CUT_MISSES => KernelError::Occt(solid_ops::HOLE_MISSES.into()),
                 e => e,
             })?;
         }
-        FeatureNode::Loft(l) => solid_ops::apply_loft(bodies, l, sketches, hidden, part_ids)?,
-        FeatureNode::Surface(s) => solid_ops::apply_surface(bodies, s, sketches, planes, hidden, part_ids)?,
+        FeatureNode::Loft(l) => {
+            let shape = solid_ops::apply_loft(bodies, l, sketches, hidden, part_ids)?;
+            if !l.surface {
+                keep(l.id, &[shape], l.mode, &l.target_parts, l.merge_all);
+            }
+        }
+        FeatureNode::Body(d) => body_ops::apply(bodies, d, sketches, b.tools, hidden, body_ops::Notes { info, copies: b.copies, part_ids })?,
+        FeatureNode::Surface(s) => solid_ops::apply_surface(bodies, s, sketches, planes, hidden, part_ids, b.copies)?,
         FeatureNode::SheetMetal(s) => solid_ops::apply_sheet_metal(bodies, s, sketches, info, part_ids)?,
         FeatureNode::Frame(f) => frame::apply(bodies, f, sketches, info, part_ids)?,
         FeatureNode::CustomScript(fs) => {
-            for tool in script_bodies(b.script_runs, fs, planes)? {
+            let made = script_bodies(b.script_runs, fs, planes)?;
+            keep(fs.id, &made.iter().map(|t| t.shape.clone()).collect::<Vec<_>>(), fs.mode, &fs.target_parts, fs.merge_all);
+            for tool in made {
                 // Script metadata names/colors the parts this feature creates; tools merged into
                 // or cut from existing parts leave those parts unchanged.
                 let all_new = fs.mode == ExtrudeMode::New || (fs.mode == ExtrudeMode::Add && bodies.is_empty());

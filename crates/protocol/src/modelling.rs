@@ -230,6 +230,115 @@ pub struct SurfaceData {
     pub op: SurfaceOp,
 }
 
+// ---------------------------------------------------------------- whole parts
+
+/// What is done with whole parts.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum BodyOp {
+    /// Hollows a part out. `faces` stay open; none = a closed hollow.
+    Shell {
+        part_id: PartId,
+        #[serde(default)]
+        faces: Vec<FaceRef>,
+        thickness_mm: f64,
+        /// The wall grows outwards: the part's own size becomes the inside.
+        #[serde(default)]
+        outside: bool,
+    },
+    /// Turns parts about an axis, then shifts them; `copy` leaves the originals where they are.
+    Move {
+        parts: Vec<PartId>,
+        #[serde(default)]
+        by_mm: [f64; 3],
+        axis: RevolveAxis,
+        #[serde(default)]
+        angle_deg: f64,
+        #[serde(default)]
+        copy: bool,
+    },
+    Delete { parts: Vec<PartId> },
+    /// `count` in a row (the original included), `spacing_mm` apart; with `axis2` a grid.
+    Linear {
+        #[serde(default)]
+        parts: Vec<PartId>,
+        /// Earlier features whose material is added or cut again at every place.
+        #[serde(default)]
+        features: Vec<FeatureId>,
+        /// Copies of parts become one with their original.
+        #[serde(default)]
+        join: bool,
+        axis: RevolveAxis,
+        spacing_mm: f64,
+        count: u32,
+        #[serde(default)]
+        axis2: Option<RevolveAxis>,
+        #[serde(default)]
+        spacing2_mm: f64,
+        #[serde(default)]
+        count2: u32,
+    },
+    /// `count` around an axis (the original included): evenly over a full turn, else the last one
+    /// at `angle_deg`.
+    Circular {
+        #[serde(default)]
+        parts: Vec<PartId>,
+        #[serde(default)]
+        features: Vec<FeatureId>,
+        #[serde(default)]
+        join: bool,
+        axis: RevolveAxis,
+        angle_deg: f64,
+        count: u32,
+    },
+}
+
+/// Most copies one pattern makes.
+pub const MAX_PATTERN: u32 = 1000;
+
+impl BodyOp {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Shell { .. } => "Shell",
+            Self::Move { copy: true, .. } => "Copy part",
+            Self::Move { .. } => "Move part",
+            Self::Delete { .. } => "Delete part",
+            Self::Linear { .. } => "Linear pattern",
+            Self::Circular { .. } => "Circular pattern",
+        }
+    }
+
+    pub fn parts(&self) -> Vec<PartId> {
+        match self {
+            Self::Shell { part_id, .. } => vec![*part_id],
+            Self::Move { parts, .. } | Self::Delete { parts } | Self::Linear { parts, .. } | Self::Circular { parts, .. } => parts.clone(),
+        }
+    }
+
+    /// The features a pattern repeats.
+    pub fn features(&self) -> &[FeatureId] {
+        match self {
+            Self::Linear { features, .. } | Self::Circular { features, .. } => features,
+            _ => &[],
+        }
+    }
+
+    pub fn axes(&self) -> Vec<RevolveAxis> {
+        match self {
+            Self::Move { axis, .. } | Self::Circular { axis, .. } => vec![*axis],
+            Self::Linear { axis, axis2, .. } => std::iter::once(*axis).chain(*axis2).collect(),
+            Self::Shell { .. } | Self::Delete { .. } => Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BodyData {
+    #[serde(default)]
+    pub id: FeatureId,
+    pub name: String,
+    pub op: BodyOp,
+}
+
 // ---------------------------------------------------------------- sheet metal
 
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]

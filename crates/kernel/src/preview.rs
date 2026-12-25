@@ -6,6 +6,7 @@ use inventia_protocol::{
     SketchPlaneRef,
 };
 
+use crate::body_ops::ToolsOf;
 use crate::occt_ffi::OcctShape;
 use crate::solid_ops;
 use crate::solid_ops::{
@@ -20,6 +21,7 @@ pub fn evaluate_preview_feature(
     cached_bodies: &[(PartId, String, [f32; 4], OcctShape, inventia_protocol::SharedMesh)],
     cached_sketches: &HashMap<FeatureId, SketchData>,
     cached_planes: &HashMap<FeatureId, PlaneFrame3>,
+    cached_tools: &ToolsOf,
     pf: Option<&FeatureNode>,
 ) -> (Option<BRepSceneMesh>, bool) {
     let Some(feature) = pf else {
@@ -250,9 +252,9 @@ pub fn evaluate_preview_feature(
                 .ok();
             (mesh, is_cut)
         }
-        FeatureNode::Hole(_) | FeatureNode::Loft(_) | FeatureNode::Surface(_) | FeatureNode::SheetMetal(_) | FeatureNode::Frame(_) => {
+        FeatureNode::Hole(_) | FeatureNode::Loft(_) | FeatureNode::Surface(_) | FeatureNode::SheetMetal(_) | FeatureNode::Frame(_) | FeatureNode::Body(_) => {
             let bodies: Vec<solid_ops::Body> = cached_bodies.iter().map(|b| (b.0, b.1.clone(), b.2, b.3.clone())).collect();
-            match new_shapes(feature, bodies, cached_sketches, cached_planes) {
+            match new_shapes(feature, bodies, cached_sketches, cached_planes, cached_tools) {
                 Ok((shapes, is_cut)) if !shapes.is_empty() => {
                     let whole = OcctShape::make_compound(&shapes.iter().collect::<Vec<_>>());
                     (whole.and_then(|s| s.tessellate(PREVIEW_LINEAR_DEFLECTION, PREVIEW_ANGULAR_DEFLECTION)).ok(), is_cut)
@@ -270,6 +272,7 @@ fn new_shapes(
     mut bodies: Vec<solid_ops::Body>,
     sketches: &HashMap<FeatureId, SketchData>,
     planes: &HashMap<FeatureId, PlaneFrame3>,
+    tools: &ToolsOf,
 ) -> Result<(Vec<OcctShape>, bool), crate::KernelError> {
     let before: HashMap<PartId, u64> = bodies.iter().map(|b| (b.0, b.3.tag())).collect();
     let ids = &mut crate::memo::PartIds::after(bodies.iter().map(|b| b.0).max().unwrap_or(0));
@@ -278,7 +281,17 @@ fn new_shapes(
         FeatureNode::Hole(h) => return Ok((solid_ops::hole_tools(h, sketches, planes, &bodies)?, true)),
         FeatureNode::Loft(l) => return Ok((vec![crate::surfacing::loft(l, sketches, &bodies)?], !l.surface && l.mode == ExtrudeMode::Remove)),
         FeatureNode::Frame(f) => return Ok((crate::frame::build(f, sketches, &bodies, &HashMap::new())?.into_iter().map(|m| m.0.0).collect(), false)),
-        FeatureNode::Surface(s) => solid_ops::apply_surface(&mut bodies, s, sketches, planes, &none, ids)?,
+        // Repeated features are shown as they are, cuts too.
+        FeatureNode::Body(b) if b.op.parts().is_empty() => {
+            let all = crate::body_ops::repeated(&b.op, b.id, sketches, tools)?;
+            let cut = !all.is_empty() && all.iter().all(|t| t.mode == ExtrudeMode::Remove);
+            return Ok((all.into_iter().flat_map(|t| t.shapes).collect(), cut));
+        }
+        FeatureNode::Body(b) => {
+            let notes = crate::body_ops::Notes { info: &mut HashMap::new(), copies: &mut HashMap::new(), part_ids: ids };
+            crate::body_ops::apply(&mut bodies, b, sketches, tools, &none, notes)?;
+        }
+        FeatureNode::Surface(s) => solid_ops::apply_surface(&mut bodies, s, sketches, planes, &none, ids, &mut HashMap::new())?,
         FeatureNode::SheetMetal(s) => solid_ops::apply_sheet_metal(&mut bodies, s, sketches, &mut HashMap::new(), ids)?,
         _ => {}
     }

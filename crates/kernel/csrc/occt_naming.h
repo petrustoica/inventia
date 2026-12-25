@@ -68,6 +68,7 @@ enum : uint64_t {
     ROLE_REGION = 0x2E61,
     ROLE_INDEX = 0x1DE5,
     ROLE_OFFSET = 0x0FF5,
+    ROLE_COPY = 0xC09F,
 };
 
 constexpr uint32_t AGE_UNNAMED = 0xFFFFFFFFu;
