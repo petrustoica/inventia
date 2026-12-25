@@ -241,6 +241,10 @@ impl StudioApp {
                                 self.ui_state.on_tab_switched(snap.active_tab_id);
                             }
                             self.ui_state.cloud.on_snapshot(&snap, &self.rpc);
+                            // An error that is gone takes its message along.
+                            if let Some(old) = self.ui_state.snapshot.last_error.as_ref().filter(|_| snap.last_error != self.ui_state.snapshot.last_error) {
+                                self.ui_state.cloud.toasts.retain(|t| t.text != *old);
+                            }
                             if snap.active_tab_id == self.ui_state.snapshot.active_tab_id
                                 && snap.last_error != self.ui_state.snapshot.last_error
                                 && let Some(e) = &snap.last_error

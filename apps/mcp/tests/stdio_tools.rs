@@ -907,6 +907,16 @@ fn holes_lofts_surfaces_sheets_and_frames_are_made_in_short_form() {
     let snap = short(m, "get_snapshot", json!({ "feature_ids": [h["feature_id"]] })).to_string();
     assert!(snap.contains("M6x1") && !snap.contains("\"pin\""), "{snap}");
 
+    // Another screw takes its own head size; heads and axes may be named plainly.
+    feature(m, json!({ "Hole": { "id": h["feature_id"], "screw": "M4", "style": "Counterbore", "depth_mm": null } }));
+    feature(m, json!({ "Hole": { "id": h["feature_id"], "screw": "M6" } }));
+    let snap = short(m, "get_snapshot", json!({ "feature_ids": [h["feature_id"]] })).to_string();
+    assert!(snap.contains("Counterbore") && snap.contains("11.0") && !snap.contains("8.0"), "{snap}");
+    new_studio(m);
+    let l = sketch(m, "Front", json!({ "polyline": { "points": [[10, 0], [10, 30]], "closed": false } }));
+    let r = feature(m, json!({ "Surface": { "op": "Revolve", "curves": l, "axis": "z" } }));
+    assert!(near(&r["changes"]["parts"][0]["added"]["area_mm2"], std::f64::consts::TAU * 300.0), "{r}");
+
     // A loft from a square to a smaller one.
     new_studio(m);
     let a = sketch(m, "Top", json!({ "rect": { "center": [0, 0], "width": 20, "height": 20 } }));

@@ -1084,7 +1084,13 @@ fn apply_feature(node: &mut FeatureNode, b: Build, vars: &[(String, f64)]) -> Re
         FeatureNode::Boolean(d) => solid_ops::apply_boolean_feature(bodies, d, part_ids)?,
         FeatureNode::Hole(h) => {
             let tools = solid_ops::hole_tools(h, sketches, planes, bodies)?;
+            // A drill that only touches a face, pointing away, takes nothing out.
+            let volume = |bodies: &[solid_ops::Body]| bodies.iter().map(|b| b.3.compute_mass_props().map(|m| m.volume_mm3)).sum::<Result<f64, _>>();
+            let before = volume(bodies)?;
             solid_ops::apply_tools(bodies, tools, (ExtrudeMode::Remove, &h.target_parts, h.merge_all), hidden, part_ids)?;
+            if before - volume(bodies)? < 1e-6 {
+                return Err(KernelError::Occt(solid_ops::HOLE_MISSES.into()));
+            }
         }
         FeatureNode::Loft(l) => solid_ops::apply_loft(bodies, l, sketches, hidden, part_ids)?,
         FeatureNode::Surface(s) => solid_ops::apply_surface(bodies, s, sketches, planes, hidden, part_ids)?,

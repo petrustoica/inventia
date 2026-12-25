@@ -609,6 +609,30 @@ impl ModellingDialog {
         changed
     }
 
+    /// A click on a plane or a sketch in the tree. `false`: the box takes neither.
+    pub fn click_in_tree(&mut self, node: &FeatureNode, rpc: &RpcClientHandle) -> bool {
+        let wants = self.wants();
+        let pick = match node {
+            FeatureNode::Plane(p) if wants.plane => Pick { plane: Some(SketchPlaneRef::CustomPlane { plane_id: p.id, frame: p.frame }), ..Default::default() },
+            FeatureNode::Sketch(s) if wants.region || wants.curve => {
+                // An axis is one line; a plate is made of shapes, all others take the whole sketch.
+                let axis = matches!(self.feature, FeatureNode::Surface(SurfaceData { op: SurfaceOp::Revolve { .. }, .. })) && self.slot == 1;
+                let region = matches!(self.feature, FeatureNode::SheetMetal(SheetMetalData { op: SheetMetalOp::Base { .. }, .. }));
+                if (axis && s.curves.len() != 1) || (region && s.regions.is_empty()) {
+                    return false;
+                }
+                let Some(first) = s.curves.first() else { return false };
+                Pick { curve: (!region).then(|| (s.id, first.id())), region: region.then(|| RegionRef::new(s.id, 0)), whole: true, ..Default::default() }
+            }
+            _ => return false,
+        };
+        self.click(&pick, rpc)
+    }
+
+    pub fn click_datum_plane(&mut self, plane: DatumPlane, rpc: &RpcClientHandle) -> bool {
+        self.wants().plane && self.click(&Pick { plane: Some(SketchPlaneRef::Datum(plane)), ..Default::default() }, rpc)
+    }
+
     pub fn show_preview(&self, rpc: &RpcClientHandle) {
         rpc.set_preview(missing(&self.feature).is_none().then(|| self.feature.clone()));
     }
@@ -1184,6 +1208,47 @@ mod tests {
             ui.open_modelling_dialog(kind, &rpc);
             assert!(ui.modelling_dialog.is_none(), "view only");
         }
+    }
+
+    #[test]
+    fn sketches_and_planes_are_picked_in_the_tree() {
+        let (mut ui, _, rpc) = studio();
+        let sketch = ui.snapshot.features[0].clone();
+        let mut pick = |kind: Kind, slot: usize, node: &FeatureNode| {
+            ui.open_modelling_dialog(kind, &rpc);
+            let mut d = ui.modelling_dialog.take().unwrap();
+            d.slot = slot;
+            (d.click_in_tree(node, &rpc), d)
+        };
+        let (took, d) = pick(Kind::Loft, 0, &sketch);
+        assert!(took && matches!(&d.feature, FeatureNode::Loft(l) if l.sections == [LoftSection::Sketch { sketch_id: 5, region: None }]));
+        let (took, d) = pick(Kind::Frame, 0, &sketch);
+        assert!(took && matches!(&d.feature, FeatureNode::Frame(f) if f.paths == [CurveSet { sketch_id: 5, ..Default::default() }]));
+        // Two lines: which one is the axis? None of them closes a shape for a plate.
+        assert!(!pick(Kind::SurfaceRevolve, 1, &sketch).0 && !pick(Kind::SheetBase, 0, &sketch).0);
+        let (took, mut d) = pick(Kind::Split, 1, &sketch);
+        assert!(!took && d.click_datum_plane(DatumPlane::Right, &rpc));
+        assert!(matches!(&d.feature, FeatureNode::Surface(SurfaceData { op: SurfaceOp::Cut { tool: CutTool::Plane(SketchPlaneRef::Datum(DatumPlane::Right)), .. }, .. })));
+        let plane = FeatureNode::Plane(inventia_protocol::PlaneData::new_offset(20, "P".into(), SketchPlaneRef::Datum(DatumPlane::Top), 5.0));
+        assert!(pick(Kind::Split, 1, &plane).0);
+    }
+
+    #[test]
+    fn a_dialog_moves_along_when_the_tree_gets_wider() {
+        let (mut ui, _, rpc) = studio();
+        ui.open_modelling_dialog(Kind::Loft, &rpc);
+        let mut h = UiHarness::new();
+        let mut x = Vec::new();
+        for left in [245.0, 300.0] {
+            for _ in 0..2 {
+                h.settle(|ctx| {
+                    crate::widgets::set_dialog_area(ctx, egui::Rect::from_min_max(egui::pos2(left, 60.0), egui::pos2(1280.0, 800.0)));
+                    draw(ctx, &mut ui, &rpc);
+                });
+            }
+            x.push(h.find_exact("New").unwrap().left());
+        }
+        assert_eq!(x[1] - x[0], 55.0);
     }
 
     #[test]

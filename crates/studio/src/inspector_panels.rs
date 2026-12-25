@@ -333,8 +333,10 @@ pub fn draw_sketch_inspector(ctx: &egui::Context, ui_state: &mut ClientUiState) 
         return;
     }
 
+    // Below the view cube, clear of the tools.
+    let top = ctx.memory(|m| m.area_rect(egui::Id::new("inventia_view_cube"))).map_or(crate::widgets::dialog_pos(ctx).y, |r| r.bottom() + 10.0);
     egui::Window::new("[Sk] Sketch Inspector")
-        .open_at(ctx, egui::Id::new("[Sk] Sketch Inspector"), Align2::RIGHT_TOP, vec2(-24.0, 44.0))
+        .open_at(ctx, egui::Id::new("[Sk] Sketch Inspector"), Align2::RIGHT_TOP, vec2(-24.0, top))
         .resizable(true)
         .min_size(crate::widgets::DIALOG_MIN_SIZE)
         .collapsible(true)

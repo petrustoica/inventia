@@ -838,6 +838,29 @@ impl FeatureNode {
         out
     }
 
+    /// Parts a feature works on that adds nothing of its own without them.
+    pub fn works_on(&self) -> Vec<PartId> {
+        match self {
+            Self::Fillet(f) => f.edges.iter().map(|e| e.part_id).collect(),
+            Self::Chamfer(c) => c.edges.iter().map(|e| e.part_id).collect(),
+            Self::Mirror(m) => m.target_parts.clone(),
+            Self::Boolean(b) => b.targets.iter().chain(&b.tools).copied().collect(),
+            Self::Surface(s) => match &s.op {
+                SurfaceOp::Offset { faces, .. } => faces.iter().map(|f| f.part_id).collect(),
+                SurfaceOp::Cut { targets, .. } => targets.clone(),
+                SurfaceOp::Thicken { part_id, .. } => vec![*part_id],
+                SurfaceOp::Sew { parts, .. } => parts.clone(),
+                _ => Vec::new(),
+            },
+            Self::SheetMetal(s) => match &s.op {
+                SheetMetalOp::Flange { edges, .. } => edges.iter().map(|e| e.part_id).collect(),
+                SheetMetalOp::FlatPattern { part_id, .. } => vec![*part_id],
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        }
+    }
+
     /// The plane feature this one stands on.
     pub fn used_plane(&self) -> Option<FeatureId> {
         let plane = match self {

@@ -28,6 +28,7 @@ Authoritative multi-tab document state machine. One `ServerEngine` holds the tab
 
 ## Gotchas
 - `tab_index` silently falls back to tab 0 for unknown ids; `handle_delete_assembly_mate` has no `is_assembly` check.
+- Deleting features takes along what stands on them (`feature_deletion_closure`): features of a deleted sketch or plane, and those that only work on parts (fillets, flanges, ...) when all their parts were made by deleted features.
 - `Undo` / `Redo` rebuild twice (`StudioTab::undo` rebuilds, then `rebuild_tab`). `SetRollback` pushes no undo and the node treats it as non-mutating (not committed, allowed read-only).
 - `ExportFaceDxf` answers `ServerResponse::StepExported`. `UpsertPlane` always records `"Create Plane"`.
 - Standalone (non-vault) engines still keep in-memory history in `history_states`; vault sessions ignore it.

@@ -2552,7 +2552,7 @@ impl ServerEngine {
                 let tab = &mut self.tabs[idx];
                 tab.push_undo();
                 let tab_name = tab.name.clone();
-                let deleted = feature_deletion_closure(&tab.features, &[feature_id]);
+                let deleted = feature_deletion_closure(&tab.features, &tab.kernel.part_ids.entries(), &[feature_id]);
                 tab.features.retain(|f| !deleted.contains(&f.id()));
                 tab.preview_feature = None;
                 self.rebuild_tab(*active_tab_id);
@@ -3131,14 +3131,19 @@ struct ClientHandle {
 /// `seeds` plus every feature that (transitively) depends on them (planes / sketches on a
 /// deleted plane, extrudes / revolves / sweeps of a deleted sketch, ...). Only ids present
 /// in `features` are returned.
-pub(crate) fn feature_deletion_closure(features: &[FeatureNode], seeds: &[u64]) -> Vec<u64> {
+pub(crate) fn feature_deletion_closure(features: &[FeatureNode], made: &[inventia_protocol::PartIdEntry], seeds: &[u64]) -> Vec<u64> {
     let mut deleted: Vec<u64> = seeds.iter().copied().filter(|id| features.iter().any(|f| f.id() == *id)).collect();
     let mut changed = true;
     while changed {
         changed = false;
-        for f in features {
+        for (i, f) in features.iter().enumerate() {
             if deleted.contains(&f.id()) { continue; }
-            let is_dep = f.used_sketches().iter().chain(&f.used_plane()).any(|id| deleted.contains(id));
+            // Every part it works on goes. An earlier feature that joins parts may keep one alive.
+            let parts = f.works_on();
+            let gone = |p: &PartId| made.iter().any(|m| m.part_id == *p && deleted.contains(&m.feature_id));
+            let joined = || features[..i].iter().any(|g| g.mode() == Some(ExtrudeMode::Add) && !deleted.contains(&g.id()));
+            let is_dep = f.used_sketches().iter().chain(&f.used_plane()).any(|id| deleted.contains(id))
+                || (!parts.is_empty() && parts.iter().all(gone) && !joined());
             if is_dep {
                 deleted.push(f.id());
                 changed = true;
@@ -3179,7 +3184,7 @@ impl ServerEngine {
                 }
             }
         }
-        let features = feature_deletion_closure(&tab.features, &items.feature_ids);
+        let features = feature_deletion_closure(&tab.features, &tab.kernel.part_ids.entries(), &items.feature_ids);
         let n_inst = tab.assembly_instances.iter().filter(|i| items.instance_ids.contains(&i.instance_id)).count();
         let n_mates = tab.assembly_mates.iter().filter(|m| items.mate_ids.contains(&m.id)).count();
         let n_folders = tab.folders.iter().filter(|f| items.folder_ids.contains(&f.id)).count();

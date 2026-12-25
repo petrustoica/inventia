@@ -884,7 +884,12 @@ fn draw_part_studio_tree_panel(
 
                 // Right-click outside the selection selects the row first.
                 let right_select = row_resp.secondary_clicked() && !is_selected;
-                if feature_row_clicked(
+                if row_resp.clicked()
+                    && let Some(d) = &mut ui_state.modelling_dialog
+                    && d.click_in_tree(node, rpc)
+                {
+                    ui_state.overlay_dirty = true;
+                } else if feature_row_clicked(
                     ui_state,
                     &features_clone,
                     node,

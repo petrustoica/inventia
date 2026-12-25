@@ -388,6 +388,32 @@ impl ActiveSketchSession {
 
     /// Collects every snap candidate around `raw_uv` and returns the best one by screen distance
     /// plus a small per-kind priority bias (see [`choose_snap`]).
+    /// `pos` on the line `a`-`b`, moved along it to the grid when the line is level or upright.
+    fn grid_along(&self, pos: DVec2, a: DVec2, b: DVec2) -> DVec2 {
+        let Some(s) = self.snap_grid_mm.filter(|&s| s > 0.0 && self.tool_draws()) else { return pos };
+        let on = (pos / s).round() * s;
+        let moved = if (a.y - b.y).abs() < 1e-9 {
+            DVec2::new(on.x, pos.y)
+        } else if (a.x - b.x).abs() < 1e-9 {
+            DVec2::new(pos.x, on.y)
+        } else {
+            return pos;
+        };
+        // Not past its ends.
+        let (lo, hi) = (a.min(b) - DVec2::splat(1e-9), a.max(b) + DVec2::splat(1e-9));
+        if moved.cmpge(lo).all() && moved.cmple(hi).all() { moved } else { pos }
+    }
+
+    fn grid_on_curve(&self, curve: Option<u32>, pos: DVec2) -> DVec2 {
+        match self.sketch.curves.iter().find(|c| Some(c.id()) == curve) {
+            Some(&SketchCurve::Line { start_idx, end_idx, .. }) => match (self.sketch.points.get(start_idx), self.sketch.points.get(end_idx)) {
+                (Some(&a), Some(&b)) => self.grid_along(pos, a, b),
+                _ => pos,
+            },
+            _ => pos,
+        }
+    }
+
     fn best_snap_candidate(&self, raw_uv: DVec2) -> Option<SnapCandidate> {
         let point_r = self.view.px(POINT_SNAP_PX);
         let curve_r = self.view.px(CURVE_SNAP_PX);
@@ -1966,7 +1992,14 @@ impl ActiveSketchSession {
         };
 
         // 2. Geometry snaps ranked by screen distance + small priority bias.
-        if let Some(c) = self.best_snap_candidate(raw_uv) {
+        if let Some(mut c) = self.best_snap_candidate(raw_uv) {
+            // Along an axis of the sketch, or any level or upright line, the grid still counts.
+            // It is a line of the sketch once something was drawn on it.
+            match (&c.class, &c.external) {
+                (SnapClass::PlaneAxis, Some(ExternalRefEntity::Line { p0, p1, .. })) => c.pos = self.grid_along(c.pos, *p0, *p1),
+                (SnapClass::OnCurve, _) => c.pos = self.grid_on_curve(c.curve, c.pos),
+                _ => {}
+            }
             self.cursor_uv = Some((c.pos, true));
             self.active_snap = Some(c.kind.clone());
             self.last_snap = Some(SnapResult { kind: c.kind.clone(), pos: c.pos });
@@ -2067,6 +2100,7 @@ impl ActiveSketchSession {
                 .min_by(|a, b| a.0.total_cmp(&b.0))
                 .map(|(_, c, p)| (c, p))
         {
+            let pt = self.grid_on_curve(Some(c.id()), pt);
             self.cursor_uv = Some((pt, true));
             self.active_snap = Some(SnapKind::OnCurve(c.id()));
             self.last_snap = Some(SnapResult { kind: SnapKind::OnCurve(c.id()), pos: pt });
@@ -7086,6 +7120,27 @@ mod tests {
         } else {
             panic!("Expected line");
         }
+    }
+
+    #[test]
+    fn the_grid_counts_along_an_axis_of_the_sketch() {
+        let mut s = session();
+        s.set_refs(ProjectedSketchRefs::from_snapshot(0, PlaneFrame3::from_datum(DatumPlane::Top), &DocumentSnapshot::default(), false));
+        s.set_tool(SketchTool::Line);
+        for (raw, grid, snapped) in [([19.9, 0.05], Some(1.0), [20.0, 0.0]), ([0.05, -7.3], Some(0.5), [0.0, -7.5]), ([19.9, 0.05], None, [19.9, 0.0])] {
+            s.snap_grid_mm = grid;
+            s.update_cursor(DVec2::from_array(raw), 1.0);
+            assert_eq!(s.active_snap, Some(SnapKind::PlaneAxis));
+            assert!(s.cursor_uv.unwrap().0.distance(DVec2::from_array(snapped)) < 1e-9, "{:?}", s.cursor_uv);
+        }
+        // The same once the line is part of the sketch, here at a height off the grid.
+        s.set_refs(ProjectedSketchRefs::default());
+        s.sketch.points = vec![DVec2::new(-0.4, 5.3), DVec2::new(40.0, 5.3)];
+        s.sketch.curves = vec![SketchCurve::Line { id: 1, start_idx: 0, end_idx: 1 }];
+        s.snap_grid_mm = Some(1.0);
+        s.update_cursor(DVec2::new(12.4, 5.35), 1.0);
+        assert_eq!(s.active_snap, Some(SnapKind::OnCurve(1)));
+        assert!(s.cursor_uv.unwrap().0.distance(DVec2::new(12.0, 5.3)) < 1e-9, "{:?}", s.cursor_uv);
     }
 
     #[test]

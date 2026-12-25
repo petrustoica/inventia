@@ -17,6 +17,19 @@ pub const HELP: &str = r##"
 const SURFACE_OPS: [&str; 8] = ["Extrude", "Revolve", "Sweep", "Fill", "Offset", "Cut", "Thicken", "Sew"];
 const SHEET_OPS: [&str; 4] = ["Base", "Contour", "Flange", "FlatPattern"];
 
+/// Other obvious ways to write a value: axis "Z" for "WorldZ", a hole's style by its name alone.
+pub fn everyday_words(kind: &str, given: &Map<String, Value>) -> Map<String, Value> {
+    let mut o = given.clone();
+    if let Some(a) = o.get("axis").and_then(Value::as_str).map(str::to_uppercase).filter(|a| matches!(a.as_str(), "X" | "Y" | "Z")) {
+        o.insert("axis".into(), json!(format!("World{a}")));
+    }
+    if kind == "Hole" && !o.contains_key("head") && o.get("style").is_some_and(Value::is_string) {
+        let style = o.remove("style").unwrap_or_default();
+        o.insert("head".into(), style);
+    }
+    o
+}
+
 /// Default fields of a new feature; `None`: not one of the kinds here.
 pub fn defaults(kind: &str, given: &Map<String, Value>) -> Option<Result<Value, String>> {
     Some(match kind {
@@ -148,7 +161,9 @@ fn hole(snap: &DocumentSnapshot, given: &Map<String, Value>, full: &mut Map<Stri
     if d <= 0.0 {
         return Err("a Hole needs a screw or a diameter_mm".into());
     }
-    match text("head") {
+    // Another screw needs another head size.
+    let had = full.get("style").and_then(Value::as_object).and_then(|s| s.keys().next()).cloned();
+    match text("head").or(had.as_deref().filter(|_| size.is_some() && !given.contains_key("style"))) {
         None => {}
         Some("Plain") => drop(full.insert("style".into(), json!("Plain"))),
         Some("Counterbore") => drop(full.insert("style".into(), json!(size.map_or(HoleStyle::Counterbore { diameter_mm: d * 1.8, depth_mm: d }, ScrewSize::counterbore)))),

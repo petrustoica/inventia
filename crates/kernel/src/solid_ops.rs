@@ -947,6 +947,8 @@ pub(crate) fn apply_tools(
 }
 
 /// The tools of a hole feature; an error when they meet no part.
+pub(crate) const HOLE_MISSES: &str = "the holes do not meet any part; flip the direction or check the parts they apply to";
+
 pub(crate) fn hole_tools(
     hole: &inventia_protocol::HoleData,
     sketches: &HashMap<FeatureId, SketchData>,
@@ -956,7 +958,7 @@ pub(crate) fn hole_tools(
     let targets: Vec<&Body> = bodies.iter().filter(|b| b.3.has_solid() && (hole.merge_all || hole.target_parts.contains(&b.0))).collect();
     let tools = crate::hole::batch(hole, crate::hole::tools(hole, sketches, planes, &targets)?)?;
     if !tools.iter().any(|t| targets.iter().any(|b| b.3.intersects_or_touches(t))) {
-        return Err(KernelError::Occt("the holes do not meet any part; flip the direction or check the parts they apply to".into()));
+        return Err(KernelError::Occt(HOLE_MISSES.into()));
     }
     Ok(tools)
 }

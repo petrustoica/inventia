@@ -21,6 +21,19 @@ pub use crate::ui_state::ClientUiState;
 use crate::view_cube::draw_view_cube;
 use crate::widgets::WindowPlacement as _;
 
+/// A menu that opens above its button, for buttons at the bottom of the window: opened downwards
+/// it would be pushed up over the button, and a second click there would choose something.
+fn menu_above(ui: &egui::Ui, id: &str, button: &egui::Response, add: impl FnOnce(&mut egui::Ui)) {
+    let id = egui::Id::new(id);
+    if button.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(id));
+    }
+    egui::popup::popup_above_or_below_widget(ui, id, button, egui::AboveOrBelow::Above, egui::popup::PopupCloseBehavior::CloseOnClick, |ui| {
+        ui.set_min_width(170.0);
+        add(ui);
+    });
+}
+
 /// The `[+]` menu's "Create Part Studio / Assembly / Drawing / Simulation": a new tab of `kind` named
 /// "<Kind> <n>", `n` = tabs of that kind + 1.
 pub fn create_tab_request(tabs: &[StudioTabSummary], kind: StudioTabKind) -> ClientRequest {
@@ -268,6 +281,7 @@ pub fn draw_ui(
                     } else {
                         crate::assembly_drag::abandon_settle(ui_state);
                         rpc.send(ClientRequest::Undo);
+                        ui_state.status_banner = "Undone".into();
                     }
                 }
                 if ui.add_enabled(can_redo, egui::Button::new("Redo  (Ctrl+Y)")).clicked() {
@@ -317,6 +331,7 @@ pub fn draw_ui(
                 } else {
                     crate::assembly_drag::abandon_settle(ui_state);
                     rpc.send(ClientRequest::Undo);
+                    ui_state.status_banner = "Undone".into();
                 }
             }
             if ui.add_enabled(can_redo, egui::Button::new("Redo")).on_hover_text("Redo last undone change [Ctrl+Y]").clicked() {
@@ -444,7 +459,8 @@ pub fn draw_ui(
         ui.horizontal(|ui| {
             // Far left [+] tab creation menu
             let read_only = ui_state.is_read_only();
-            ui.add_enabled_ui(!read_only, |ui| egui::menu::menu_button(ui, "+", |ui| {
+            let plus = ui.add_enabled(!read_only, egui::Button::new("+")).on_hover_text("New tab");
+            menu_above(ui, "new_tab_menu", &plus, |ui| {
                 for (label, kind) in [
                     ("Create Part Studio", StudioTabKind::PartStudio),
                     ("Create Assembly", StudioTabKind::Assembly),
@@ -452,19 +468,17 @@ pub fn draw_ui(
                     ("Create Simulation", StudioTabKind::Simulation),
                 ] {
                     if ui.button(label).clicked() {
-                        ui.close_menu();
                         rpc.send(create_tab_request(&ui_state.snapshot.tabs, kind));
                     }
                 }
                 ui.separator();
                 if !ui_state.cloud.in_browser && ui.button("Import STEP File...").clicked() {
-                    ui.close_menu();
                     if let Some(path) = pick_open_step_dialog() {
                         ui_state.close_all_dialogs(rpc);
                         rpc.send(ClientRequest::ImportStep { path });
                     }
                 }
-            }));
+            });
 
             ui.separator();
 
@@ -501,19 +515,45 @@ pub fn draw_ui(
 
                 ui.separator();
 
+                let tabs = ui_state.snapshot.tabs.clone();
+                let active = ui_state.snapshot.active_tab_id;
+                let label = |tab: &inventia_protocol::StudioTabSummary| {
+                    let icon = match tab.kind {
+                        StudioTabKind::PartStudio => "[Part]",
+                        StudioTabKind::Assembly => "[Asm]",
+                        StudioTabKind::Drawing => "[Drw]",
+                        StudioTabKind::Simulation => "[Sim]",
+                    };
+                    format!("{icon} {}", tab.name)
+                };
+                // More tabs than fit: the row scrolls, and a list has them all.
+                let (crowded_key, active_key) = (egui::Id::new("tab_bar_crowded"), egui::Id::new("tab_bar_active"));
+                if ui.data(|d| d.get_temp::<bool>(crowded_key)).unwrap_or(false) {
+                    let all = ui.button(format!("All tabs ({}) ▲", tabs.len()));
+                    menu_above(ui, "all_tabs_menu", &all, |ui| {
+                        egui::ScrollArea::vertical().max_height(400.0).min_scrolled_height(400.0).show(ui, |ui| {
+                            for tab in &tabs {
+                                if ui.selectable_label(tab.id == active, label(tab)).clicked() && tab.id != active {
+                                    ui_state.close_all_dialogs(rpc);
+                                    rpc.send(ClientRequest::SelectTab { tab_id: tab.id });
+                                }
+                            }
+                        });
+                    });
+                }
+                let moved = ui.data(|d| d.get_temp::<inventia_protocol::StudioTabId>(active_key)) != Some(active);
+                ui.data_mut(|d| d.insert_temp(active_key, active));
+                ui.style_mut().always_scroll_the_only_direction = true;
+
                 // Left-to-right tabs list
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    let tabs = ui_state.snapshot.tabs.clone();
-                    for tab in tabs {
-                        let is_active = tab.id == ui_state.snapshot.active_tab_id;
-                        let icon = match tab.kind {
-                            StudioTabKind::PartStudio => "[Part]",
-                            StudioTabKind::Assembly => "[Asm]",
-                            StudioTabKind::Drawing => "[Drw]",
-                            StudioTabKind::Simulation => "[Sim]",
-                        };
-                        let label = format!("{icon} {}", tab.name);
-                        let resp = ui.selectable_label(is_active, label);
+                    let row = egui::ScrollArea::horizontal().id_salt("tab_row").auto_shrink([false, true]);
+                    let shown = row.scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| ui.horizontal(|ui| for tab in &tabs {
+                        let is_active = tab.id == active;
+                        let resp = ui.selectable_label(is_active, label(tab));
+                        if is_active && moved {
+                            resp.scroll_to_me(None);
+                        }
                         if resp.clicked() && !is_active {
                             ui_state.close_all_dialogs(rpc);
                             rpc.send(ClientRequest::SelectTab { tab_id: tab.id });
@@ -532,7 +572,9 @@ pub fn draw_ui(
                                 rpc.send(ClientRequest::DeleteTab { tab_id: tab.id });
                             }
                         });
-                    }
+                    }));
+                    let crowded = shown.content_size.x > shown.inner_rect.width() + 1.0;
+                    ui.data_mut(|d| d.insert_temp(crowded_key, crowded));
                 });
             });
         });
@@ -867,6 +909,64 @@ mod tests {
         assert_eq!(h.texts_equal("Ortho"), 1, "only the view cube button, now showing Ortho");
         drop(draw);
         assert!(s.cam.orthographic, "the view cube button switches to orthographic");
+    }
+
+    #[test]
+    fn a_second_click_on_plus_closes_its_menu_and_makes_no_tab() {
+        let mut s = studio();
+        let mut h = UiHarness::new();
+        let mut draw = |ctx: &egui::Context| draw_ui(ctx, &mut s.ui, &mut s.cam, &s.rpc, &mut s.launcher, &mut s.telemetry);
+        h.settle(&mut draw);
+        for _ in 0..3 {
+            h.click_exact_text("+", &mut draw);
+            h.settle(&mut draw);
+            let last = exact(&h, "Create Simulation");
+            assert!(last.bottom() < exact(&h, "+").top(), "above the button: {last:?}");
+            h.click_exact_text("+", &mut draw);
+            h.settle(&mut draw);
+            assert!(!h.has_text("Create Simulation"));
+        }
+        assert!(!s.rpc.take_queued().0.iter().any(|r| matches!(r, ClientRequest::CreateTab { .. })));
+        h.click_exact_text("+", |ctx| draw_ui(ctx, &mut s.ui, &mut s.cam, &s.rpc, &mut s.launcher, &mut s.telemetry));
+        h.settle(|ctx| draw_ui(ctx, &mut s.ui, &mut s.cam, &s.rpc, &mut s.launcher, &mut s.telemetry));
+        h.click_text("Create Simulation", |ctx| draw_ui(ctx, &mut s.ui, &mut s.cam, &s.rpc, &mut s.launcher, &mut s.telemetry));
+        assert!(s.rpc.take_queued().0.iter().any(|r| matches!(r, ClientRequest::CreateTab { .. })));
+    }
+
+    #[test]
+    fn the_undo_button_takes_the_last_message_away() {
+        let mut s = studio();
+        s.ui.connected = true;
+        s.ui.snapshot.undo_depth = 1;
+        s.ui.snapshot.can_undo = true;
+        s.ui.status_banner = "Also deleted: Sheet 1".into();
+        let mut h = UiHarness::new();
+        let mut draw = |ctx: &egui::Context| draw_ui(ctx, &mut s.ui, &mut s.cam, &s.rpc, &mut s.launcher, &mut s.telemetry);
+        h.settle(&mut draw);
+        assert!(h.has_text("Also deleted"));
+        h.click_exact_text("Undo", &mut draw);
+        h.settle(&mut draw);
+        assert!(!h.has_text("Also deleted"));
+        assert!(s.rpc.take_queued().0.iter().any(|r| matches!(r, ClientRequest::Undo)));
+    }
+
+    #[test]
+    fn many_tabs_leave_the_buttons_beside_them_alone() {
+        let mut s = studio();
+        s.ui.snapshot.tabs = (1..=14).map(|id| StudioTabSummary { id, name: format!("Part Studio {id}"), kind: StudioTabKind::PartStudio }).collect();
+        s.ui.snapshot.active_tab_id = 1;
+        let mut h = UiHarness::with_size(1000.0, 720.0);
+        let mut draw = |ctx: &egui::Context| draw_ui(ctx, &mut s.ui, &mut s.cam, &s.rpc, &mut s.launcher, &mut s.telemetry);
+        h.settle(&mut draw);
+        h.click_exact_text("Mass properties", &mut draw);
+        h.settle(&mut draw);
+        h.click_text("All tabs (14)", &mut draw);
+        h.settle(&mut draw);
+        h.click_text("Part Studio 13", &mut draw);
+        assert!(s.ui.mass_props_open);
+        let sent = s.rpc.take_queued().0;
+        let picked: Vec<_> = sent.iter().filter_map(|r| if let ClientRequest::SelectTab { tab_id } = r { Some(*tab_id) } else { None }).collect();
+        assert_eq!(picked, [13], "only from the list");
     }
 
     /// Rect of the first painted text equal to `text`.

@@ -141,6 +141,11 @@ pub fn draw_datum_rows(ui: &mut egui::Ui, ui_state: &mut ClientUiState, mut came
                 )
             {
                 // Taken as a line of the open sketch.
+            } else if resp.clicked()
+                && let Some(plane) = kind.plane()
+                && ui_state.modelling_dialog.as_mut().is_some_and(|d| d.click_datum_plane(plane, rpc))
+            {
+                ui_state.overlay_dirty = true;
             } else if resp.clicked() || (resp.secondary_clicked() && !selected) {
                 let toggle = resp.clicked() && (ui_state.ctrl_held || ui_state.shift_held || ui.input(|i| i.modifiers.command || i.modifiers.shift));
                 click_datum(ui_state, kind, toggle);

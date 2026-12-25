@@ -83,6 +83,20 @@ fn a_hole_that_misses_says_so() {
     assert!(error(f).contains("do not meet any part"));
 }
 
+#[test]
+fn a_hole_that_points_away_from_the_part_says_so() {
+    let mut d = Doc::new(plate(40.0, 30.0, 10.0));
+    let top = face(&d.ok()[0], [0.0, 0.0, 1.0]);
+    let plane = SketchPlaneRef::PlanarFace { source_face_id: top.face_id, frame: inventia_math::PlaneFrame3::from_origin_normal(glam::DVec3::new(20.0, 15.0, 10.0), glam::DVec3::Z), pin: Default::default() };
+    for (flip, fails) in [(false, false), (true, true)] {
+        let mut h = hole(HolePlacement::Plane { plane: plane.clone(), at_mm: vec![[0.0, 0.0]] }, 6.0);
+        h.flip = flip;
+        d.features.truncate(2);
+        d.features.push(FeatureNode::Hole(h));
+        assert_eq!(d.build().last_error.is_some_and(|e| e.contains("flip the direction")), fails, "flip {flip}");
+    }
+}
+
 // ---------------------------------------------------------------- lofts
 
 fn loft(sections: Vec<LoftSection>) -> LoftData {

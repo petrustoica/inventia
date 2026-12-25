@@ -265,7 +265,8 @@ pub fn draw_tools(ui: &mut egui::Ui, ui_state: &ClientUiState) -> Option<ToolAct
         ui.add(egui::Separator::default().spacing(6.0));
         egui::menu::menu_button(ui, "More ▼", |ui| {
             ui.set_min_width(190.0);
-            egui::ScrollArea::vertical().max_height((ui.ctx().screen_rect().height() - 120.0).max(120.0)).show(ui, |ui| {
+            let room = (ui.ctx().screen_rect().height() - 120.0).max(120.0);
+            egui::ScrollArea::vertical().max_height(room).min_scrolled_height(room).show(ui, |ui| {
                 let mut group = "";
                 for t in &list[shown..] {
                     if t.group != group {

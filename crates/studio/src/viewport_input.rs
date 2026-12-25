@@ -2829,6 +2829,7 @@ pub fn handle_shortcut(
         KeyCode::KeyZ if modifiers.control_key() => {
             crate::assembly_drag::abandon_settle(ui_state);
             rpc.send(ClientRequest::Undo);
+            ui_state.status_banner = "Undone".into();
         }
         // Copy/paste duplicates assembly instances only; Part Studios have no part duplication.
         KeyCode::KeyC if modifiers.control_key() => {
@@ -3025,7 +3026,7 @@ pub fn delete_selection(ui_state: &mut ClientUiState, rpc: &RpcClientHandle) -> 
         (1, 0) => "Deleted 1 item".to_string(),
         (_, 0) => format!("Deleted {n} items"),
         _ => {
-            let text = format!("Also deleted, because it was built on that sketch: {}. Ctrl+Z brings everything back.", also.join(", "));
+            let text = format!("Also deleted, because it was built on that sketch: {}, and what only worked on its parts. Ctrl+Z brings everything back.", also.join(", "));
             ui_state.cloud.toast(crate::collab::state::ToastKind::Info, text.clone());
             text
         }

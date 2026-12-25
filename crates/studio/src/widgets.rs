@@ -624,9 +624,13 @@ impl WindowPlacement for egui::Window<'_> {
         // tab) and leaves it in the corner afterwards: put it back when the size changes again.
         let home_key = Id::new(("dialog_home", at.file(), at.line(), at.column()));
         let screen = ctx.screen_rect().size();
-        let home = ctx.data(|d| d.get_temp::<(egui::Pos2, egui::Vec2)>(home_key));
-        if let Some((pos, seen)) = home
-            && seen != screen
+        let home = ctx.data(|d| d.get_temp::<(egui::Pos2, egui::Vec2, egui::Pos2)>(home_key));
+        // One that was not dragged away from its usual place also follows that place (the tree
+        // beside it can get wider).
+        let usual = dialog_pos(ctx);
+        let home = home.map(|(pos, seen, was)| (if pos.distance(was) < 2.0 { usual } else { pos }, seen, was));
+        if let Some((pos, seen, was)) = home
+            && (seen != screen || was != usual)
         {
             window = window.current_pos(pos);
         }
@@ -637,7 +641,7 @@ impl WindowPlacement for egui::Window<'_> {
         })?;
         let (layer, rect) = (shown.response.layer_id, shown.response.rect);
         let pos = home.map(|h| h.0).filter(|_| !ctx.input(|i| i.pointer.any_down())).unwrap_or(rect.min);
-        ctx.data_mut(|d| d.insert_temp(home_key, (pos, screen)));
+        ctx.data_mut(|d| d.insert_temp(home_key, (pos, screen, usual)));
         match (dragged_window_edges(ctx, layer), pointer) {
             (Some(side), Some(p)) => {
                 let previous = ctx.data(|d| d.get_temp::<(egui::LayerId, ResizeLimit)>(key)).map(|(_, l)| l).filter(|l| l.side == side);

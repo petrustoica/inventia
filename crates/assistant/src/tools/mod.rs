@@ -1198,9 +1198,10 @@ fn plane_arg(snap: &DocumentSnapshot, v: &Value) -> Result<SketchPlaneRef, Strin
 /// `FeatureNode`. An existing id starts from that feature, so only changed fields are needed.
 fn complete_feature(snap: &DocumentSnapshot, raw: &Map<String, Value>) -> Result<FeatureNode, String> {
     let (kind, given) = match raw.iter().collect::<Vec<_>>().as_slice() {
-        [(k, Value::Object(o))] => (k.as_str(), o),
+        [(k, Value::Object(o))] => (k.as_str(), modelling::everyday_words(k, o)),
         _ => return Err("feature must have exactly one key, the kind, e.g. {\"Extrude\": {...}}".into()),
     };
+    let given = &given;
     let id = given.get("id").and_then(Value::as_u64).unwrap_or(0);
     let mut full = if id != 0 {
         let old = snap.features.iter().find(|f| f.id() == id).ok_or_else(|| format!("there is no feature {id} in this tab"))?;

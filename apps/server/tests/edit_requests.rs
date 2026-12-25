@@ -56,6 +56,29 @@ fn hiding_all_sketches_is_one_request_that_rebuilds_nothing() {
     assert_eq!(hidden(&shown), 2);
 }
 
+/// What only worked on the parts of a deleted feature goes too; what still has a part stays.
+#[test]
+fn deleting_a_sketch_takes_the_features_on_its_parts_along() {
+    let mut engine = ServerEngine::default();
+    let (first, _) = cube(&mut engine, 0.0);
+    cube(&mut engine, 30.0);
+    let s = snap(&mut engine, ClientRequest::GetSnapshot);
+    let edge = |i: usize, last: bool| {
+        let p = &s.parts[i];
+        let mut lines = p.mesh.edges.iter().filter(|e| e.points_mm.len() == 2);
+        let e = if last { lines.next_back() } else { lines.next() }.unwrap();
+        inventia_protocol::EdgeRef { part_id: p.part_id, edge_id: e.edge_id, local_edge_index: e.local_edge_index, midpoint_mm: [0, 1, 2].map(|k| f64::from(e.points_mm[0][k] + e.points_mm[1][k]) * 0.5), pin: Default::default() }
+    };
+    for (name, edges) in [("On the first", vec![edge(0, false)]), ("On both", vec![edge(0, true), edge(1, true)])] {
+        let f = inventia_protocol::FilletData { id: 0, name: name.into(), edges, radius_mm: 1.0 };
+        assert_eq!(snap(&mut engine, ClientRequest::UpsertFeature { feature: FeatureNode::Fillet(f) }).last_error, None);
+    }
+    let s = snap(&mut engine, ClientRequest::DeleteFeature { feature_id: first });
+    let names: Vec<_> = s.features.iter().map(|f| f.name().to_string()).collect();
+    assert_eq!(names, ["Sketch at 30", "Cube", "On both"]);
+    assert_eq!(snap(&mut engine, ClientRequest::Undo).last_error, None);
+}
+
 #[test]
 fn joined_steps_are_undone_and_redone_together() {
     let mut engine = ServerEngine::default();
