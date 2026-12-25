@@ -3,6 +3,8 @@
 use inventia_math::{DatumPlane, DVec2, DVec3, PlaneFrame3, SketchConstraint, SketchCurve, SketchRegion};
 use serde::{Deserialize, Serialize};
 
+use crate::modelling::*;
+
 pub type FeatureId = u64;
 pub type FaceId = u32;
 pub type EdgeId = u32;
@@ -139,12 +141,14 @@ pub struct FaceRef {
     pub face_id: FaceId,
     pub centroid_mm: [f64; 3],
     pub normal: [f64; 3],
+    #[serde(default)]
+    pub pin: FacePin,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum SketchPlaneRef {
     Datum(DatumPlane),
-    PlanarFace { source_face_id: FaceId, frame: PlaneFrame3 },
+    PlanarFace { source_face_id: FaceId, frame: PlaneFrame3, #[serde(default)] pin: FacePin },
     CustomPlane { plane_id: FeatureId, frame: PlaneFrame3 },
 }
 
@@ -295,6 +299,14 @@ pub struct SketchSegment {
 pub struct RegionRef {
     pub sketch_id: FeatureId,
     pub region_index: u32,
+    #[serde(default)]
+    pub pin: RegionPin,
+}
+
+impl RegionRef {
+    pub fn new(sketch_id: FeatureId, region_index: u32) -> Self {
+        Self { sketch_id, region_index, pin: RegionPin::default() }
+    }
 }
 
 pub const IMPRINT_DISABLED_SENTINEL: u32 = u32::MAX;
@@ -564,6 +576,8 @@ pub struct EdgeRef {
     pub edge_id: EdgeId,
     pub local_edge_index: u32,
     pub midpoint_mm: [f64; 3],
+    #[serde(default)]
+    pub pin: EdgePin,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -763,9 +777,103 @@ pub enum FeatureNode {
     CustomScript(CustomScriptData),
     /// Assembly tabs only: a Part Studio sketch placed as a display reference.
     AssemblySketch(AssemblySketchData),
+    Hole(HoleData),
+    Loft(LoftData),
+    Surface(SurfaceData),
+    SheetMetal(SheetMetalData),
+    Frame(FrameData),
 }
 
 impl FeatureNode {
+    /// Sketches the feature is made from.
+    pub fn used_sketches(&self) -> Vec<FeatureId> {
+        let mut out: Vec<FeatureId> = Vec::new();
+        match self {
+            Self::Extrude(e) => {
+                out.push(e.sketch_id);
+                out.extend(e.selected_regions.iter().map(|r| r.sketch_id));
+            }
+            Self::Revolve(r) => {
+                out.push(r.sketch_id);
+                out.extend(r.selected_regions.iter().map(|r| r.sketch_id));
+                if let RevolveAxis::SketchLine { sketch_id, .. } = r.axis {
+                    out.push(sketch_id);
+                }
+            }
+            Self::Sweep(s) => {
+                out.extend([s.profile_sketch_id, s.path_sketch_id]);
+                out.extend(s.selected_regions.iter().map(|r| r.sketch_id));
+            }
+            Self::Hole(h) => {
+                if let HolePlacement::Sketch { sketch_id, .. } = h.placement {
+                    out.push(sketch_id);
+                }
+            }
+            Self::Loft(l) => out.extend(l.sections.iter().filter_map(|s| match s {
+                LoftSection::Sketch { sketch_id, .. } | LoftSection::Point { sketch_id, .. } => Some(*sketch_id),
+                LoftSection::Face(_) | LoftSection::Edges(_) => None,
+            })),
+            Self::Surface(s) => match &s.op {
+                SurfaceOp::Extrude { curves, .. } | SurfaceOp::Fill { curves } => out.push(curves.sketch_id),
+                SurfaceOp::Revolve { curves, axis, .. } => {
+                    out.push(curves.sketch_id);
+                    if let RevolveAxis::SketchLine { sketch_id, .. } = axis {
+                        out.push(*sketch_id);
+                    }
+                }
+                SurfaceOp::Sweep { curves, path } => out.extend([curves.sketch_id, path.sketch_id]),
+                SurfaceOp::Offset { .. } | SurfaceOp::Cut { .. } | SurfaceOp::Thicken { .. } | SurfaceOp::Sew { .. } => {}
+            },
+            Self::SheetMetal(s) => match &s.op {
+                SheetMetalOp::Base { sketch_id, .. } | SheetMetalOp::Contour { sketch_id, .. } => out.push(*sketch_id),
+                SheetMetalOp::Flange { .. } | SheetMetalOp::FlatPattern { .. } => {}
+            },
+            Self::Frame(f) => out.extend(f.paths.iter().map(|p| p.sketch_id)),
+            Self::Plane(_) | Self::Sketch(_) | Self::Fillet(_) | Self::Chamfer(_) | Self::Mirror(_) | Self::Boolean(_) | Self::ImportStep(_)
+            | Self::Derived(_) | Self::CustomScript(_) | Self::AssemblySketch(_) => {}
+        }
+        out.retain(|id| *id != 0);
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// The plane feature this one stands on.
+    pub fn used_plane(&self) -> Option<FeatureId> {
+        let plane = match self {
+            Self::Plane(p) => &p.base,
+            Self::Sketch(s) => &s.plane,
+            Self::Mirror(m) => &m.mirror_plane,
+            Self::CustomScript(s) => &s.plane,
+            Self::Hole(HoleData { placement: HolePlacement::Plane { plane, .. }, .. }) => plane,
+            Self::Surface(SurfaceData { op: SurfaceOp::Cut { tool: CutTool::Plane(plane), .. }, .. }) => plane,
+            _ => return None,
+        };
+        if let SketchPlaneRef::CustomPlane { plane_id, .. } = plane { Some(*plane_id) } else { None }
+    }
+
+    /// How the feature's solid meets the parts that are there; `None`: it only changes parts, or
+    /// always makes new ones.
+    pub fn mode(&self) -> Option<ExtrudeMode> {
+        match self {
+            Self::Extrude(e) => Some(e.mode),
+            Self::Revolve(r) => Some(r.mode),
+            Self::Sweep(s) => Some(s.mode),
+            Self::CustomScript(s) => Some(s.mode),
+            Self::Loft(l) if !l.surface => Some(l.mode),
+            Self::Surface(SurfaceData { op: SurfaceOp::Thicken { mode, .. }, .. }) => Some(*mode),
+            Self::Hole(_) => Some(ExtrudeMode::Remove),
+            _ => None,
+        }
+    }
+
+    /// May change how many parts there are.
+    pub fn changes_part_count(&self) -> bool {
+        self.mode() == Some(ExtrudeMode::New)
+            || matches!(self, Self::Mirror(_) | Self::Boolean(_) | Self::Loft(LoftData { surface: true, .. }) | Self::Surface(_) | Self::Frame(_))
+            || matches!(self, Self::SheetMetal(s) if !matches!(s.op, SheetMetalOp::Flange { .. }))
+    }
+
     pub fn id(&self) -> FeatureId {
         match self {
             Self::Plane(p) => p.id,
@@ -781,6 +889,11 @@ impl FeatureNode {
             Self::Derived(d) => d.id,
             Self::CustomScript(fs) => fs.id,
             Self::AssemblySketch(a) => a.id,
+            Self::Hole(f) => f.id,
+            Self::Loft(f) => f.id,
+            Self::Surface(f) => f.id,
+            Self::SheetMetal(f) => f.id,
+            Self::Frame(f) => f.id,
         }
     }
 
@@ -799,6 +912,11 @@ impl FeatureNode {
             Self::Derived(d) => d.id = id,
             Self::CustomScript(fs) => fs.id = id,
             Self::AssemblySketch(a) => a.id = id,
+            Self::Hole(f) => f.id = id,
+            Self::Loft(f) => f.id = id,
+            Self::Surface(f) => f.id = id,
+            Self::SheetMetal(f) => f.id = id,
+            Self::Frame(f) => f.id = id,
         }
     }
 
@@ -824,6 +942,11 @@ impl FeatureNode {
             Self::Derived(d) => &d.name,
             Self::CustomScript(fs) => &fs.name,
             Self::AssemblySketch(a) => &a.name,
+            Self::Hole(f) => &f.name,
+            Self::Loft(f) => &f.name,
+            Self::Surface(f) => &f.name,
+            Self::SheetMetal(f) => &f.name,
+            Self::Frame(f) => &f.name,
         }
     }
 
@@ -842,6 +965,11 @@ impl FeatureNode {
             Self::Derived(d) => &mut d.name,
             Self::CustomScript(fs) => &mut fs.name,
             Self::AssemblySketch(a) => &mut a.name,
+            Self::Hole(f) => &mut f.name,
+            Self::Loft(f) => &mut f.name,
+            Self::Surface(f) => &mut f.name,
+            Self::SheetMetal(f) => &mut f.name,
+            Self::Frame(f) => &mut f.name,
         }
     }
 }

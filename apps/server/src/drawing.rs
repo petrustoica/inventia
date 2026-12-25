@@ -18,7 +18,7 @@ use inventia_protocol::{
     AssemblyInstance, DrawingAnchor, DrawingAnnotation, DrawingAnnotationGeometry, DrawingAnnotationKind,
     DrawingMeasure, DrawingSnap, PartBody,
     DrawingCurve, DrawingDef, DrawingDimension, DrawingDimensionKind, DrawingExportFormat, DrawingSheet, DrawingView,
-    DrawingViewDirection, DrawingViewGeometry, DrawingViewSource, FeatureId, FeatureNode, RevolveAxis, ServerResponse, SketchData,
+    DrawingViewDirection, DrawingViewGeometry, DrawingViewSource, FeatureId, FeatureNode, ServerResponse, SketchData,
     StudioTabId, StudioTabKind,
 };
 
@@ -550,29 +550,7 @@ fn dimension_text(kind: DrawingDimensionKind, value: f64) -> String {
 
 /// Sketches that build geometry (profiles / paths / revolve axes of solid features).
 fn consumed_sketches(features: &[FeatureNode]) -> HashSet<FeatureId> {
-    let mut out = HashSet::new();
-    for f in features {
-        match f {
-            FeatureNode::Extrude(e) => {
-                out.insert(e.sketch_id);
-                out.extend(e.selected_regions.iter().map(|r| r.sketch_id));
-            }
-            FeatureNode::Revolve(r) => {
-                out.insert(r.sketch_id);
-                out.extend(r.selected_regions.iter().map(|r| r.sketch_id));
-                if let RevolveAxis::SketchLine { sketch_id, .. } = &r.axis {
-                    out.insert(*sketch_id);
-                }
-            }
-            FeatureNode::Sweep(s) => {
-                out.insert(s.profile_sketch_id);
-                out.insert(s.path_sketch_id);
-                out.extend(s.selected_regions.iter().map(|r| r.sketch_id));
-            }
-            _ => {}
-        }
-    }
-    out
+    features.iter().flat_map(FeatureNode::used_sketches).collect()
 }
 
 /// 3D geometry of one sketch dimension.

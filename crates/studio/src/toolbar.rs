@@ -11,6 +11,7 @@ use inventia_render::OrbitCamera;
 use crate::collab::state::ToastKind;
 use crate::rpc_client::RpcClientHandle;
 use crate::sketch_session::{ActiveSketchSession, SketchTool};
+use crate::modelling_dialog::Kind;
 use crate::ui_state::{AssemblyPatternDialogState, ClientUiState, SweepDialogState};
 
 /// Green of the one button that completes the current work ("Finish sketch").
@@ -132,6 +133,8 @@ const PART: &[Tool] = &[
     tool("Create", "Extrude", "E", "Give a sketch thickness, or cut a hole with it", |s, _, rpc| s.open_extrude_dialog(rpc)),
     tool("Create", "Revolve", "", "Turn a sketch around an axis: shafts, pulleys, cups", |s, _, rpc| s.open_revolve_dialog(rpc)),
     tool("Create", "Sweep", "", "Pull a sketch along a path: pipes, handles", |s, _, _| s.editing_sweep = Some(SweepDialogState::default())),
+    tool("Create", "Loft", "", "A shape that changes from one outline to the next", |s, _, rpc| s.open_modelling_dialog(Kind::Loft, rpc)),
+    tool("Shape", "Hole", "", "Drilled holes: plain, counterbored, countersunk or for a thread", |s, _, rpc| s.open_modelling_dialog(Kind::Hole, rpc)),
     tool("Shape", "Fillet", "", "Round edges", |s, _, _| s.open_fillet_dialog()),
     tool("Shape", "Chamfer", "", "Bevel edges", |s, _, _| s.open_chamfer_dialog()),
     tool("Shape", "Mirror", "", "Mirror bodies across a plane", |s, _, _| s.open_mirror_dialog()),
@@ -141,6 +144,23 @@ const PART: &[Tool] = &[
     tool("Reference", "Plane", "P", "A new plane to sketch on: offset, at an angle, through points", |s, _, _| s.open_plane_dialog()),
     tool("Reference", "Mate reference", "", "A named spot on the part where other parts attach in an assembly", |s, _, _| s.creating_mate_reference_part_studio = true),
     tool("Reference", "Derived part", "", "Use a part from another tab or document here", |s, _, _| s.open_derived_dialog()),
+    tool("Sheet metal", "Sheet", "", "A flat plate from a sketch: the start of a folded part", |s, _, rpc| s.open_modelling_dialog(Kind::SheetBase, rpc)),
+    tool("Sheet metal", "Contour flange", "", "A folded strip that follows sketch lines; corners become bends", |s, _, rpc| s.open_modelling_dialog(Kind::Contour, rpc)),
+    tool("Sheet metal", "Flange", "", "Fold a wall up from an edge of a plate", |s, _, rpc| s.open_modelling_dialog(Kind::Flange, rpc)),
+    tool("Sheet metal", "Flat pattern", "", "The unfolded part, for laser cutting", |s, _, rpc| s.open_modelling_dialog(Kind::FlatPattern, rpc)),
+    tool("Frames", "Frame", "", "Tubes, angles and beams along sketch lines, with trimmed corners", |s, _, rpc| s.open_modelling_dialog(Kind::Frame, rpc)),
+    toggle(
+        for_viewers(tool("Frames", "Cut list", "", "How many pieces of which profile and length to saw", |s, _, _| s.cut_list_open = !s.cut_list_open)),
+        |s| s.cut_list_open,
+    ),
+    tool("Surfaces", "Surface extrude", "", "Pull lines or edges into a wall without thickness", |s, _, rpc| s.open_modelling_dialog(Kind::SurfaceExtrude, rpc)),
+    tool("Surfaces", "Surface revolve", "", "Turn lines around an axis into a surface", |s, _, rpc| s.open_modelling_dialog(Kind::SurfaceRevolve, rpc)),
+    tool("Surfaces", "Surface sweep", "", "Pull lines along a path into a surface", |s, _, rpc| s.open_modelling_dialog(Kind::SurfaceSweep, rpc)),
+    tool("Surfaces", "Fill", "", "A patch over a closed loop of lines or edges", |s, _, rpc| s.open_modelling_dialog(Kind::Fill, rpc)),
+    tool("Surfaces", "Surface offset", "", "Copy faces of a part, in place or at a distance", |s, _, rpc| s.open_modelling_dialog(Kind::Offset, rpc)),
+    tool("Surfaces", "Split", "", "Cut parts or surfaces with a plane or another surface", |s, _, rpc| s.open_modelling_dialog(Kind::Split, rpc)),
+    tool("Surfaces", "Thicken", "", "Give a surface a thickness: it becomes a solid", |s, _, rpc| s.open_modelling_dialog(Kind::Thicken, rpc)),
+    tool("Surfaces", "Sew", "", "Join surfaces; a closed skin becomes a solid", |s, _, rpc| s.open_modelling_dialog(Kind::Sew, rpc)),
 ];
 
 macro_rules! mate {
@@ -182,7 +202,10 @@ pub fn tools(ui_state: &ClientUiState) -> &'static [Tool] {
 /// What to do for things that have no tool of their own, by the word people search for.
 pub fn how_to(query: &str) -> Option<&'static str> {
     const HOW: &[(&[&str], &str)] = &[
-        (&["hole", "drill", "cut", "pocket"], "Hole or pocket: Sketch on a face, draw the shape, then Extrude with \"Remove (Cut)\"."),
+        (&["cut", "pocket"], "Pocket: Sketch on a face, draw the shape, then Extrude with \"Remove (Cut)\"."),
+        (&["drill", "bore", "screw", "thread", "tap"], "Hole: click the faces or sketch points where the holes go, then choose the screw."),
+        (&["weld", "tube", "beam", "truss"], "Welded frame: draw its lines in sketches, then Frame. Cut list shows what to saw."),
+        (&["bend", "fold", "unfold"], "Folded part: Sheet for the plate, Flange for its walls, Flat pattern to unfold it."),
         (&["shell", "hollow"], "Hollow part: Sketch the inside on the top face, then Extrude with \"Remove (Cut)\", less deep than the part."),
         (&["pattern", "repeat", "copy", "array"], "Repeat shapes inside a sketch (Linear / Circular pattern), or parts inside an Assembly."),
         (&["round", "corner"], "Round edges: click them, then Fillet."),

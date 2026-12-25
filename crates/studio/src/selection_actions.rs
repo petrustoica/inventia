@@ -225,6 +225,7 @@ mod tests {
             mesh: Default::default(),
             material: None,
             mass_props: Default::default(),
+            info: Default::default(),
         }
     }
 

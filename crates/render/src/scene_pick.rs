@@ -667,6 +667,7 @@ impl PickScene {
             edge_id: e.edge_id,
             local_edge_index: e.local_edge_index,
             midpoint_mm: midpoint.to_array(),
+            pin: Default::default(),
         }
     }
 

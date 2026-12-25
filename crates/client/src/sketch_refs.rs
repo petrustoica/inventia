@@ -213,7 +213,7 @@ impl ProjectedSketchRefs {
         show_datums: bool,
     ) -> Self {
         let (active_sketch_id, sketch_frame, host_face_id) = match &sketch.plane {
-            SketchPlaneRef::PlanarFace { source_face_id, frame } if sketch.imprint_face() => {
+            SketchPlaneRef::PlanarFace { source_face_id, frame, .. } if sketch.imprint_face() => {
                 (sketch.id, *frame, Some(*source_face_id))
             }
             _ => (sketch.id, sketch.plane.frame(), None),

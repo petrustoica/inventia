@@ -2216,6 +2216,7 @@ name = "inventia-kernel"
 version = "0.0.1"
 dependencies = [
  "cc",
+ "glam",
  "inventia-math",
  "inventia-protocol",
  "inventia-script",

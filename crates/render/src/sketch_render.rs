@@ -47,6 +47,7 @@ pub fn append_sketch(
             let rref = RegionRef {
                 sketch_id: sketch.id,
                 region_index: region.index,
+                pin: Default::default(),
             };
             let is_sel = overlay.selected_regions.contains(&rref);
             let is_hov = overlay.hovered_region == Some(rref);

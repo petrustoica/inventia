@@ -424,11 +424,14 @@ extern "C" int occt_compute_mass_props(
 
         out_props->volume_mm3 = std::fabs(vprops.Mass());
         out_props->surface_area_mm2 = std::fabs(sprops.Mass());
-        gp_Pnt com = vprops.CentreOfMass();
+        const bool solid = TopExp_Explorer(handle->shape, TopAbs_SOLID).More();
+        // An open surface encloses nothing.
+        if (!solid) out_props->volume_mm3 = 0.0;
+        gp_Pnt com = solid ? vprops.CentreOfMass() : sprops.CentreOfMass();
         out_props->center_of_mass_mm[0] = com.X();
         out_props->center_of_mass_mm[1] = com.Y();
         out_props->center_of_mass_mm[2] = com.Z();
-        gp_Mat mat = vprops.MatrixOfInertia();
+        gp_Mat mat = solid ? vprops.MatrixOfInertia() : gp_Mat(0, 0, 0, 0, 0, 0, 0, 0, 0);
         for (int r = 0; r < 3; ++r) {
             for (int c = 0; c < 3; ++c) {
                 out_props->inertia_at_com_mm5[r][c] = mat.Value(r + 1, c + 1);

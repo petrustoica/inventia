@@ -66,6 +66,8 @@ enum : uint64_t {
     ROLE_FACE_SIDE = 0xFA5D,
     ROLE_IMPORT = 0x1A90,
     ROLE_REGION = 0x2E61,
+    ROLE_INDEX = 0x1DE5,
+    ROLE_OFFSET = 0x0FF5,
 };
 
 constexpr uint32_t AGE_UNNAMED = 0xFFFFFFFFu;
@@ -175,6 +177,7 @@ inline void resolve_faces(const TopoDS_Shape& shape, NameMap& names) {
                 return a < b;
             });
             for (size_t j = 1; j < grp.size(); ++j) {
+                nm[grp[j]].whole = nm[grp[j]].whole_key();
                 nm[grp[j]].key = mix(nm[grp[j]].key, mix(ROLE_DUP, j));
             }
         }
@@ -239,6 +242,8 @@ struct SubIds {
     std::vector<SubName> edge_names;
     /// Features of the (first two) faces of each edge.
     std::vector<std::array<uint64_t, 2>> edge_makers;
+    /// Lowest and highest name of the faces around each edge ({0, 0} = no face).
+    std::vector<std::array<uint64_t, 2>> edge_faces;
     std::vector<uint32_t> edge_ids;
 
     int edge_index_of_id(uint32_t local_id) const {
@@ -294,12 +299,14 @@ inline SubIds compute_ids(const TopoDS_Shape& shape, const NameMap& resolved_or_
     const int ne = ids.edges.Extent();
     ids.edge_names.resize(ne);
     ids.edge_makers.assign(ne, {0, 0});
+    ids.edge_faces.assign(ne, {0, 0});
     std::vector<char> active(ne, 0);
     for (int i = 0; i < ne; ++i) {
         const TopoDS_Edge& e = TopoDS::Edge(ids.edges(i + 1));
         if (BRep_Tool::Degenerated(e) || is_seam(e, ef)) continue;
         active[i] = 1;
         uint64_t lo = UINT64_MAX, hi = 0;
+        uint64_t whole_lo = UINT64_MAX, whole_hi = 0;
         uint32_t age = 0;
         bool any = false;
         int k = ef.FindIndex(e);
@@ -310,6 +317,8 @@ inline SubIds compute_ids(const TopoDS_Shape& shape, const NameMap& resolved_or_
                 const SubName& fn = ids.face_names[fi - 1];
                 lo = std::min(lo, fn.key);
                 hi = std::max(hi, fn.key);
+                whole_lo = std::min(whole_lo, fn.whole_key());
+                whole_hi = std::max(whole_hi, fn.whole_key());
                 age = std::max(age, fn.age);
                 auto& by = ids.edge_makers[i];
                 if (by[0] == 0) by[0] = fn.maker;
@@ -319,6 +328,7 @@ inline SubIds compute_ids(const TopoDS_Shape& shape, const NameMap& resolved_or_
         }
         if (any) {
             ids.edge_names[i] = SubName{mix(ROLE_EDGE, mix(lo, hi)), age};
+            ids.edge_faces[i] = {whole_lo, whole_hi};
         } else {
             auto m = edge_mid_key(e);
             uint64_t key = mix(mix(ROLE_EDGE, static_cast<uint64_t>(std::get<0>(m))), mix(static_cast<uint64_t>(std::get<1>(m)), static_cast<uint64_t>(std::get<2>(m))));
@@ -560,6 +570,20 @@ inline std::vector<std::pair<TopoDS_Shape, uint64_t>> remap_edge_tags(const std:
         } catch (...) {}
     }
     return out;
+}
+
+/// Names what is still unnamed by its position in `shape` (makers that list their faces in a
+/// fixed order but record no history for some of them).
+inline void name_rest(NameMap& out, const TopoDS_Shape& shape, const SubName& feat) {
+    ShapeIndex faces;
+    TopExp::MapShapes(shape, TopAbs_FACE, faces);
+    // Counted in size_t on purpose: with an int index, optimised MSVC 14.44 builds asked the map
+    // for a negative one.
+    const size_t n = faces.Size();
+    for (size_t i = 1; i <= n; ++i) {
+        const TopoDS_Shape& f = faces(i);
+        if (out.find(f) == out.end()) out.emplace(f, derive(feat, ROLE_INDEX, i));
+    }
 }
 
 } // namespace naming

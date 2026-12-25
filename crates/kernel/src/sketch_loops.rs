@@ -189,6 +189,31 @@ pub fn build_exact_classified_wire(sketch: &SketchData, classified: &ClassifiedL
 /// keep their ids when the sketch geometry moves. Segments of one entity split by intersections
 /// share a tag (the shim tells them apart geometrically).
 pub fn profile_segment_tags(sketch: &SketchData, wire: &ExactClassifiedWire) -> Vec<u64> {
+    segment_curves(sketch, wire)
+        .into_iter()
+        .map(|c| match c {
+            SegmentCurve::Curve(id) => curve_tag(sketch, id),
+            SegmentCurve::Segment(i) => splitmix64(sketch.id ^ splitmix64((2 << 32) | i as u64)),
+            SegmentCurve::Unknown => 0,
+        })
+        .collect()
+}
+
+/// Naming tag of a sketch curve.
+pub(crate) fn curve_tag(sketch: &SketchData, id: u32) -> u64 {
+    splitmix64(sketch.id ^ splitmix64((1 << 32) | u64::from(id)))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum SegmentCurve {
+    Curve(u32),
+    /// Index into `SketchData::segments`.
+    Segment(usize),
+    Unknown,
+}
+
+/// The sketch entity each profile segment of `wire` lies on.
+pub(crate) fn segment_curves(sketch: &SketchData, wire: &ExactClassifiedWire) -> Vec<SegmentCurve> {
     const TOL: f64 = 1e-5;
     let pts = &sketch.points;
     let pt = |i: usize| pts.get(i).copied();
@@ -228,8 +253,6 @@ pub fn profile_segment_tags(sketch: &SketchData, wire: &ExactClassifiedWire) -> 
         let sweep = |from: f64, to: f64| (to - from).rem_euclid(tau);
         if ccw { sweep(a0, ap) <= sweep(a0, a1) + 1e-6 } else { sweep(ap, a0) <= sweep(a1, a0) + 1e-6 }
     };
-    let tag = |kind: u64, id: u64| splitmix64(sketch.id ^ splitmix64((kind << 32) | id));
-
     wire.segs
         .iter()
         .map(|s| {
@@ -241,7 +264,7 @@ pub fn profile_segment_tags(sketch: &SketchData, wire: &ExactClassifiedWire) -> 
                         && on_line(p, q, a)
                         && on_line(p, q, b)
                     {
-                        return tag(1, u64::from(id));
+                        return SegmentCurve::Curve(id);
                     }
                 }
                 for (i, seg) in sketch.segments.iter().enumerate() {
@@ -249,12 +272,12 @@ pub fn profile_segment_tags(sketch: &SketchData, wire: &ExactClassifiedWire) -> 
                         && on_line(p, q, a)
                         && on_line(p, q, b)
                     {
-                        return tag(2, i as u64);
+                        return SegmentCurve::Segment(i);
                     }
                 }
-                0
+                SegmentCurve::Unknown
             } else {
-                let Some((center, radius)) = seg_circle(s) else { return 0 };
+                let Some((center, radius)) = seg_circle(s) else { return SegmentCurve::Unknown };
                 let probe = if s.kind == 2 { center + DVec2::new(radius, 0.0) } else { DVec2::from_array(s.pmid) };
                 for c in &curves {
                     let hit = match **c {
@@ -273,16 +296,16 @@ pub fn profile_segment_tags(sketch: &SketchData, wire: &ExactClassifiedWire) -> 
                         SketchCurve::Line { .. } => false,
                     };
                     if hit {
-                        return tag(1, u64::from(c.id()));
+                        return SegmentCurve::Curve(c.id());
                     }
                 }
-                0
+                SegmentCurve::Unknown
             }
         })
         .collect()
 }
 
-fn splitmix64(mut x: u64) -> u64 {
+pub(crate) fn splitmix64(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);

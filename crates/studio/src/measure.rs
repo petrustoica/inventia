@@ -246,6 +246,7 @@ pub(crate) mod tests {
             mass_props: Default::default(),
             transparent: false,
             mate_references: Vec::new(),
+            info: Default::default(),
         }
     }
 
@@ -269,7 +270,7 @@ pub(crate) mod tests {
         assert!((b.2.expect("c") - DVec3::new(5.0, -5.0, 25.0)).length() < 1e-9);
 
         // Edges resolve per instance too.
-        let eref = EdgeRef { part_id: 1, edge_id: 3, local_edge_index: 0, midpoint_mm: [0.0; 3] };
+        let eref = EdgeRef { part_id: 1, edge_id: 3, local_edge_index: 0, midpoint_mm: [0.0; 3], pin: Default::default() };
         let ea = resolve_measure_entity(&ui, &edge_entity(EdgeKey::instance(1, 3), eref)).expect("edge 1");
         let eb = resolve_measure_entity(&ui, &edge_entity(EdgeKey::instance(2, 3), eref)).expect("edge 2");
         assert!((ea.2.expect("c") - eb.2.expect("c")).length() > 24.0);

@@ -620,12 +620,24 @@ impl WindowPlacement for egui::Window<'_> {
                 }
             }
         }
+        // egui pushes a window into view when the screen gets small (minimized, a hidden browser
+        // tab) and leaves it in the corner afterwards: put it back when the size changes again.
+        let home_key = Id::new(("dialog_home", at.file(), at.line(), at.column()));
+        let screen = ctx.screen_rect().size();
+        let home = ctx.data(|d| d.get_temp::<(egui::Pos2, egui::Vec2)>(home_key));
+        if let Some((pos, seen)) = home
+            && seen != screen
+        {
+            window = window.current_pos(pos);
+        }
         let shown = window.show(ctx, |ui| {
             let r = add(ui);
             fill_resized(ui);
             r
         })?;
         let (layer, rect) = (shown.response.layer_id, shown.response.rect);
+        let pos = home.map(|h| h.0).filter(|_| !ctx.input(|i| i.pointer.any_down())).unwrap_or(rect.min);
+        ctx.data_mut(|d| d.insert_temp(home_key, (pos, screen)));
         match (dragged_window_edges(ctx, layer), pointer) {
             (Some(side), Some(p)) => {
                 let previous = ctx.data(|d| d.get_temp::<(egui::LayerId, ResizeLimit)>(key)).map(|(_, l)| l).filter(|l| l.side == side);

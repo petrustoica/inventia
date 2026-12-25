@@ -14,6 +14,9 @@ use inventia_protocol::{
 use crate::KernelError;
 use crate::memo::{self, Key, Op};
 
+mod bodies;
+pub use bodies::{Curve3, SheetEdge};
+
 #[repr(C)]
 struct OcctShapeHandle {
     _private: [u8; 0],

@@ -46,9 +46,10 @@ fn cube(engine: &mut ServerEngine, x: f64) -> (u64, u64) {
 fn hiding_all_sketches_is_one_request_that_rebuilds_nothing() {
     let mut engine = ServerEngine::default();
     let ids: Vec<u64> = [0.0, 20.0, 40.0].map(|x| cube(&mut engine, x).0).to_vec();
-    let before = snap(&mut engine, ClientRequest::GetSnapshot);
-    let after = snap(&mut engine, ClientRequest::SetFeatureVisibility { feature_ids: ids.clone(), visible: false });
     let hidden = |s: &DocumentSnapshot| s.features.iter().filter(|f| matches!(f, FeatureNode::Sketch(s) if !s.visible)).count();
+    assert_eq!(hidden(&snap(&mut engine, ClientRequest::GetSnapshot)), 3, "a sketch hides when a feature is made from it");
+    let before = snap(&mut engine, ClientRequest::SetFeatureVisibility { feature_ids: ids.clone(), visible: true });
+    let after = snap(&mut engine, ClientRequest::SetFeatureVisibility { feature_ids: ids.clone(), visible: false });
     assert_eq!((hidden(&before), hidden(&after)), (0, 3));
     assert!(before.parts.iter().zip(&after.parts).all(|(a, b)| SharedMesh::ptr_eq(&a.mesh, &b.mesh)), "the bodies are the same ones");
     let shown = snap(&mut engine, ClientRequest::SetFeatureVisibility { feature_ids: ids[..1].to_vec(), visible: true });

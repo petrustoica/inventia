@@ -119,6 +119,7 @@ fn part_material_travels_on_parts_requests_saved_tabs_and_studies() {
         mass_props: Default::default(),
         transparent: false,
         mate_references: Vec::new(),
+        info: Default::default(),
     };
     let snap = DocumentSnapshot { parts: vec![part.clone()], ..Default::default() };
     assert_eq!(through_frame(&snap).parts, vec![part]);

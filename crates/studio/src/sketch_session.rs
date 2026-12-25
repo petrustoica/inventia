@@ -6998,6 +6998,7 @@ mod tests {
             material: None,
             mate_references: Vec::new(),
             mass_props: inventia_protocol::PartMassProps::default(),
+            info: Default::default(),
         });
         let refs = ProjectedSketchRefs::from_snapshot(0, PlaneFrame3::from_datum(DatumPlane::Top), &snapshot, true);
         assert!(
@@ -8190,6 +8191,7 @@ mod tests {
             material: None,
             mate_references: Vec::new(),
             mass_props: inventia_protocol::PartMassProps::default(),
+            info: Default::default(),
         });
         snapshot
     }

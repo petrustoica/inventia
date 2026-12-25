@@ -1001,7 +1001,7 @@ mod tests {
         sk.regions = session.sketch.regions.clone();
         let disc = sk.regions.iter().find(|r| r.holes_ccw.is_empty()).unwrap().index;
         sk.curves.retain(|c| matches!(c, inventia_math::SketchCurve::Circle { .. }));
-        sk.plane = inventia_protocol::SketchPlaneRef::PlanarFace { source_face_id: 3, frame: Default::default() };
+        sk.plane = inventia_protocol::SketchPlaneRef::PlanarFace { source_face_id: 3, frame: Default::default(), pin: Default::default() };
         s.ui.snapshot.features = vec![inventia_protocol::FeatureNode::Sketch(sk)];
         s.ui.open_extrude_dialog(&s.rpc);
         let picked: Vec<u32> = s.ui.extrude_dialog.as_ref().unwrap().selected_regions.iter().map(|r| r.region_index).collect();

@@ -217,7 +217,7 @@ fn chamfer_on_a_moved_hole_rim_follows_the_hole() {
     let rims = rim_edges(part(&before), DVec2::new(15.0, 20.0), 4.0);
     let (top_rim, z) = rims[1];
     assert_eq!(z, 10);
-    let edge = EdgeRef { part_id: 1, edge_id: top_rim, local_edge_index: top_rim % 10_000, midpoint_mm: [11.0, 20.0, 10.0] };
+    let edge = EdgeRef { part_id: 1, edge_id: top_rim, local_edge_index: top_rim % 10_000, midpoint_mm: [11.0, 20.0, 10.0], pin: Default::default() };
     let chamfer = FeatureNode::Chamfer(ChamferData {
         id: 5,
         name: "Chamfer 5".into(),

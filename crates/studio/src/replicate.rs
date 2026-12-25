@@ -707,7 +707,7 @@ mod tests {
         ui.snapshot.assembly_mates = vec![seed];
         ui.selected_instance_ids = vec![2];
         ui.assembly_replicate_dialog = Some(ReplicateDialogState::from_selection(&ui));
-        let rim = |edge_id, local_edge_index| EdgeRef { part_id: 1, edge_id, local_edge_index, midpoint_mm: [0.0; 3] };
+        let rim = |edge_id, local_edge_index| EdgeRef { part_id: 1, edge_id, local_edge_index, midpoint_mm: [0.0; 3], pin: Default::default() };
 
         assert!(hover_edge_allowed(&mut ui, 3, &rim(4, 1)), "same radius as the seed hole");
         assert!(!hover_edge_allowed(&mut ui, 3, &rim(5, 2)), "a smaller hole does not fit the screw");
@@ -768,7 +768,7 @@ mod tests {
         assert_eq!(s.seed_face, 0, "no hole face");
         assert_eq!(s.edge.map(|e| (e.edge_id, e.local_edge_index)), Some((4, 1)));
         ui.assembly_replicate_dialog = Some(dlg);
-        let rim = |edge_id, local_edge_index| EdgeRef { part_id: 1, edge_id, local_edge_index, midpoint_mm: [0.0; 3] };
+        let rim = |edge_id, local_edge_index| EdgeRef { part_id: 1, edge_id, local_edge_index, midpoint_mm: [0.0; 3], pin: Default::default() };
 
         assert!(hover_edge_allowed(&mut ui, 3, &rim(4, 1)));
         assert!(!hover_edge_allowed(&mut ui, 1, &rim(4, 1)), "the seed's own rim");

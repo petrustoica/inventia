@@ -986,6 +986,7 @@ mod tests {
             mass_props: Default::default(),
             transparent: false,
             mate_references: vec![],
+            info: Default::default(),
         }
     }
 

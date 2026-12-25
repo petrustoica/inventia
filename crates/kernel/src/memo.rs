@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use inventia_math::{DVec3, PlaneFrame3};
-use inventia_protocol::{BRepSceneMesh, EdgeRef, FeatureId, PartId, PartIdEntry, PartMassProps};
+use inventia_protocol::{BRepSceneMesh, BendLine, EdgeRef, FaceRef, FeatureId, PartId, PartIdEntry, PartMassProps};
 
 use crate::KernelError;
 use crate::occt_ffi::OcctShape;
@@ -79,6 +79,26 @@ pub(crate) enum Op {
     Tessellate,
     TessellateAdaptive,
     MassProps,
+    FindEdges,
+    FindFace,
+    HasSolid,
+    Curves,
+    EdgeCurves,
+    JoinCurves,
+    FaceBorders,
+    Point,
+    CurvesExtrude,
+    CurvesRevolve,
+    CurvesSweep,
+    CurvesFill,
+    Loft,
+    OffsetFaces,
+    Thicken,
+    Split,
+    PlaneFace,
+    Sew,
+    ExplodeBodies,
+    Unfold,
 }
 
 #[derive(Clone)]
@@ -88,6 +108,9 @@ enum Value {
     Flag(bool),
     Mesh(Arc<BRepSceneMesh>),
     Props(PartMassProps),
+    Edges(Vec<(usize, EdgeRef)>),
+    Face(Option<(FaceRef, bool)>),
+    Flat(OcctShape, Vec<BendLine>, f64),
 }
 
 #[derive(Default)]
@@ -188,6 +211,35 @@ pub(crate) fn props(key: Key, run: impl FnOnce() -> Result<PartMassProps, Kernel
     Ok(p)
 }
 
+pub(crate) fn edges(key: Key, run: impl FnOnce() -> Result<Vec<(usize, EdgeRef)>, KernelError>) -> Result<Vec<(usize, EdgeRef)>, KernelError> {
+    if let Some(Value::Edges(e)) = recall(&key) {
+        return Ok(e);
+    }
+    let e = run()?;
+    keep(key, Value::Edges(e.clone()));
+    Ok(e)
+}
+
+pub(crate) fn face(key: Key, run: impl FnOnce() -> Option<(FaceRef, bool)>) -> Option<(FaceRef, bool)> {
+    if let Some(Value::Face(f)) = recall(&key) {
+        return f;
+    }
+    let f = run();
+    keep(key, Value::Face(f));
+    f
+}
+
+type Flat = (OcctShape, Vec<BendLine>, f64);
+
+pub(crate) fn flat(key: Key, run: impl FnOnce() -> Result<Flat, KernelError>) -> Result<Flat, KernelError> {
+    if let Some(Value::Flat(s, b, t)) = recall(&key) {
+        return Ok((s, b, t));
+    }
+    let (s, b, t) = run()?;
+    keep(key, Value::Flat(s.clone(), b.clone(), t));
+    Ok((s, b, t))
+}
+
 /// Which part id each feature gave its n-th new part. A part keeps its id for as long as the
 /// feature that made it exists, whatever happens to the features before it; an id is never
 /// given to another part. Saved with the tab ([`PartIdEntry`]).
@@ -213,6 +265,11 @@ impl PartIds {
         ids
     }
 
+    /// Fresh ids above `highest` (for work that is thrown away).
+    pub(crate) fn after(highest: PartId) -> Self {
+        Self { highest, ..Self::default() }
+    }
+
     /// Sorted by feature, then index.
     pub fn entries(&self) -> Vec<PartIdEntry> {
         let mut out: Vec<PartIdEntry> =
@@ -229,7 +286,13 @@ impl PartIds {
 
     /// Id of the current feature's next new part.
     pub fn next(&mut self) -> PartId {
-        let key = (self.feature, self.made.len() as u32);
+        self.next_for(self.made.len() as u32)
+    }
+
+    /// Id of the part the current feature makes for `slot`: a number that stays with the thing the
+    /// part is made from, whatever is added or removed before it.
+    pub(crate) fn next_for(&mut self, slot: u32) -> PartId {
+        let key = (self.feature, slot);
         let highest = &mut self.highest;
         let id = *self.given.entry(key).or_insert_with(|| {
             *highest += 1;

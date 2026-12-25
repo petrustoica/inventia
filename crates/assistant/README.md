@@ -8,6 +8,7 @@ Shared by `inventia-mcp` and the chat; the list, the rules for references, repor
 - `node.rs`: `NodeLink`, a TCP connection to a node on this computer (`Ping` barrier per call).
 - `geometry.rs`, `sketch.rs`, `picture.rs`: references and measurements, `add_sketch` shapes, PNG pictures without a GPU.
 - `find.rs`: the search for faces and edges behind `get_geometry` and every `{"find": {...}}`. `batch.rs`, `measure.rs`, `study.rs` (`make_drawing`, `simulate`), `versions.rs`: the tools of these names.
+- `modelling.rs`: short forms of holes, lofts, surfaces, sheet metal and frames (`complete`), screws and profiles by name, the cut list; `without_pins` leaves the kernel's reference notes out of answers.
 - `script.rs`: `add_script`. New code is sent as `RegisterCustomScript`, which also trusts exactly that source in the node, so it needs `allow_scripts`. Changing only parameters sends no code. `script_api` returns `inventia_script::runtime::SCRIPT_API_MD`.
 - `GUIDE` (`lib.rs`): the working rules every agent gets.
 

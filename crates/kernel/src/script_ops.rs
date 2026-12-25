@@ -390,7 +390,7 @@ fn select_edges(local: &Local, shape: &OcctShape, sel: &Value) -> Result<Vec<Edg
             continue;
         }
         if edge_matches(local, sel, &p)? {
-            out.push(EdgeRef { part_id: 0, edge_id: 0, local_edge_index: 0, midpoint_mm: mid.to_array() });
+            out.push(EdgeRef { part_id: 0, edge_id: 0, local_edge_index: 0, midpoint_mm: mid.to_array(), pin: Default::default() });
         }
     }
     Ok(out)

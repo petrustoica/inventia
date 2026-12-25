@@ -79,8 +79,11 @@ impl ViewportScene {
         // Replicate dialog targets highlight like selected faces (they are not selection:
         // Delete must not remove their instances).
         let replicate_targets = ui.assembly_replicate_dialog.iter().flat_map(|d| d.targets.iter());
+        // So does what is in the selection boxes of an open dialog.
+        let part = |(part_id, id): (inventia_protocol::PartId, u32)| (DrawableKind::Part { tab_id: tab, part_id }, id);
+        let (picked_faces, picked_edges) = ui.modelling_dialog.as_ref().map(|d| d.picked()).unwrap_or_default();
         let faces: Vec<(DrawableKind, u32)> =
-            ui.selected_faces.iter().chain(replicate_targets).map(|k| (kind(k.owner), k.face_id)).collect();
+            ui.selected_faces.iter().chain(replicate_targets).map(|k| (kind(k.owner), k.face_id)).chain(picked_faces.into_iter().map(part)).collect();
         // Picked replicate rims (circular edge targets) highlight like selected edges.
         let replicate_edges = ui
             .assembly_replicate_dialog
@@ -88,7 +91,7 @@ impl ViewportScene {
             .flat_map(|d| d.edge_targets.iter())
             .map(|t| (DrawableKind::Instance { instance_id: t.instance_id }, t.edge_id));
         let edges: Vec<(DrawableKind, u32)> =
-            ui.selected_edges.iter().map(|k| (kind(k.owner), k.edge_id)).chain(replicate_edges).collect();
+            ui.selected_edges.iter().map(|k| (kind(k.owner), k.edge_id)).chain(replicate_edges).chain(picked_edges.into_iter().map(part)).collect();
         self.scene.sync(&SceneSyncInput {
             generation: self.generation,
             drawables,

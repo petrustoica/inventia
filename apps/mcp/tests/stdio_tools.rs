@@ -868,3 +868,103 @@ fn a_finished_part_is_drawn_studied_and_versioned() {
 fn inventia_script_python_missing() -> bool {
     !["python", "python3"].iter().any(|p| Command::new(p).arg("--version").output().is_ok_and(|o| o.status.success()))
 }
+
+fn new_studio(mcp: &mut Mcp) {
+    ok(mcp, "create_tab", json!({ "name": "Next", "kind": "PartStudio" }));
+}
+
+fn feature(mcp: &mut Mcp, f: Value) -> Value {
+    let r = short(mcp, "upsert_feature", json!({ "feature": f }));
+    assert_eq!(r["changes"]["ok"], true, "{r}");
+    r
+}
+
+fn sketch(mcp: &mut Mcp, plane: &str, shape: Value) -> Value {
+    short(mcp, "add_sketch", json!({ "plane": plane, "shapes": [shape] }))["feature_id"].clone()
+}
+
+/// Volumes of the parts, by name.
+fn volumes(mcp: &mut Mcp) -> Vec<(String, f64)> {
+    let s = short(mcp, "get_snapshot", json!({}));
+    s["parts"].as_array().unwrap().iter().map(|p| (p["name"].as_str().unwrap().into(), p["volume_mm3"].as_f64().unwrap_or(0.0))).collect()
+}
+
+/// An agent makes holes, lofts, surfaces, a folded box and a frame with the short forms.
+#[test]
+fn holes_lofts_surfaces_sheets_and_frames_are_made_in_short_form() {
+    let (_node, mut mcp, _dir) = session("modelling");
+    let m = &mut mcp;
+    // Holes for M6 screws, then threads instead.
+    let s = sketch(m, "Top", json!({ "rect": { "center": [0, 0], "width": 60, "height": 40 } }));
+    feature(m, json!({ "Extrude": { "sketch_id": s, "depth_mm": 10 } }));
+    let top = short(m, "get_geometry", json!({ "kind": "face", "direction": "+z" }));
+    let top = top["faces"][0].as_str().unwrap().split_whitespace().next().unwrap().trim_end_matches(':').to_string();
+    let h = feature(m, json!({ "Hole": { "plane": top, "at_mm": [[-20, 0, 10], [20, 0, 10]], "screw": "M6" } }));
+    let area = |d: f64| std::f64::consts::PI * d * d / 4.0;
+    assert!((volumes(m)[0].1 - (24000.0 - 2.0 * 10.0 * area(6.6))).abs() < 1.0);
+    feature(m, json!({ "Hole": { "id": h["feature_id"], "screw": "M6", "fit": "Tapped", "depth_mm": 6, "tip_angle_deg": 0 } }));
+    assert!((volumes(m)[0].1 - (24000.0 - 2.0 * 6.0 * area(5.0))).abs() < 1.0);
+    let snap = short(m, "get_snapshot", json!({ "feature_ids": [h["feature_id"]] })).to_string();
+    assert!(snap.contains("M6x1") && !snap.contains("\"pin\""), "{snap}");
+
+    // A loft from a square to a smaller one.
+    new_studio(m);
+    let a = sketch(m, "Top", json!({ "rect": { "center": [0, 0], "width": 20, "height": 20 } }));
+    let up = feature(m, json!({ "Plane": { "base": "Top", "offset_mm": 30 } }))["feature_id"].to_string();
+    let b = sketch(m, &up, json!({ "rect": { "center": [0, 0], "width": 10, "height": 10 } }));
+    feature(m, json!({ "Loft": { "sections": [a, b], "ruled": true } }));
+    assert!((volumes(m)[0].1 - 7000.0).abs() < 1.0);
+
+    // A skin, thickened; then split in two.
+    new_studio(m);
+    let l = sketch(m, "Top", json!({ "polyline": { "points": [[-10, 0], [20, 0]], "closed": false } }));
+    let r = feature(m, json!({ "Surface": { "op": "Extrude", "curves": l, "depth_mm": 10 } }));
+    let skin = &r["changes"]["parts"][0]["added"];
+    assert!(skin["surface"] == true && near(&skin["area_mm2"], 300.0), "{r}");
+    feature(m, json!({ "Surface": { "op": "Thicken", "part_id": skin["part_id"], "thickness_mm": 2, "symmetric": true } }));
+    let part = short(m, "get_snapshot", json!({}))["parts"][0]["part_id"].clone();
+    feature(m, json!({ "Surface": { "op": "Cut", "targets": [part], "tool": "Right", "keep": "Both" } }));
+    feature(m, json!({ "Plane": { "base": "Top", "offset_mm": 4 } }));
+
+    // A bracket, folded and flat.
+    new_studio(m);
+    let s = sketch(m, "Top", json!({ "rect": { "center": [30, 20], "width": 60, "height": 40 } }));
+    let r = feature(m, json!({ "SheetMetal": { "op": "Base", "sketch_id": s, "thickness_mm": 2, "radius_mm": 3 } }));
+    let plate = r["changes"]["parts"][0]["added"]["part_id"].clone();
+    let edges = json!({ "find": { "kind": "edge", "type": "line", "direction": "y", "near": [60, 20, 2], "limit": 1 } });
+    feature(m, json!({ "SheetMetal": { "op": "Flange", "edges": edges, "length_mm": 25 } }));
+    let r = feature(m, json!({ "SheetMetal": { "op": "FlatPattern", "part_id": plate, "k_factor": 0.4 } }));
+    let flat = &r["changes"]["parts"][0]["added"];
+    let bend = std::f64::consts::FRAC_PI_2 * 3.8;
+    assert!(near(&flat["size_mm"][0], 80.0 + bend) && flat["bends"].as_array().unwrap().len() == 1, "{r}");
+
+    // A table frame with its cut list.
+    new_studio(m);
+    let s = sketch(m, "Top", json!({ "rect": { "center": [0, 0], "width": 500, "height": 300 } }));
+    feature(m, json!({ "Frame": { "paths": [s], "profile": "Square tube 40x40x3" } }));
+    let legs = json!([[[-250, -150, 0], [-250, -150, -400]], [[250, 150, 0], [250, 150, -400]]]);
+    feature(m, json!({ "Frame": { "lines_mm": legs, "profile": "round tube 33.7x2.6" } }));
+    let snap = short(m, "get_snapshot", json!({}));
+    let list = snap["cut_list"].as_array().unwrap();
+    assert!(list.len() == 3 && list.iter().any(|l| l.as_str().unwrap().starts_with("2 x Square tube 40x40x3, 540.0 mm, ends cut 45.0 / 45.0")), "{snap}");
+    // Without its sketch the frame goes too, the legs stay.
+    short(m, "delete_items", json!({ "feature_ids": [s] }));
+    assert_eq!(volumes(m).len(), 2);
+}
+
+#[test]
+fn mistakes_in_short_forms_are_explained() {
+    let (_node, mut mcp, _dir) = session("modelling-errors");
+    for (f, says) in [
+        (json!({ "Hole": { "sketch_id": 5 } }), "screw or a diameter_mm"),
+        (json!({ "Hole": { "sketch_id": 5, "screw": "M7" } }), "unknown screw"),
+        (json!({ "Hole": { "screw": "M6" } }), "needs sketch_id"),
+        (json!({ "Surface": { "curves": 5 } }), "needs an op: Extrude"),
+        (json!({ "SheetMetal": { "op": "Flange", "edges": [], "length_mm": 5, "height": 3 } }), "unknown field \"height\""),
+        (json!({ "SheetMetal": { "op": "FlatPattern", "part_id": 4 } }), "there is no part 4"),
+        (json!({ "Frame": { "paths": [5], "profile": "Pipe" } }), "unknown profile"),
+    ] {
+        let r = mcp.tool("upsert_feature", json!({ "feature": f }));
+        assert!(is_error(&r) && text(&r).contains(says), "{f}: {}", text(&r));
+    }
+}

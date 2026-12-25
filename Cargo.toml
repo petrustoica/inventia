@@ -53,5 +53,9 @@ inventia-assistant = { path = "crates/assistant" }
 [profile.dev]
 opt-level = 1
 
+# Tests check the C++ as it ships: optimised builds have gone wrong where plain ones did not.
+[profile.dev.package.inventia-kernel]
+opt-level = 3
+
 [profile.dev.package."*"]
 opt-level = 2

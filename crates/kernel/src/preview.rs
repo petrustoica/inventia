@@ -250,6 +250,37 @@ pub fn evaluate_preview_feature(
                 .ok();
             (mesh, is_cut)
         }
+        FeatureNode::Hole(_) | FeatureNode::Loft(_) | FeatureNode::Surface(_) | FeatureNode::SheetMetal(_) | FeatureNode::Frame(_) => {
+            let bodies: Vec<solid_ops::Body> = cached_bodies.iter().map(|b| (b.0, b.1.clone(), b.2, b.3.clone())).collect();
+            match new_shapes(feature, bodies, cached_sketches, cached_planes) {
+                Ok((shapes, is_cut)) if !shapes.is_empty() => {
+                    let whole = OcctShape::make_compound(&shapes.iter().collect::<Vec<_>>());
+                    (whole.and_then(|s| s.tessellate(PREVIEW_LINEAR_DEFLECTION, PREVIEW_ANGULAR_DEFLECTION)).ok(), is_cut)
+                }
+                _ => (None, false),
+            }
+        }
         _ => (None, false),
     }
+}
+
+/// What a feature adds (or cuts away, `true`), for showing before it is applied.
+fn new_shapes(
+    feature: &FeatureNode,
+    mut bodies: Vec<solid_ops::Body>,
+    sketches: &HashMap<FeatureId, SketchData>,
+    planes: &HashMap<FeatureId, PlaneFrame3>,
+) -> Result<(Vec<OcctShape>, bool), crate::KernelError> {
+    let before: HashMap<PartId, u64> = bodies.iter().map(|b| (b.0, b.3.tag())).collect();
+    let ids = &mut crate::memo::PartIds::after(bodies.iter().map(|b| b.0).max().unwrap_or(0));
+    let none = |_: PartId| false;
+    match feature {
+        FeatureNode::Hole(h) => return Ok((solid_ops::hole_tools(h, sketches, planes, &bodies)?, true)),
+        FeatureNode::Loft(l) => return Ok((vec![crate::surfacing::loft(l, sketches, &bodies)?], !l.surface && l.mode == ExtrudeMode::Remove)),
+        FeatureNode::Frame(f) => return Ok((crate::frame::build(f, sketches, &bodies, &HashMap::new())?.into_iter().map(|m| m.0.0).collect(), false)),
+        FeatureNode::Surface(s) => solid_ops::apply_surface(&mut bodies, s, sketches, planes, &none, ids)?,
+        FeatureNode::SheetMetal(s) => solid_ops::apply_sheet_metal(&mut bodies, s, sketches, &mut HashMap::new(), ids)?,
+        _ => {}
+    }
+    Ok((bodies.into_iter().filter(|b| before.get(&b.0) != Some(&b.3.tag())).map(|b| b.3).collect(), false))
 }

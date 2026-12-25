@@ -82,6 +82,9 @@ fn main() {
     println!("cargo:rerun-if-changed=csrc/occt_ops.cpp");
     println!("cargo:rerun-if-changed=csrc/occt_mesh.cpp");
     println!("cargo:rerun-if-changed=csrc/occt_drawing.cpp");
+    println!("cargo:rerun-if-changed=csrc/occt_refs.cpp");
+    println!("cargo:rerun-if-changed=csrc/occt_surfaces.cpp");
+    println!("cargo:rerun-if-changed=csrc/occt_sheet.cpp");
     println!("cargo:rerun-if-env-changed=OCCT_ROOT");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -108,6 +111,9 @@ fn compile_shim(inc_dir: &Path) {
         .file("csrc/occt_ops.cpp")
         .file("csrc/occt_mesh.cpp")
         .file("csrc/occt_drawing.cpp")
+        .file("csrc/occt_refs.cpp")
+        .file("csrc/occt_surfaces.cpp")
+        .file("csrc/occt_sheet.cpp")
         .warnings(false)
         .compile("inventia_occt_shim");
 }

@@ -325,6 +325,9 @@ pub struct ClientUiState {
     pub chamfer_dialog: Option<ChamferDialogState>,
     pub mirror_dialog: Option<MirrorDialogState>,
     pub boolean_dialog: Option<BooleanDialogState>,
+    /// Hole, loft, surface, sheet metal or frame being made or edited.
+    pub modelling_dialog: Option<crate::modelling_dialog::ModellingDialog>,
+    pub cut_list_open: bool,
     pub derived_dialog: Option<DerivedDialogState>,
     pub insert_part_dialog: Option<InsertPartDialogState>,
     pub assembly_mate_dialog: Option<AssemblyMateDialogState>,
@@ -567,7 +570,7 @@ fn outer_regions(sketch: &SketchData) -> Vec<RegionRef> {
         })
     };
     let kept = regions.iter().filter(|r| !in_a_hole(r));
-    kept.map(|r| RegionRef { sketch_id: sketch.id, region_index: r.index }).collect()
+    kept.map(|r| RegionRef { sketch_id: sketch.id, region_index: r.index, pin: Default::default() }).collect()
 }
 
 /// Whether the outline of `r` was drawn in the sketch, rather than taken over from the face the
@@ -630,6 +633,8 @@ impl ClientUiState {
             chamfer_dialog: None,
             mirror_dialog: None,
             boolean_dialog: None,
+            modelling_dialog: None,
+            cut_list_open: false,
             derived_dialog: None,
             insert_part_dialog: None,
             assembly_mate_dialog: None,
@@ -1263,6 +1268,7 @@ impl ClientUiState {
             || self.chamfer_dialog.is_some()
             || self.mirror_dialog.is_some()
             || self.boolean_dialog.is_some()
+            || self.modelling_dialog.is_some()
             || self.derived_dialog.is_some()
             || self.insert_part_dialog.is_some()
             || self.assembly_mate_dialog.is_some()
@@ -1302,6 +1308,7 @@ impl ClientUiState {
         self.chamfer_dialog = None;
         self.mirror_dialog = None;
         self.boolean_dialog = None;
+        self.modelling_dialog = None;
         self.derived_dialog = None;
         self.insert_part_dialog = None;
         self.assembly_mate_dialog = None;
@@ -1511,6 +1518,7 @@ impl ClientUiState {
                     face_id,
                     centroid_mm: [origin.x, origin.y, origin.z],
                     normal: [normal.x, normal.y, normal.z],
+                    pin: Default::default(),
                 });
             }
         }
@@ -1529,6 +1537,7 @@ impl ClientUiState {
                 face_id,
                 centroid_mm: [origin.x, origin.y, origin.z],
                 normal: [normal.x, normal.y, normal.z],
+                pin: Default::default(),
             });
         }
         None
@@ -1547,6 +1556,7 @@ impl ClientUiState {
             Some(SketchPlaneRef::PlanarFace {
                 source_face_id: fid,
                 frame: PlaneFrame3::from_origin_normal(origin, normal),
+                pin: Default::default(),
             })
         } else if let Some(pid) = self.selected_custom_plane
             && let Some(pl) = self.snapshot.features.iter().find_map(|f| match f {
@@ -1863,6 +1873,7 @@ impl ClientUiState {
             SketchPlaneRef::PlanarFace {
                 source_face_id: fid,
                 frame: PlaneFrame3::from_origin_normal(origin, normal),
+                pin: Default::default(),
             }
         } else if let Some(pid) = self.selected_custom_plane
             && let Some(pl) = self.snapshot.features.iter().find_map(|f| match f {
@@ -2088,11 +2099,15 @@ impl ClientUiState {
             || self.chamfer_dialog.is_some()
             || self.mirror_dialog.is_some()
             || self.boolean_dialog.is_some()
+            || self.modelling_dialog.is_some()
             || self.editing_sweep.is_some()
     }
 
     /// Label of the `[Preview]` tree row of the open feature dialog (`None` = no dialog).
     pub fn preview_row_label(&self) -> Option<String> {
+        if let Some(d) = &self.modelling_dialog {
+            return Some(format!("[Preview] {}{}", d.feature.name(), if d.editing() { " (editing)" } else { "" }));
+        }
         let (tag, editing) = if let Some(d) = &self.extrude_dialog {
             ("Extrude", d.editing_feature_id)
         } else if let Some(d) = &self.revolve_dialog {
@@ -2226,6 +2241,7 @@ impl ClientUiState {
         self.chamfer_dialog = None;
         self.mirror_dialog = None;
         self.boolean_dialog = None;
+        self.modelling_dialog = None;
         self.derived_dialog = None;
         self.insert_part_dialog = None;
         self.assembly_mate_dialog = None;
@@ -2251,6 +2267,7 @@ impl ClientUiState {
             || self.chamfer_dialog.as_ref().is_some_and(|d| d.editing_feature_id.is_some())
             || self.mirror_dialog.as_ref().is_some_and(|d| d.editing_feature_id.is_some())
             || self.boolean_dialog.as_ref().is_some_and(|d| d.editing_feature_id.is_some())
+            || self.modelling_dialog.as_ref().is_some_and(crate::modelling_dialog::ModellingDialog::editing)
             || self.derived_dialog.as_ref().is_some_and(|d| d.editing_feature_id.is_some())
             || self.editing_sweep.as_ref().is_some_and(|d| d.editing_feature_id.is_some())
     }
@@ -2384,6 +2401,7 @@ mod tests {
     fn test_make_face_ref_planar() {
         let mut ui_state = ClientUiState::new("127.0.0.1:9099");
         let part = PartBody {
+            info: Default::default(),
             part_id: 42,
             name: "Part 1".into(),
             color_rgba: [0.8, 0.8, 0.8, 1.0],
@@ -2419,6 +2437,7 @@ mod tests {
     fn test_start_new_sketch_on_selection_planar_face() {
         let mut ui_state = ClientUiState::new("127.0.0.1:9099");
         let part = PartBody {
+            info: Default::default(),
             part_id: 10,
             name: "Part 10".into(),
             color_rgba: [0.8, 0.8, 0.8, 1.0],
@@ -2448,7 +2467,7 @@ mod tests {
         assert!(!ui_state.selecting_sketch_plane);
         let session = ui_state.active_sketch.as_ref().expect("sketch session should be active");
         match &session.sketch.plane {
-            SketchPlaneRef::PlanarFace { source_face_id, frame } => {
+            SketchPlaneRef::PlanarFace { source_face_id, frame, .. } => {
                 assert_eq!(*source_face_id, 202);
                 assert_eq!(frame.origin, inventia_math::DVec3::new(0.0, 0.0, 50.0));
             }
@@ -2500,6 +2519,7 @@ mod tests {
             mesh: inventia_protocol::BRepSceneMesh::default().into(),
             material: None,
             mass_props: Default::default(),
+            info: Default::default(),
         }
     }
 

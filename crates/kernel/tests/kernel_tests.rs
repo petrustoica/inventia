@@ -47,7 +47,7 @@ fn region_filtered_extrude_single_region() {
         id: 2,
         name: "Inner Boss".into(),
         sketch_id: 1,
-        selected_regions: vec![RegionRef { sketch_id: 1, region_index: 1 }],
+        selected_regions: vec![RegionRef { sketch_id: 1, region_index: 1, pin: Default::default() }],
         selected_faces: Vec::new(),
         depth_mm: 15.0, depth_expr: None, offset_mm: 0.0, offset_expr: None,
         symmetric: false,
@@ -246,6 +246,7 @@ fn fillet_chamfer_mirror_boolean_produce_valid_solids() {
             0.5 * (edge0.points_mm[0][1] + edge0.points_mm.last().unwrap()[1]) as f64,
             0.5 * (edge0.points_mm[0][2] + edge0.points_mm.last().unwrap()[2]) as f64,
         ],
+        pin: Default::default(),
     };
 
     let fillet = FilletData {
@@ -269,6 +270,7 @@ fn fillet_chamfer_mirror_boolean_produce_valid_solids() {
             0.5 * (edge1.points_mm[0][1] + edge1.points_mm.last().unwrap()[1]) as f64,
             0.5 * (edge1.points_mm[0][2] + edge1.points_mm.last().unwrap()[2]) as f64,
         ],
+        pin: Default::default(),
     };
     let chamfer = ChamferData {
         id: 4,
@@ -304,6 +306,7 @@ fn fillet_chamfer_mirror_boolean_produce_valid_solids() {
             0.5 * (edge2.points_mm[0][1] + edge2.points_mm.last().unwrap()[1]) as f64,
             0.5 * (edge2.points_mm[0][2] + edge2.points_mm.last().unwrap()[2]) as f64,
         ],
+        pin: Default::default(),
     };
     let chamfer2 = ChamferData {
         id: 5,
@@ -510,6 +513,7 @@ fn direct_planar_face_extrude_and_step_import_roundtrip() {
         face_id: top_face.face_id,
         centroid_mm: [0.0, 0.0, 10.0],
         normal: [0.0, 0.0, 1.0],
+        pin: Default::default(),
     };
 
     let face_extrude = ExtrudeData {
@@ -564,6 +568,7 @@ fn rollback_before_fillet_restores_sharp_upstream_body() {
             0.5 * (edge0.points_mm[0][1] + edge0.points_mm.last().unwrap()[1]) as f64,
             0.5 * (edge0.points_mm[0][2] + edge0.points_mm.last().unwrap()[2]) as f64,
         ],
+        pin: Default::default(),
     };
 
     let fillet_id = 3;
@@ -606,7 +611,7 @@ fn extrude_offset_mm_translates_solid_along_normal() {
         id: 2,
         name: "Offset Extrude".into(),
         sketch_id: 1,
-        selected_regions: vec![RegionRef { sketch_id: 1, region_index: 0 }],
+        selected_regions: vec![RegionRef { sketch_id: 1, region_index: 0, pin: Default::default() }],
         selected_faces: Vec::new(),
         depth_mm: 20.0,
         depth_expr: None,
@@ -636,7 +641,7 @@ fn export_faces_dxf_and_selected_step() {
         id: 2,
         name: "Box".into(),
         sketch_id: 1,
-        selected_regions: vec![RegionRef { sketch_id: 1, region_index: 0 }],
+        selected_regions: vec![RegionRef { sketch_id: 1, region_index: 0, pin: Default::default() }],
         selected_faces: Vec::new(),
         depth_mm: 10.0,
         depth_expr: None,
@@ -682,7 +687,7 @@ fn rebuild_with_variables_evaluates_cad_expressions() {
         id: 2,
         name: "Parametric Extrude".into(),
         sketch_id: 1,
-        selected_regions: vec![RegionRef { sketch_id: 1, region_index: 0 }],
+        selected_regions: vec![RegionRef { sketch_id: 1, region_index: 0, pin: Default::default() }],
         selected_faces: Vec::new(),
         depth_mm: 1.0,
         depth_expr: Some("box_depth * 2".into()),
@@ -738,7 +743,7 @@ fn chamfer_on_curved_surfaces_sequential() {
         id: 2,
         name: "Cylinder Extrude".into(),
         sketch_id: 1,
-        selected_regions: vec![RegionRef { sketch_id: 1, region_index: 0 }],
+        selected_regions: vec![RegionRef { sketch_id: 1, region_index: 0, pin: Default::default() }],
         selected_faces: Vec::new(),
         depth_mm: 30.0,
         depth_expr: None,
@@ -772,6 +777,7 @@ fn chamfer_on_curved_surfaces_sequential() {
                 0.5 * (p0[1] + p1[1]) as f64,
                 0.5 * (p0[2] + p1[2]) as f64,
             ],
+            pin: Default::default(),
         }],
         mode: ChamferMode::EqualDistance,
         dist1_mm: 2.0,
@@ -798,6 +804,7 @@ fn chamfer_on_curved_surfaces_sequential() {
                 0.5 * (bp0[1] + bp1[1]) as f64,
                 0.5 * (bp0[2] + bp1[2]) as f64,
             ],
+            pin: Default::default(),
         }],
         mode: ChamferMode::EqualDistance,
         dist1_mm: 2.0,
@@ -886,7 +893,7 @@ fn broken_modifier_resilience_allows_downstream_features_to_build() {
         id: 2,
         name: "Box 1".into(),
         sketch_id: 1,
-        selected_regions: vec![RegionRef { sketch_id: 1, region_index: 0 }],
+        selected_regions: vec![RegionRef { sketch_id: 1, region_index: 0, pin: Default::default() }],
         selected_faces: Vec::new(),
         depth_mm: 20.0,
         depth_expr: None,
@@ -907,6 +914,7 @@ fn broken_modifier_resilience_allows_downstream_features_to_build() {
             edge_id: 9999,
             local_edge_index: 9999,
             midpoint_mm: [9999.0, 9999.0, 9999.0],
+            pin: Default::default(),
         }],
         radius_mm: 5.0,
     };
@@ -918,7 +926,7 @@ fn broken_modifier_resilience_allows_downstream_features_to_build() {
         id: 5,
         name: "Box 2".into(),
         sketch_id: 4,
-        selected_regions: vec![RegionRef { sketch_id: 4, region_index: 0 }],
+        selected_regions: vec![RegionRef { sketch_id: 4, region_index: 0, pin: Default::default() }],
         selected_faces: Vec::new(),
         depth_mm: 20.0,
         depth_expr: None,
@@ -977,6 +985,7 @@ fn deterministic_sketch_plane_on_planar_face_with_downstream_remove() {
     let mut s2 = SketchData::new(3, "Cut Sketch".into(), SketchPlaneRef::PlanarFace {
         source_face_id: 1,
         frame: top_frame,
+        pin: Default::default(),
     });
     s2.points = vec![
         DVec2::new(-10.0, -10.0),
@@ -1124,6 +1133,7 @@ fn failing_later_feature_does_not_freeze_earlier_edits() {
             edge_id: top.edge_id,
             local_edge_index: top.local_edge_index,
             midpoint_mm: [0.5 * (a[0] + b[0]) as f64, 0.5 * (a[1] + b[1]) as f64, 0.5 * (a[2] + b[2]) as f64],
+            pin: Default::default(),
         }],
         mode: ChamferMode::EqualDistance,
         dist1_mm: 500.0,
@@ -1241,7 +1251,7 @@ fn imprinted_hole_edge_extrudes_to_exact_cylinder() {
 
     // A sketch on the top face with no own geometry: everything comes from imprinting.
     let frame = inventia_math::PlaneFrame3::from_origin_normal(inventia_math::DVec3::new(0.0, 0.0, 10.0), inventia_math::DVec3::Z);
-    let on_face = SketchData::new(5, "On Face".into(), SketchPlaneRef::PlanarFace { source_face_id: top_face, frame });
+    let on_face = SketchData::new(5, "On Face".into(), SketchPlaneRef::PlanarFace { source_face_id: top_face, frame, pin: Default::default() });
     assert!(on_face.imprint_face());
     features.push(FeatureNode::Sketch(on_face));
     kernel.rebuild(&mut features, None, None, &PartOverrides::default()).expect("imprint sketch");
@@ -1255,7 +1265,7 @@ fn imprinted_hole_edge_extrudes_to_exact_cylinder() {
         .index;
 
     let mut boss = extrude_feature(6, 5, 5.0, ExtrudeMode::New, Vec::new(), false);
-    boss.selected_regions = vec![RegionRef { sketch_id: 5, region_index: hole_region }];
+    boss.selected_regions = vec![RegionRef { sketch_id: 5, region_index: hole_region, pin: Default::default() }];
     features.push(FeatureNode::Extrude(boss));
     let out = kernel.rebuild(&mut features, None, None, &PartOverrides::default()).expect("extrude imprinted region");
     assert!(out.feature_errors.is_empty(), "{:?}", out.feature_errors);
@@ -1307,6 +1317,7 @@ fn hole_chamfer_at_or_beyond_plate_thickness() {
                 edge_id: top_hole.edge_id,
                 local_edge_index: top_hole.local_edge_index,
                 midpoint_mm: [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])],
+                pin: Default::default(),
             }],
             mode: ChamferMode::EqualDistance,
             dist1_mm: dist,

@@ -42,6 +42,7 @@ fn snap_with(meshes: &[SharedMesh]) -> ServerResponse {
             mass_props: Default::default(),
             transparent: false,
             mate_references: Vec::new(),
+            info: Default::default(),
         })
         .collect();
     ServerResponse::Snapshot(Box::new(inventia_protocol::DocumentSnapshot { parts, ..Default::default() }))

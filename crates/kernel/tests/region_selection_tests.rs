@@ -72,8 +72,8 @@ fn selecting_two_nested_rings_leaves_the_inner_disc_open() {
     let sketch = circles_sketch(1, DatumPlane::Top, DVec2::ZERO, &[10.0, 20.0, 30.0]);
     assert_eq!(sketch.regions.len(), 3, "disc + two rings");
     let rings = vec![
-        RegionRef { sketch_id: 1, region_index: region_with_outer(&sketch, DVec2::ZERO, 30.0) },
-        RegionRef { sketch_id: 1, region_index: region_with_outer(&sketch, DVec2::ZERO, 20.0) },
+        RegionRef { sketch_id: 1, region_index: region_with_outer(&sketch, DVec2::ZERO, 30.0), pin: Default::default() },
+        RegionRef { sketch_id: 1, region_index: region_with_outer(&sketch, DVec2::ZERO, 20.0), pin: Default::default() },
     ];
     // Both selection orders.
     for regions in [rings.clone(), rings.iter().rev().copied().collect()] {
@@ -99,8 +99,8 @@ fn revolving_two_nested_rings_leaves_the_inner_disc_open() {
     let c = DVec2::new(50.0, 0.0);
     let sketch = circles_sketch(1, DatumPlane::Front, c, &[10.0, 20.0, 30.0]);
     let regions = vec![
-        RegionRef { sketch_id: 1, region_index: region_with_outer(&sketch, c, 30.0) },
-        RegionRef { sketch_id: 1, region_index: region_with_outer(&sketch, c, 20.0) },
+        RegionRef { sketch_id: 1, region_index: region_with_outer(&sketch, c, 30.0), pin: Default::default() },
+        RegionRef { sketch_id: 1, region_index: region_with_outer(&sketch, c, 20.0), pin: Default::default() },
     ];
     let rev = RevolveData {
         id: 2,

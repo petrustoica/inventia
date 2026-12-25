@@ -12,6 +12,9 @@ use crate::memo::PartIds;
 use crate::occt_ffi::{OcctShape, ProfileNaming};
 use crate::sketch_loops::{build_exact_wire_for_regions, profile_segment_tags};
 
+/// Part id, name, colour, shape.
+pub type Body = (PartId, String, [f32; 4], OcctShape);
+
 pub const PART_COLORS: [[f32; 4]; 4] = [
     [0.72, 0.78, 0.86, 1.0], // Steel Blue
     [0.85, 0.68, 0.55, 1.0], // Warm Copper
@@ -296,7 +299,7 @@ fn group_selected_regions(
 }
 
 pub fn push_new_parts(
-    bodies: &mut Vec<(PartId, String, [f32; 4], OcctShape)>,
+    bodies: &mut Vec<Body>,
     solids: Vec<OcctShape>,
     part_ids: &mut PartIds,
 ) {
@@ -336,7 +339,7 @@ fn crosses_axis(sketch: &SketchData, regions: &[RegionRef], origin: DVec3, dir: 
 pub fn build_extrude_tool_shapes(
     ext: &ExtrudeData,
     sketch_cache: &HashMap<FeatureId, SketchData>,
-    bodies: &[(PartId, String, [f32; 4], OcctShape)],
+    bodies: &[Body],
 ) -> Result<Vec<OcctShape>, KernelError> {
     let mut tool_shapes = Vec::new();
 
@@ -499,7 +502,7 @@ pub fn extract_path_segments_from_sketch(
 pub fn build_sweep_tool_shapes(
     sweep: &SweepData,
     sketch_cache: &HashMap<FeatureId, SketchData>,
-    bodies: &[(PartId, String, [f32; 4], OcctShape)],
+    bodies: &[Body],
 ) -> Result<Vec<OcctShape>, KernelError> {
     let mut tool_shapes = Vec::new();
     let profile_sk = sketch_cache
@@ -529,80 +532,21 @@ pub fn build_sweep_tool_shapes(
         )?;
         tool_shapes.push(shape);
     } else if !sweep.path_edges.is_empty() {
+        let mut refs = sweep.path_edges.clone();
+        let edges = crate::refs::resolve_edges(bodies, &mut refs)?.edges;
         let mut spine_segs = Vec::new();
-        let mut body_meshes: Vec<inventia_protocol::BRepSceneMesh> = Vec::new();
-        for (_, _, _, shape) in bodies {
-            if let Ok(m) = shape.tessellate(0.1, 0.5) {
-                body_meshes.push(m);
-            }
+        for e in &edges {
+            let Some(body) = bodies.iter().find(|b| b.0 == e.part_id) else { continue };
+            let mesh = body.3.tessellate_shared(0.1, 0.5)?;
+            let Some(line) = mesh.edges.iter().find(|m| m.local_edge_index == e.local_edge_index) else { continue };
+            let at = |i: usize| line.points_mm[i].map(f64::from);
+            let n = line.points_mm.len();
+            spine_segs.push(crate::occt_ffi::OcctSpineSeg3DC { p0: at(0), p1: at(n - 1), is_arc: i32::from(n > 2), mid: at(n / 2) });
         }
-
-        for edge_ref in &sweep.path_edges {
-            let mut matched_points: Option<Vec<[f32; 3]>> = None;
-            for mesh in &body_meshes {
-                for e in &mesh.edges {
-                    if ((e.part_id == edge_ref.part_id && e.local_edge_index == edge_ref.local_edge_index)
-                        || e.edge_id == edge_ref.edge_id)
-                        && e.points_mm.len() >= 2
-                    {
-                        matched_points = Some(e.points_mm.clone());
-                        break;
-                    }
-                }
-                if matched_points.is_some() {
-                    break;
-                }
-            }
-
-            if matched_points.is_none() {
-                let target_mid = DVec3::from_array(edge_ref.midpoint_mm);
-                let mut best_dist = f64::MAX;
-                for mesh in &body_meshes {
-                    for e in &mesh.edges {
-                        if e.points_mm.len() >= 2 {
-                            let pts = &e.points_mm;
-                            let mid_pt = pts[pts.len() / 2];
-                            let d = (DVec3::new(mid_pt[0] as f64, mid_pt[1] as f64, mid_pt[2] as f64) - target_mid).length();
-                            if d < best_dist && d < 5.0 {
-                                best_dist = d;
-                                matched_points = Some(e.points_mm.clone());
-                            }
-                        }
-                    }
-                }
-            }
-
-            if let Some(pts) = matched_points && pts.len() >= 2 {
-                let p0 = [pts[0][0] as f64, pts[0][1] as f64, pts[0][2] as f64];
-                let p1_arr = pts.last().unwrap();
-                let p1 = [p1_arr[0] as f64, p1_arr[1] as f64, p1_arr[2] as f64];
-                let mid_arr = pts[pts.len() / 2];
-                let mid = [mid_arr[0] as f64, mid_arr[1] as f64, mid_arr[2] as f64];
-                let is_arc = if pts.len() > 2 { 1 } else { 0 };
-                spine_segs.push(crate::occt_ffi::OcctSpineSeg3DC {
-                    p0,
-                    p1,
-                    is_arc,
-                    mid,
-                });
-            } else {
-                spine_segs.push(crate::occt_ffi::OcctSpineSeg3DC {
-                    p0: edge_ref.midpoint_mm,
-                    p1: edge_ref.midpoint_mm,
-                    is_arc: 0,
-                    mid: edge_ref.midpoint_mm,
-                });
-            }
+        if spine_segs.is_empty() {
+            return Err(KernelError::Occt("the edges of its path no longer exist; edit the feature and pick them again".into()));
         }
-        if !spine_segs.is_empty() {
-            let shape = OcctShape::sweep_wire_along_3d_spine_named(
-                profile_sk.plane.frame(),
-                &exact_wire,
-                &spine_segs,
-                naming,
-            )?;
-            tool_shapes.push(shape);
-        }
+        tool_shapes.push(OcctShape::sweep_wire_along_3d_spine_named(profile_sk.plane.frame(), &exact_wire, &spine_segs, naming)?);
     } else {
         return Err(KernelError::Occt("Sweep requires either path_sketch_id or path_edges".into()));
     }
@@ -612,16 +556,16 @@ pub fn build_sweep_tool_shapes(
 
 /// Bodies an `Add` / `Remove` tool may combine with. `merge_all` always wins: a stale
 /// `target_parts` selection left over from before "Merge with all bodies" was re-checked is ignored.
-fn merge_candidate_ids(
-    bodies: &[(PartId, String, [f32; 4], OcctShape)],
+pub(crate) fn merge_candidate_ids(
+    bodies: &[Body],
     tool_shape: &OcctShape,
     target_parts: &[PartId],
     merge_all: bool,
 ) -> Vec<PartId> {
     if merge_all {
-        bodies.iter().filter(|b| b.3.intersects_or_touches(tool_shape)).map(|b| b.0).collect()
+        bodies.iter().filter(|b| b.3.has_solid() && b.3.intersects_or_touches(tool_shape)).map(|b| b.0).collect()
     } else {
-        bodies.iter().map(|b| b.0).filter(|id| target_parts.contains(id)).collect()
+        bodies.iter().filter(|b| b.3.has_solid() && target_parts.contains(&b.0)).map(|b| b.0).collect()
     }
 }
 
@@ -633,7 +577,7 @@ fn merge_candidate_ids(
 /// touching body is hidden, the merged body takes a fresh part id (with the first hidden body's
 /// name and colour), so no hide override applies to it and the user can still hide it again.
 pub fn apply_solid_feature(
-    bodies: &mut Vec<(PartId, String, [f32; 4], OcctShape)>,
+    bodies: &mut Vec<Body>,
     tool_shape: OcctShape,
     mode: ExtrudeMode,
     target_parts: &[PartId],
@@ -737,70 +681,53 @@ pub fn apply_solid_feature(
     Ok(())
 }
 
-/// `Ok(Some(..))`: built, but not on every edge it asks for.
-pub fn apply_fillet_feature(
-    bodies: &mut [(PartId, String, [f32; 4], OcctShape)],
-    fillet: &FilletData,
+/// Runs `op` on the wanted edges of each part. `Ok(Some(..))`: built, but not on every edge.
+fn on_edges(
+    bodies: &mut [Body],
+    wanted: &[EdgeRef],
+    op: impl Fn(&OcctShape, &[EdgeRef]) -> Result<(OcctShape, Option<KernelError>), KernelError>,
 ) -> Result<Option<KernelError>, KernelError> {
-    let mut skipped = None;
-    let mut part_edges: HashMap<PartId, Vec<EdgeRef>> = HashMap::new();
-    for edge in &fillet.edges {
-        part_edges.entry(edge.part_id).or_default().push(*edge);
+    let mut refs = wanted.to_vec();
+    let hits = crate::refs::resolve_edges(bodies, &mut refs)?;
+    if hits.edges.is_empty() {
+        return Err(KernelError::Occt("None of its edges exist any more; edit the feature and pick them again".into()));
     }
-    for (part_id, edges) in part_edges {
-        if let Some(body) = bodies.iter_mut().find(|b| b.0 == part_id) {
-            let (shape, note) = body.3.fillet_edges(&edges, fillet.radius_mm, fillet.id)?;
+    let mut note = (hits.gone > 0)
+        .then(|| KernelError::Occt(format!("{} of its {} edges no longer exist; edit the feature and pick them again", hits.gone, wanted.len())));
+    for body in bodies.iter_mut() {
+        let edges: Vec<EdgeRef> = hits.edges.iter().filter(|e| e.part_id == body.0).copied().collect();
+        if !edges.is_empty() {
+            let (shape, refused) = op(&body.3, &edges)?;
             body.3 = shape;
-            skipped = skipped.or(note);
-        } else {
-            skipped = Some(KernelError::Occt(format!("part {part_id} it works on no longer exists; edit the feature and pick the edges again")));
+            note = note.or(refused);
         }
     }
-    Ok(skipped)
+    Ok(note)
 }
 
-/// `Ok(Some(..))`: built, but not on every edge it asks for.
-pub fn apply_chamfer_feature(
-    bodies: &mut [(PartId, String, [f32; 4], OcctShape)],
-    chamfer: &ChamferData,
-) -> Result<Option<KernelError>, KernelError> {
-    let mut skipped = None;
-    let mut part_edges: HashMap<PartId, Vec<EdgeRef>> = HashMap::new();
-    for edge in &chamfer.edges {
-        part_edges.entry(edge.part_id).or_default().push(*edge);
+pub fn apply_fillet_feature(bodies: &mut [Body], fillet: &FilletData) -> Result<Option<KernelError>, KernelError> {
+    on_edges(bodies, &fillet.edges, |s, edges| s.fillet_edges(edges, fillet.radius_mm, fillet.id))
+}
+
+pub fn apply_chamfer_feature(bodies: &mut [Body], c: &ChamferData) -> Result<Option<KernelError>, KernelError> {
+    on_edges(bodies, &c.edges, |s, edges| s.chamfer_edges(edges, c.mode, c.dist1_mm, c.dist2_mm, c.flip_direction, c.id))
+}
+
+/// Where a sketch plane is.
+pub(crate) fn plane_frame(plane: &SketchPlaneRef, planes: &HashMap<FeatureId, PlaneFrame3>) -> PlaneFrame3 {
+    match plane {
+        SketchPlaneRef::CustomPlane { plane_id, frame } => planes.get(plane_id).copied().unwrap_or(*frame),
+        other => other.frame(),
     }
-    for (part_id, edges) in part_edges {
-        if let Some(body) = bodies.iter_mut().find(|b| b.0 == part_id) {
-            let (shape, note) = body.3.chamfer_edges(
-                &edges,
-                chamfer.mode,
-                chamfer.dist1_mm,
-                chamfer.dist2_mm,
-                chamfer.flip_direction,
-                chamfer.id,
-            )?;
-            body.3 = shape;
-            skipped = skipped.or(note);
-        } else {
-            skipped = Some(KernelError::Occt(format!("part {part_id} it works on no longer exists; edit the feature and pick the edges again")));
-        }
-    }
-    Ok(skipped)
 }
 
 pub fn apply_mirror_feature(
-    bodies: &mut Vec<(PartId, String, [f32; 4], OcctShape)>,
+    bodies: &mut Vec<Body>,
     mirror: &MirrorData,
     plane_frames: &HashMap<FeatureId, PlaneFrame3>,
     part_ids: &mut PartIds,
 ) -> Result<(), KernelError> {
-    let frame = match &mirror.mirror_plane {
-        SketchPlaneRef::Datum(d) => PlaneFrame3::from_datum(*d),
-        SketchPlaneRef::CustomPlane { plane_id, frame } => {
-            plane_frames.get(plane_id).copied().unwrap_or(*frame)
-        }
-        SketchPlaneRef::PlanarFace { frame, .. } => *frame,
-    };
+    let frame = plane_frame(&mirror.mirror_plane, plane_frames);
 
     let target_ids: Vec<PartId> = if mirror.target_parts.is_empty() {
         bodies.iter().map(|b| b.0).collect()
@@ -835,7 +762,7 @@ pub fn apply_mirror_feature(
 }
 
 pub fn apply_boolean_feature(
-    bodies: &mut Vec<(PartId, String, [f32; 4], OcctShape)>,
+    bodies: &mut Vec<Body>,
     bool_data: &BooleanData,
     part_ids: &mut PartIds,
 ) -> Result<(), KernelError> {
@@ -1002,9 +929,223 @@ pub fn build_custom_script_bodies(
 
 /// The plane a script draws on.
 pub fn script_frame(fs: &CustomScriptData, plane_frames: &HashMap<FeatureId, PlaneFrame3>) -> PlaneFrame3 {
-    match &fs.plane {
-        SketchPlaneRef::Datum(d) => PlaneFrame3::from_datum(*d),
-        SketchPlaneRef::CustomPlane { plane_id, frame } => plane_frames.get(plane_id).copied().unwrap_or(*frame),
-        SketchPlaneRef::PlanarFace { frame, .. } => *frame,
+    plane_frame(&fs.plane, plane_frames)
+}
+
+/// Applies the tools of one feature in turn.
+pub(crate) fn apply_tools(
+    bodies: &mut Vec<Body>,
+    tools: Vec<OcctShape>,
+    (mode, target_parts, merge_all): (ExtrudeMode, &[PartId], bool),
+    hidden: &dyn Fn(PartId) -> bool,
+    part_ids: &mut PartIds,
+) -> Result<(), KernelError> {
+    for tool in tools {
+        apply_solid_feature(bodies, tool, mode, target_parts, merge_all, hidden, part_ids)?;
+    }
+    Ok(())
+}
+
+/// The tools of a hole feature; an error when they meet no part.
+pub(crate) fn hole_tools(
+    hole: &inventia_protocol::HoleData,
+    sketches: &HashMap<FeatureId, SketchData>,
+    planes: &HashMap<FeatureId, PlaneFrame3>,
+    bodies: &[Body],
+) -> Result<Vec<OcctShape>, KernelError> {
+    let targets: Vec<&Body> = bodies.iter().filter(|b| b.3.has_solid() && (hole.merge_all || hole.target_parts.contains(&b.0))).collect();
+    let tools = crate::hole::batch(hole, crate::hole::tools(hole, sketches, planes, &targets)?)?;
+    if !tools.iter().any(|t| targets.iter().any(|b| b.3.intersects_or_touches(t))) {
+        return Err(KernelError::Occt("the holes do not meet any part; flip the direction or check the parts they apply to".into()));
+    }
+    Ok(tools)
+}
+
+/// Adds surfaces as parts of their own.
+pub(crate) fn push_surfaces(bodies: &mut Vec<Body>, shape: &OcctShape, part_ids: &mut PartIds) -> Result<(), KernelError> {
+    for s in shape.explode_bodies()? {
+        let id = part_ids.next();
+        let kind = if s.has_solid() { "Part" } else { "Surface" };
+        bodies.push((id, format!("{kind} {id}"), PART_COLORS[(id as usize - 1) % PART_COLORS.len()], s));
+    }
+    Ok(())
+}
+
+fn position(bodies: &[Body], id: PartId) -> Result<usize, KernelError> {
+    bodies.iter().position(|b| b.0 == id).ok_or_else(|| KernelError::Occt(format!("part {id} it works on no longer exists")))
+}
+
+pub(crate) fn apply_surface(
+    bodies: &mut Vec<Body>,
+    s: &inventia_protocol::SurfaceData,
+    sketches: &HashMap<FeatureId, SketchData>,
+    planes: &HashMap<FeatureId, PlaneFrame3>,
+    hidden: &dyn Fn(PartId) -> bool,
+    part_ids: &mut PartIds,
+) -> Result<(), KernelError> {
+    use inventia_protocol::{CutTool, SurfaceOp};
+    if let Some(shape) = crate::surfacing::surface(&s.op, s.id, sketches, bodies)? {
+        return push_surfaces(bodies, &shape, part_ids);
+    }
+    match &s.op {
+        SurfaceOp::Cut { targets, tool, keep, keep_tool } => {
+            if targets.is_empty() {
+                return Err(KernelError::Occt("pick the parts to split".into()));
+            }
+            for &t in targets {
+                let i = position(bodies, t)?;
+                let tool = match tool {
+                    CutTool::Part(p) if *p == t => return Err(KernelError::Occt("a part cannot split itself".into())),
+                    CutTool::Part(p) => bodies[position(bodies, *p)?].3.clone(),
+                    CutTool::Plane(p) => {
+                        let frame = plane_frame(p, planes);
+                        let (lo, hi) = bodies[i].3.bounds().unwrap_or_default();
+                        let reach = (hi - lo).length() + ((lo + hi) * 0.5 - frame.origin).length();
+                        OcctShape::plane_face(&frame, reach + 10.0, s.id)?
+                    }
+                };
+                let mut pieces = bodies[i].3.split(&tool, *keep, s.id)?.explode_bodies()?;
+                bodies[i].3 = pieces.remove(0);
+                let (name, color) = (bodies[i].1.clone(), bodies[i].2);
+                for p in pieces {
+                    let id = part_ids.next();
+                    bodies.push((id, format!("{name} ({id})"), color, p));
+                }
+            }
+            if let (CutTool::Part(p), false) = (tool, keep_tool) {
+                bodies.retain(|b| b.0 != *p);
+            }
+        }
+        SurfaceOp::Thicken { part_id, thickness_mm, symmetric, mode, target_parts, merge_all } => {
+            let i = position(bodies, *part_id)?;
+            if bodies[i].3.has_solid() {
+                return Err(KernelError::Occt("only a surface can be thickened".into()));
+            }
+            if thickness_mm.abs() < 1e-6 {
+                return Err(KernelError::Occt("the thickness must not be 0".into()));
+            }
+            let solid = bodies.remove(i).3.thicken(*thickness_mm, *symmetric, s.id)?;
+            apply_solid_feature(bodies, solid, *mode, target_parts, *merge_all, hidden, part_ids)?;
+        }
+        SurfaceOp::Sew { parts, tolerance_mm } => {
+            if parts.len() < 2 {
+                return Err(KernelError::Occt("pick at least two surfaces to sew".into()));
+            }
+            let shapes = parts.iter().map(|p| Ok(bodies[position(bodies, *p)?].3.clone())).collect::<Result<Vec<_>, KernelError>>()?;
+            if shapes.iter().any(OcctShape::has_solid) {
+                return Err(KernelError::Occt("only surfaces can be sewn; join solids with a Boolean".into()));
+            }
+            let sewn = OcctShape::sew(&shapes.iter().collect::<Vec<_>>(), *tolerance_mm)?;
+            let keep = position(bodies, parts[0])?;
+            bodies[keep].3 = sewn;
+            bodies.retain(|b| b.0 == parts[0] || !parts.contains(&b.0));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_loft(
+    bodies: &mut Vec<Body>,
+    l: &inventia_protocol::LoftData,
+    sketches: &HashMap<FeatureId, SketchData>,
+    hidden: &dyn Fn(PartId) -> bool,
+    part_ids: &mut PartIds,
+) -> Result<(), KernelError> {
+    let shape = crate::surfacing::loft(l, sketches, bodies)?;
+    if l.surface { push_surfaces(bodies, &shape, part_ids) } else { apply_solid_feature(bodies, shape, l.mode, &l.target_parts, l.merge_all, hidden, part_ids) }
+}
+
+/// Sheet parts and flat patterns also get their data in `info`.
+pub(crate) fn apply_sheet_metal(
+    bodies: &mut Vec<Body>,
+    s: &inventia_protocol::SheetMetalData,
+    sketches: &HashMap<FeatureId, SketchData>,
+    info: &mut HashMap<PartId, inventia_protocol::PartInfo>,
+    part_ids: &mut PartIds,
+) -> Result<(), KernelError> {
+    use crate::sheet_metal as sheet;
+    use inventia_protocol::{BendLine, PartInfo, SheetMetalOp, SheetParams};
+    let mut new_sheet = |bodies: &mut Vec<Body>, shape: OcctShape, params: SheetParams| -> Result<(), KernelError> {
+        let first = bodies.len();
+        push_surfaces(bodies, &shape, part_ids)?;
+        for b in &mut bodies[first..] {
+            b.1 = format!("Sheet {}", b.0);
+            info.insert(b.0, PartInfo { sheet: Some(params), ..Default::default() });
+        }
+        Ok(())
+    };
+    match &s.op {
+        SheetMetalOp::Base { sketch_id, selected_regions, flip, params } => {
+            sheet::check(params)?;
+            let sk = sheet::sketch(sketches, *sketch_id)?;
+            let wire = build_exact_wire_for_regions(sk, selected_regions);
+            if wire.is_empty() {
+                return Err(no_profile(sk, selected_regions));
+            }
+            let tags = profile_segment_tags(sk, &wire);
+            let depth = if *flip { -params.thickness_mm } else { params.thickness_mm };
+            let shape = OcctShape::extrude_wire_named(sk.plane.frame(), &wire, depth, false, ProfileNaming { feature_id: s.id, seg_tags: &tags })?;
+            new_sheet(bodies, shape, *params)
+        }
+        SheetMetalOp::Contour { sketch_id, curve_ids, width_mm, symmetric, flip, params } => {
+            let sk = sheet::sketch(sketches, *sketch_id)?;
+            let ids = crate::surfacing::sketch_curve_ids(sk, curve_ids)?;
+            let shape = sheet::contour(sk, &ids, *width_mm, *symmetric, *flip, params, s.id)?;
+            new_sheet(bodies, shape, *params)
+        }
+        SheetMetalOp::Flange { edges, length_mm, angle_deg, radius_mm, gap_start_mm, gap_end_mm, inside, flip } => {
+            let mut refs = edges.clone();
+            let hits = crate::refs::resolve_edges(bodies, &mut refs)?.edges;
+            if hits.is_empty() {
+                return Err(KernelError::Occt("pick the edges to fold walls from".into()));
+            }
+            for body in bodies.iter_mut() {
+                let mine: Vec<&EdgeRef> = hits.iter().filter(|e| e.part_id == body.0).collect();
+                if mine.is_empty() {
+                    continue;
+                }
+                let list = mine.iter().map(|e| body.3.sheet_edge(e.local_edge_index)).collect::<Result<Vec<_>, _>>()?;
+                let own = info.get(&body.0).and_then(|i| i.sheet);
+                let radius_mm = radius_mm.or(own.map(|p| p.radius_mm)).unwrap_or(list[0].thickness_mm);
+                let tags: Vec<u64> = mine.iter().map(|e| e.pin.key).collect();
+                let wall = sheet::Wall {
+                    length_mm: *length_mm, angle_deg: *angle_deg, radius_mm, gaps_mm: [*gap_start_mm, *gap_end_mm], inside: *inside, flip: *flip, id: s.id, tags: &tags,
+                };
+                let (cuts, adds) = sheet::walls(&list, &wall)?;
+                for c in &cuts {
+                    body.3 = body.3.combine(c, ExtrudeMode::Remove)?;
+                }
+                for a in &adds {
+                    body.3 = body.3.combine(a, ExtrudeMode::Add)?;
+                }
+                if let Some(one) = body.3.explode_solids()?.into_iter().next() {
+                    body.3 = one;
+                }
+                let params = SheetParams { thickness_mm: list[0].thickness_mm, radius_mm, k_factor: own.map_or(SheetParams::default().k_factor, |p| p.k_factor) };
+                info.entry(body.0).or_default().sheet = Some(params);
+            }
+            Ok(())
+        }
+        SheetMetalOp::FlatPattern { part_id, face, k_factor } => {
+            // The part the face is on now, if the parts were joined or renumbered.
+            let mut face = *face;
+            let body = match &mut face {
+                Some(f) => crate::refs::resolve_face(bodies, f)?,
+                None => &bodies[position(bodies, *part_id)?],
+            };
+            let own = info.get(&body.0).and_then(|i| i.sheet);
+            let k = k_factor.or(own.map(|p| p.k_factor)).unwrap_or(SheetParams::default().k_factor);
+            let (flat, bends, thickness_mm) = body.3.unfold(face.map_or(0, |f| f.face_id % 10_000), own.map_or(0.0, |p| p.thickness_mm), k, s.id)?;
+            let move_by = sheet::beside(&body.3, &flat);
+            let (flat, name, color) = (flat.translate(move_by)?, format!("{} flat pattern", body.1), body.2);
+            let id = part_ids.next();
+            let shift = |p: [f64; 3]| (DVec3::from_array(p) + move_by).to_array();
+            let bends = bends.iter().map(|b| BendLine { start_mm: shift(b.start_mm), end_mm: shift(b.end_mm), ..*b }).collect();
+            let params = SheetParams { thickness_mm, radius_mm: own.map_or(0.0, |p| p.radius_mm), k_factor: k };
+            info.insert(id, PartInfo { sheet: Some(params), bends, ..Default::default() });
+            bodies.push((id, name, color, flat));
+            Ok(())
+        }
     }
 }

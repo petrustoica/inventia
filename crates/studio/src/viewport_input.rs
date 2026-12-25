@@ -628,6 +628,20 @@ pub fn update_hover_and_sketch_cursor(
             None
         };
 
+        // A selection box of the open dialog lights up only what it takes; its lines and edges
+        // come before the faces they lie on.
+        let (mut edge_hit, mut region_hit, mut face_hit, mut plane_hit, mut datum_hit, mut sketch_curve_hit) =
+            (edge_hit, region_hit, face_hit, plane_hit, datum_hit, sketch_curve_hit);
+        if let Some(w) = ui_state.modelling_dialog.as_ref().map(|d| d.wants()) {
+            edge_hit = edge_hit.filter(|_| w.edge);
+            sketch_curve_hit = sketch_curve_hit.filter(|_| w.curve);
+            let line = edge_hit.is_some() || sketch_curve_hit.is_some();
+            region_hit = region_hit.filter(|_| w.region && !line);
+            face_hit = face_hit.filter(|_| (w.face || w.part) && !line);
+            plane_hit = plane_hit.filter(|_| w.plane);
+            datum_hit = datum_hit.filter(|_| w.plane);
+        }
+
         ui_state.hovered_edge_instance_id = None;
 
         let old_edge = ui_state.hovered_edge;
@@ -715,7 +729,7 @@ pub fn update_hover_and_sketch_cursor(
 
         // Extrude and Revolve take shapes and faces: a point in the middle of a circle must not
         // get in the way.
-        if reg_diag {
+        if reg_diag || ui_state.modelling_dialog.is_some() {
             ui_state.hovered_vertex_mm = None;
         }
         if ui_state.hovered_vertex_mm.is_some() {
@@ -1403,6 +1417,7 @@ pub fn handle_viewport_left_down_ray(
                         new_plane = Some(SketchPlaneRef::PlanarFace {
                             source_face_id: fid,
                             frame: PlaneFrame3::from_origin_normal(origin, normal),
+                            pin: Default::default(),
                         });
                         break;
                     }
@@ -1596,6 +1611,40 @@ pub fn handle_viewport_left_down_ray(
         }
     }
 
+    // 3.5. Selection boxes of the hole / loft / surface / sheet metal / frame dialog
+    if let Some(wants) = ui_state.modelling_dialog.as_ref().map(|d| d.wants()) {
+        let hit = pick_brep_face_from_parts(&ui_state.snapshot.parts, ro, rd);
+        let plane = ui_state.hovered_datum.map(SketchPlaneRef::Datum).or_else(|| {
+            let id = ui_state.hovered_custom_plane?;
+            ui_state.snapshot.features.iter().find_map(|f| match f {
+                FeatureNode::Plane(p) if p.id == id => Some(SketchPlaneRef::CustomPlane { plane_id: id, frame: p.frame }),
+                _ => None,
+            })
+        });
+        let on_line = ui_state.hovered_edge.is_some() || ui_state.hovered_sketch_curve_3d.is_some();
+        let on_face = hit.as_ref().filter(|_| !on_line && ui_state.hovered_region.is_none() && plane.is_none());
+        let pick = crate::modelling_dialog::Pick {
+            region: ui_state.hovered_region,
+            face: on_face.filter(|_| wants.face).and_then(|(_, h)| ui_state.any_face_ref(h.face_id)),
+            at_mm: on_face.map(|(_, h)| h.hit_world_mm),
+            edge: ui_state.hovered_edge,
+            curve: ui_state.hovered_sketch_curve_3d,
+            point: wants.point.then(|| sketch_point_at(&ui_state.snapshot, camera, cursor_px, vp_size)).flatten(),
+            part: on_face.filter(|_| wants.part).map(|h| h.0),
+            plane,
+            whole: ui_state.shift_held,
+        };
+        if let Some(d) = &mut ui_state.modelling_dialog
+            && !d.click(&pick, rpc)
+            && hit.is_none()
+        {
+            begin_box_or_clear(ui_state, camera, cursor_px, vp_size);
+        }
+        ui_state.geometry_dirty = true;
+        ui_state.overlay_dirty = true;
+        return;
+    }
+
     // 4. Boolean Dialog Part Picking
     if let Some(b) = &mut ui_state.boolean_dialog
         && let Some((part_id, _)) = pick_brep_face_from_parts(&ui_state.snapshot.parts, ro, rd)
@@ -1696,6 +1745,7 @@ pub fn handle_viewport_left_down_ray(
                     FaceSurfaceKind::Plane { origin, normal } => Some(SketchPlaneRef::PlanarFace {
                         source_face_id: fid,
                         frame: PlaneFrame3::from_origin_normal(origin, normal),
+                        pin: Default::default(),
                     }),
                     _ => None,
                 })
@@ -2896,14 +2946,25 @@ pub fn delete_selection_request(ui_state: &ClientUiState) -> Option<ClientReques
     (n > 0).then_some(ClientRequest::DeleteItems { instance_ids, mate_ids, feature_ids, folder_ids, connector_ids })
 }
 
-/// Sketches a feature is made from.
-fn uses_sketch(f: &FeatureNode) -> Vec<FeatureId> {
-    match f {
-        FeatureNode::Extrude(e) => vec![e.sketch_id],
-        FeatureNode::Revolve(r) => vec![r.sketch_id],
-        FeatureNode::Sweep(s) => vec![s.profile_sketch_id, s.path_sketch_id],
-        _ => Vec::new(),
+/// The point of a visible sketch under the cursor.
+fn sketch_point_at(snap: &inventia_protocol::DocumentSnapshot, camera: &OrbitCamera, cursor_px: Vec2, vp_size: Vec2) -> Option<(FeatureId, usize)> {
+    let mut best: Option<(f32, FeatureId, usize)> = None;
+    for f in &snap.features {
+        let FeatureNode::Sketch(s) = f else { continue };
+        if !s.visible {
+            continue;
+        }
+        let frame = s.plane.frame();
+        for (i, p) in s.points.iter().enumerate() {
+            let w = frame.to_world(*p);
+            let Some(px) = camera.world_to_screen([w.x as f32, w.y as f32, w.z as f32], vp_size) else { continue };
+            let d = px.distance(cursor_px);
+            if d < 9.0 && best.is_none_or(|b| d < b.0) {
+                best = Some((d, s.id, i));
+            }
+        }
     }
+    best.map(|b| (b.1, b.2))
 }
 
 /// Delete key / menu (viewport or tree): deletes EVERY selected item as one undo step. No
@@ -2937,7 +2998,7 @@ pub fn delete_selection(ui_state: &mut ClientUiState, rpc: &RpcClientHandle) -> 
             .snapshot
             .features
             .iter()
-            .filter(|f| !feature_ids.contains(&f.id()) && uses_sketch(f).iter().any(|s| feature_ids.contains(s)))
+            .filter(|f| !feature_ids.contains(&f.id()) && f.used_sketches().iter().any(|s| feature_ids.contains(s)))
             .map(|f| f.name().to_string())
             .collect(),
         _ => Vec::new(),
@@ -3223,7 +3284,7 @@ mod tests {
         ui.hovered_vertex_mm = Some([0.0, 0.0, 0.0]);
         click_world(&mut ui, &mut cam, &rpc, [0.0, 0.0, 0.0]);
         no_hover(&mut ui);
-        ui.hovered_edge = Some(EdgeRef { part_id: 1, edge_id: 3, local_edge_index: 0, midpoint_mm: [5.0, 0.0, 0.0] });
+        ui.hovered_edge = Some(EdgeRef { part_id: 1, edge_id: 3, local_edge_index: 0, midpoint_mm: [5.0, 0.0, 0.0], pin: Default::default() });
         click_world(&mut ui, &mut cam, &rpc, [5.0, 0.0, 0.0]);
         no_hover(&mut ui);
         ui.hovered_vertex_mm = Some([10.0, 0.0, 0.0]);

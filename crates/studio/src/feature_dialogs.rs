@@ -71,6 +71,8 @@ pub fn draw_feature_dialogs(ctx: &egui::Context, ui_state: &mut ClientUiState, r
     draw_chamfer_dialog(ctx, ui_state, rpc);
     draw_mirror_dialog(ctx, ui_state, rpc);
     draw_boolean_dialog(ctx, ui_state, rpc);
+    crate::modelling_dialog::draw(ctx, ui_state, rpc);
+    crate::modelling_dialog::draw_cut_list(ctx, ui_state);
     draw_derived_dialog(ctx, ui_state, rpc);
     draw_insert_part_dialog(ctx, ui_state, rpc);
     draw_assembly_mate_dialog(ctx, ui_state, rpc);
@@ -182,9 +184,9 @@ fn draw_body_picker(ui: &mut egui::Ui, title: &str, active: &mut bool, target_pa
     }
 }
 
-fn draw_merge_scope(ui: &mut egui::Ui, merge_all: &mut bool, active: &mut bool, target_parts: &mut Vec<PartId>, ui_state: &ClientUiState, live: &mut bool) {
+pub(crate) fn draw_merge_scope(ui: &mut egui::Ui, all: &str, merge_all: &mut bool, active: &mut bool, target_parts: &mut Vec<PartId>, ui_state: &ClientUiState, live: &mut bool) {
     ui.separator();
-    if ui.checkbox(merge_all, "Merge with all bodies").changed() {
+    if ui.checkbox(merge_all, all).changed() {
         // "All" replaces any earlier hand-picked bodies; they must not linger and come back
         // as the scope when the box is unticked again.
         if *merge_all { target_parts.clear(); }
@@ -319,7 +321,7 @@ fn draw_extrude_dialog(ctx: &egui::Context, ui_state: &mut ClientUiState, rpc: &
             ui.add_space(4.0);
             draw_planar_face_chips(ui, &mut dlg.selected_faces, ui_state, &mut live);
 
-            if dlg.mode != ExtrudeMode::New { draw_merge_scope(ui, &mut dlg.merge_all, &mut dlg.picking_merge_scope, &mut dlg.target_parts, ui_state, &mut live); }
+            if dlg.mode != ExtrudeMode::New { draw_merge_scope(ui, "Merge with all bodies", &mut dlg.merge_all, &mut dlg.picking_merge_scope, &mut dlg.target_parts, ui_state, &mut live); }
 
             if live {
                 let sk_id = dlg.selected_regions.first().map(|r| r.sketch_id).unwrap_or(dlg.sketch_id);
@@ -472,7 +474,7 @@ fn draw_revolve_dialog(ctx: &egui::Context, ui_state: &mut ClientUiState, rpc: &
             if ui.add(egui::Slider::new(&mut dlg.angle_deg, 1.0..=360.0).text("°")).changed() { live = true; }
             if ui.checkbox(&mut dlg.symmetric, "Symmetric").changed() { live = true; }
             draw_multi_sketch_regions(ui, &mut dlg.selected_regions, ui_state, &mut live, true);
-            if dlg.mode != ExtrudeMode::New { draw_merge_scope(ui, &mut dlg.merge_all, &mut dlg.picking_merge_scope, &mut dlg.target_parts, ui_state, &mut live); }
+            if dlg.mode != ExtrudeMode::New { draw_merge_scope(ui, "Merge with all bodies", &mut dlg.merge_all, &mut dlg.picking_merge_scope, &mut dlg.target_parts, ui_state, &mut live); }
 
             if live {
                 let sk_id = dlg.selected_regions.first().map(|r| r.sketch_id).unwrap_or(dlg.sketch_id);
@@ -598,7 +600,7 @@ fn draw_sweep_dialog(ctx: &egui::Context, ui_state: &mut ClientUiState, rpc: &Rp
 
             if sw.mode != ExtrudeMode::New {
                 let mut scope_active = sw.picking_slot == 2;
-                draw_merge_scope(ui, &mut sw.merge_all, &mut scope_active, &mut sw.target_parts, ui_state, &mut live);
+                draw_merge_scope(ui, "Merge with all bodies", &mut sw.merge_all, &mut scope_active, &mut sw.target_parts, ui_state, &mut live);
                 if scope_active {
                     sw.picking_slot = 2;
                 } else if sw.picking_slot == 2 {
@@ -2239,7 +2241,7 @@ mod dialog_tests {
         let rpc = RpcClientHandle::detached_for_test();
         let mut ui = extrude_ui(&rpc);
         ui.snapshot.features.push(square_sketch(7));
-        ui.extrude_dialog.as_mut().unwrap().selected_regions = vec![RegionRef { sketch_id: 7, region_index: 0 }];
+        ui.extrude_dialog.as_mut().unwrap().selected_regions = vec![RegionRef { sketch_id: 7, region_index: 0, pin: Default::default() }];
         let mut h = UiHarness::new();
         h.settle(|ctx| draw_extrude_dialog(ctx, &mut ui, &rpc));
         assert!(h.has_text("Shapes to use: 1 selected"));
@@ -2257,9 +2259,9 @@ mod dialog_tests {
         let rpc = RpcClientHandle::detached_for_test();
         let mut ui = extrude_ui(&rpc);
         let FeatureNode::Sketch(mut sk) = square_sketch(7) else { unreachable!() };
-        sk.plane = inventia_protocol::SketchPlaneRef::PlanarFace { source_face_id: 3, frame: Default::default() };
+        sk.plane = inventia_protocol::SketchPlaneRef::PlanarFace { source_face_id: 3, frame: Default::default(), pin: Default::default() };
         ui.snapshot.features.push(FeatureNode::Sketch(sk));
-        ui.extrude_dialog.as_mut().unwrap().selected_regions = vec![RegionRef { sketch_id: 7, region_index: 0 }];
+        ui.extrude_dialog.as_mut().unwrap().selected_regions = vec![RegionRef { sketch_id: 7, region_index: 0, pin: Default::default() }];
         let mut h = UiHarness::new();
         h.settle(|ctx| draw_extrude_dialog(ctx, &mut ui, &rpc));
         h.click_text("Remove (Cut)", |ctx| draw_extrude_dialog(ctx, &mut ui, &rpc));

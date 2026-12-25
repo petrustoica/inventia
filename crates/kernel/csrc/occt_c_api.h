@@ -348,6 +348,85 @@ int occt_project_hlr(
 
 void occt_free_projection(OcctProjResultC* result);
 
+/// A reference to an edge and what is known about it (`key == 0`: a new reference).
+typedef struct OcctEdgePinC {
+    uint32_t src;          // out: which input it answers
+    uint32_t local_id;
+    double midpoint_mm[3];
+    uint64_t key;
+    uint64_t faces[2];
+    uint32_t siblings;     // edges between the same two faces
+} OcctEdgePinC;
+
+typedef struct OcctFacePinC {
+    uint32_t local_id;
+    double centroid_mm[3];
+    double normal[3];      // planes only, else 0
+    uint64_t key;
+    int planar;
+} OcctFacePinC;
+
+/// Finds referenced edges. `only_key`: by persistent name only (searching other bodies).
+/// An input may be answered by several edges (a split border) or none.
+int occt_resolve_edges(const OcctShapeHandle* shape, const OcctEdgePinC* in, size_t n, int only_key,
+                       OcctEdgePinC** out, size_t* out_n, char** out_error);
+void occt_free_edge_pins(OcctEdgePinC* pins);
+/// 1 = found (`pin` updated), 0 = not there.
+int occt_resolve_face(const OcctShapeHandle* shape, OcctFacePinC* pin, int only_key);
+int occt_has_solid(const OcctShapeHandle* shape);
+/// Box around the shape: min x, y, z, max x, y, z.
+int occt_bounds(const OcctShapeHandle* shape, double out[6]);
+
+/// A curve in space: 0 = line a->b, 1 = arc a->b->c, 2 = circle (centre a, normal b, x axis c).
+typedef struct OcctCurve3C {
+    uint32_t kind;
+    double a[3], b[3], c[3];
+    double radius;
+    uint64_t tag;
+} OcctCurve3C;
+
+/// Curves joined end to end into wires. Their names are the tags / the names of the edges.
+OcctShapeHandle* occt_curves(const OcctCurve3C* curves, size_t n, char** out_error);
+OcctShapeHandle* occt_edge_curves(const OcctShapeHandle* shape, const uint32_t* local_ids, size_t n, char** out_error);
+OcctShapeHandle* occt_join_curves(const OcctShapeHandle* const* sets, size_t n, char** out_error);
+/// The `index`-th border of a face (0 = outer); NULL without an error when there is none.
+OcctShapeHandle* occt_face_border(const OcctShapeHandle* shape, uint32_t local_id, size_t index, char** out_error);
+OcctShapeHandle* occt_point(const double at[3]);
+
+OcctShapeHandle* occt_curves_extrude(const OcctShapeHandle* curves, const double from[3], const double along[3], uint64_t feature_id, char** out_error);
+OcctShapeHandle* occt_curves_revolve(const OcctShapeHandle* curves, const double axis_origin[3], const double axis_dir[3],
+                                     double angle_rad, int symmetric, uint64_t feature_id, char** out_error);
+OcctShapeHandle* occt_curves_sweep(const OcctShapeHandle* curves, const OcctShapeHandle* path, uint64_t feature_id, char** out_error);
+OcctShapeHandle* occt_curves_fill(const OcctShapeHandle* curves, uint64_t feature_id, char** out_error);
+OcctShapeHandle* occt_loft(const OcctShapeHandle* const* sections, size_t n, int solid, int ruled, uint64_t feature_id, char** out_error);
+OcctShapeHandle* occt_offset_faces(const OcctShapeHandle* shape, const uint32_t* local_ids, size_t n, double distance_mm, uint64_t feature_id, char** out_error);
+OcctShapeHandle* occt_thicken(const OcctShapeHandle* surface, double thickness_mm, int symmetric, uint64_t feature_id, char** out_error);
+/// `keep`: 0 = both sides, 1 = the side the tool's normal points to, 2 = the other.
+OcctShapeHandle* occt_split(const OcctShapeHandle* target, const OcctShapeHandle* tool, int keep, uint64_t feature_id, char** out_error);
+OcctShapeHandle* occt_plane_face(const double origin[3], const double u_axis[3], const double normal[3], double half_size_mm, uint64_t feature_id, char** out_error);
+OcctShapeHandle* occt_sew(const OcctShapeHandle* const* shapes, size_t n, double tolerance_mm, char** out_error);
+/// Solids and connected surfaces of a shape.
+int occt_explode_bodies(const OcctShapeHandle* handle, OcctShapeHandle*** out, size_t* out_count, char** out_error);
+
+/// A straight edge of a plate: `n` = outward normal of the face the wall folds towards, `o` =
+/// away from the plate, both across the edge p0 -> p1.
+typedef struct OcctSheetEdgeC {
+    double p0[3], p1[3], n[3], o[3];
+    double thickness_mm;
+} OcctSheetEdgeC;
+int occt_sheet_edge(const OcctShapeHandle* shape, uint32_t local_id, OcctSheetEdgeC* out, char** out_error);
+
+typedef struct OcctBendC {
+    double p0[3], p1[3];
+    double angle_rad;      // > 0 folds towards the viewer of the pattern
+    double radius_mm;
+} OcctBendC;
+/// Unfolds a sheet-metal solid into a flat plate on the XY plane, seen from +Z.
+/// `local_face == 0`: the largest flat face stays put. `thickness_mm <= 0`: measured.
+OcctShapeHandle* occt_unfold(const OcctShapeHandle* shape, uint32_t local_face, double thickness_mm, double k_factor,
+                             uint64_t feature_id, OcctBendC** out_bends, size_t* out_n, double* out_thickness, char** out_error);
+void occt_free_bends(OcctBendC* bends);
+
 #ifdef __cplusplus
 }
 #endif

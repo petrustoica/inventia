@@ -589,7 +589,10 @@ impl StudioApp {
         }
 
         let custom_planes: Vec<&PlaneData> = custom_planes_storage.iter().collect();
-        let selected_regions: &[RegionRef] = if let Some(dlg) = &self.ui_state.extrude_dialog {
+        let picked_regions = self.ui_state.modelling_dialog.as_ref().map(|d| d.regions());
+        let selected_regions: &[RegionRef] = if let Some(r) = &picked_regions {
+            r
+        } else if let Some(dlg) = &self.ui_state.extrude_dialog {
             &dlg.selected_regions
         } else if let Some(dlg) = &self.ui_state.revolve_dialog {
             &dlg.selected_regions

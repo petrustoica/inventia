@@ -78,7 +78,7 @@ pub fn face_ref(parts: &[PartBody], part_id: u32, face: u32) -> Result<FaceRef, 
         FaceSurfaceKind::Plane { normal, .. } => normal,
         _ => average,
     };
-    Ok(FaceRef { part_id, face_id: face, centroid_mm: centroid.to_array(), normal: normal.to_array() })
+    Ok(FaceRef { part_id, face_id: face, centroid_mm: centroid.to_array(), normal: normal.to_array(), pin: Default::default() })
 }
 
 pub fn find_edge(parts: &[PartBody], part_id: u32, edge: u32, local: u32) -> Result<&EdgePolyline, String> {
@@ -92,7 +92,7 @@ pub fn find_edge(parts: &[PartBody], part_id: u32, edge: u32, local: u32) -> Res
 
 pub fn edge_ref(parts: &[PartBody], part_id: u32, edge: u32, local: u32) -> Result<EdgeRef, String> {
     let e = find_edge(parts, part_id, edge, local)?;
-    Ok(EdgeRef { part_id, edge_id: edge, local_edge_index: local, midpoint_mm: midpoint(e).to_array() })
+    Ok(EdgeRef { part_id, edge_id: edge, local_edge_index: local, midpoint_mm: midpoint(e).to_array(), pin: Default::default() })
 }
 
 /// Sketch plane on a planar face, with the frame the desktop uses for the same click.
@@ -100,7 +100,7 @@ pub fn face_plane(parts: &[PartBody], part_id: u32, face: u32) -> Result<SketchP
     let d = part(parts, part_id)?.mesh.faces.iter().find(|f| f.face_id == face);
     match d.map(|d| &d.kind) {
         Some(FaceSurfaceKind::Plane { origin, normal }) => {
-            Ok(SketchPlaneRef::PlanarFace { source_face_id: face, frame: PlaneFrame3::from_origin_normal(*origin, *normal) })
+            Ok(SketchPlaneRef::PlanarFace { source_face_id: face, frame: PlaneFrame3::from_origin_normal(*origin, *normal), pin: Default::default() })
         }
         Some(_) => Err(format!("face {part_id}/{face} is not flat; a sketch plane needs a flat face")),
         None => Err(format!("part {part_id} has no face {face}; call get_geometry again")),

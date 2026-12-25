@@ -211,6 +211,7 @@ pub fn pick_brep_edge(
                 edge_id: edge.edge_id,
                 local_edge_index: edge.local_edge_index,
                 midpoint_mm,
+                pin: Default::default(),
             };
 
             for pair in edge.points_mm.windows(2) {
@@ -316,6 +317,7 @@ pub fn pick_assembly_edge(
                 edge_id: edge.edge_id,
                 local_edge_index: edge.local_edge_index,
                 midpoint_mm,
+                pin: Default::default(),
             };
 
             for pair in pts_world.windows(2) {
@@ -624,7 +626,7 @@ pub fn pick_sketch_region_3d(
             && best.is_none_or(|(_, bt)| t < bt)
             && let Some(region_index) = inventia_math::pick_sketch_region(&sk.regions, uv)
         {
-            best = Some((RegionRef { sketch_id: sk.id, region_index }, t));
+            best = Some((RegionRef { sketch_id: sk.id, region_index, pin: Default::default() }, t));
         }
     }
     best
@@ -2468,6 +2470,7 @@ mod tests {
             material: None,
             mass_props: inventia_protocol::PartMassProps::default(),
             mate_references: Vec::new(),
+            info: Default::default(),
         };
 
         let vp = Vec2::new(800.0, 600.0);
@@ -2719,6 +2722,7 @@ mod tests {
             material: None,
             mass_props: inventia_protocol::PartMassProps::default(),
             mate_references: Vec::new(),
+            info: Default::default(),
         };
 
         // Instance 1 at (50, 0, 0)
@@ -2877,6 +2881,7 @@ mod tests {
             material: None,
             mass_props: inventia_protocol::PartMassProps::default(),
             mate_references: Vec::new(),
+            info: Default::default(),
         };
 
         let mut sketch = SketchData::new(5, "Sk".to_string(), inventia_protocol::SketchPlaneRef::Datum(DatumPlane::Top));
@@ -2949,6 +2954,7 @@ mod tests {
         };
 
         let part = PartBody {
+            info: Default::default(),
             part_id: 1,
             name: "PartMC".to_string(),
             color_rgba: [0.8, 0.8, 0.8, 1.0],
@@ -3132,6 +3138,7 @@ mod tests {
             material: None,
             mass_props: inventia_protocol::PartMassProps::default(),
             mate_references: vec![],
+            info: Default::default(),
         };
 
         // 1. Raycast against parts
@@ -3277,6 +3284,7 @@ mod tests {
             material: None,
             mass_props: inventia_protocol::PartMassProps::default(),
             mate_references: vec![],
+            info: Default::default(),
         };
 
         let mut cam = OrbitCamera {
@@ -3317,6 +3325,7 @@ mod tests {
             points_mm: vec![[0.0, 0.0, 0.0], [20.0, 0.0, 0.0]],
         };
         let part = PartBody {
+            info: Default::default(),
             part_id: 1,
             name: "PartAssy".to_string(),
             color_rgba: [0.8, 0.8, 0.8, 1.0],
@@ -3432,6 +3441,7 @@ mod tests {
             points_mm: pts.clone(),
         };
         let part = PartBody {
+            info: Default::default(),
             part_id: 1,
             name: "CylinderRing".to_string(),
             color_rgba: [0.8, 0.8, 0.8, 1.0],
@@ -3527,6 +3537,7 @@ mod tests {
             material: None,
             mass_props: inventia_protocol::PartMassProps::default(),
             mate_references: Vec::new(),
+            info: Default::default(),
         };
 
         let vp = Vec2::new(800.0, 600.0);
@@ -3577,6 +3588,7 @@ mod tests {
             material: None,
             mass_props: inventia_protocol::PartMassProps::default(),
             mate_references: Vec::new(),
+            info: Default::default(),
         };
 
         // Part 2: Back part with edge and vertex at z = -10
@@ -3607,6 +3619,7 @@ mod tests {
             material: None,
             mass_props: inventia_protocol::PartMassProps::default(),
             mate_references: Vec::new(),
+            info: Default::default(),
         };
 
         let inst_front = AssemblyInstance {
@@ -3669,6 +3682,7 @@ mod tests {
             points_mm: pts,
         };
         let part = PartBody {
+            info: Default::default(),
             part_id: 1,
             name: "AssyPart".to_string(),
             color_rgba: [0.8, 0.8, 0.8, 1.0],
@@ -3779,6 +3793,7 @@ mod tests {
             material: None,
             mass_props: inventia_protocol::PartMassProps::default(),
             mate_references: vec![],
+            info: Default::default(),
         };
 
         let mut cam = OrbitCamera {
@@ -3860,6 +3875,7 @@ mod tests {
             material: None,
             mass_props: inventia_protocol::PartMassProps::default(),
             mate_references: vec![],
+            info: Default::default(),
         };
 
         let mut cam = OrbitCamera {
@@ -3935,6 +3951,7 @@ mod tests {
             material: None,
             mass_props: inventia_protocol::PartMassProps::default(),
             mate_references: vec![],
+            info: Default::default(),
         };
 
         let mut cam = OrbitCamera {
@@ -3979,6 +3996,7 @@ mod tests {
             material: None,
             mass_props: inventia_protocol::PartMassProps::default(),
             mate_references: vec![],
+            info: Default::default(),
         };
         let inst = AssemblyInstance {
             instance_id: 7,
@@ -4043,6 +4061,7 @@ mod tests {
             material: None,
             mass_props: inventia_protocol::PartMassProps::default(),
             mate_references: vec![],
+            info: Default::default(),
         };
         let all = collect_part_mate_references(&part);
         assert_eq!(all.len(), 1, "part connectors of a hexagon circle: {all:?}");

@@ -1164,6 +1164,7 @@ mod tests {
                 mass_props: Default::default(),
                 transparent: false,
                 mate_references: Vec::new(),
+                info: Default::default(),
             },
             instance_id: None,
         }

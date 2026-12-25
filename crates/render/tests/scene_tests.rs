@@ -130,7 +130,7 @@ fn test_sketch_regions_rendering_and_picking() {
     let ray_o = DVec3::new(10.0, 10.0, 50.0);
     let ray_d = DVec3::NEG_Z;
     let hit = pick_sketch_region_3d(&[&sketch], ray_o, ray_d);
-    assert_eq!(hit, Some((RegionRef { sketch_id: 1, region_index: 0 }, 50.0)));
+    assert_eq!(hit, Some((RegionRef { sketch_id: 1, region_index: 0, pin: Default::default() }, 50.0)));
 
     // Region rendering when committed (unselected subtle fill)
     let overlay_committed = SketchOverlayInput::default();
@@ -139,7 +139,7 @@ fn test_sketch_regions_rendering_and_picking() {
     assert!((geom_c.alpha_verts[0].color[3] - 0.10).abs() < 1e-3); // subtle 0.10 alpha
 
     // Region rendering when selected (amber highlight)
-    let rref = RegionRef { sketch_id: 1, region_index: 0 };
+    let rref = RegionRef { sketch_id: 1, region_index: 0, pin: Default::default() };
     let overlay_sel = SketchOverlayInput {
         selected_regions: &[rref],
         ..Default::default()
@@ -472,6 +472,7 @@ fn test_assembly_gizmo_pivot_axis_6_rendering() {
 
 fn tri_part(part_id: u32, x0: f32, face: u32, visible: bool, transparent: bool) -> PartBody {
     PartBody {
+            info: Default::default(),
         part_id,
         name: format!("Part {part_id}"),
         color_rgba: [0.5, 0.5, 0.5, 1.0],

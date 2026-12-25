@@ -19,7 +19,7 @@ use crate::scene::{SavedStudioTab, StudioTabId};
 use crate::features::CustomScriptManifest;
 
 /// Bump on any breaking change to [`SyncRequest`]/[`SyncResponse`]/cloud types.
-pub const CLOUD_PROTOCOL_VERSION: u32 = 18;
+pub const CLOUD_PROTOCOL_VERSION: u32 = 19;
 /// Default TCP port of a hub.
 pub const DEFAULT_HUB_PORT: u16 = 7979;
 /// Branch names starting with this prefix are local-only branches of one account on a node

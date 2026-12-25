@@ -157,6 +157,8 @@ pub struct PartBody {
     pub transparent: bool,
     #[serde(default)]
     pub mate_references: Vec<MateReferenceDef>,
+    #[serde(default)]
+    pub info: crate::modelling::PartInfo,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

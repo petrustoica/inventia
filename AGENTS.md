@@ -27,7 +27,7 @@ text verdict. At most one before and one after per change.
 
 ## 1. Tech Stack Lock (Non-Negotiable)
 
-- **Core Language**: Rust workspace (`2024` edition; `#![forbid(unsafe_code)]` across `inventia-math`, `inventia-protocol`, `inventia-vault`, `inventia-script`, `inventia-fea`, `inventia-server`, `inventia-render`, `inventia-client-core`, `inventia-assistant`, and `inventia-client`; `#![deny(unsafe_code)]` in `crates/kernel/src/lib.rs` with `#![allow(unsafe_code)]` isolated in `crates/kernel/src/occt_ffi.rs`).
+- **Core Language**: Rust workspace (`2024` edition; `#![forbid(unsafe_code)]` across `inventia-math`, `inventia-protocol`, `inventia-vault`, `inventia-script`, `inventia-fea`, `inventia-server`, `inventia-render`, `inventia-client-core`, `inventia-assistant`, and `inventia-client`; `#![deny(unsafe_code)]` in `crates/kernel/src/lib.rs` with `#![allow(unsafe_code)]` isolated in `crates/kernel/src/occt_ffi.rs` and its submodule).
 - **GPU Viewport**: `wgpu` + **WGSL** (`crates/render`), reversed-Z `Depth32Float` (`CompareFunction::GreaterEqual`, clear `0.0`), negative opaque face depth bias (`-2, -1.5`), 4x MSAA, retained instanced `GpuScene` arenas, and dynamic overlays.
 - **CAD Source of Truth**:
   1. **Parametric Geometry Kernel (CPU, `f64`)**: Feature graph, Levenberg-Marquardt 2D sketch solver, 6-DOF assembly solver (`inventia-math`), and exact B-Rep evaluation via the OpenCASCADE C++17 FFI bridge (`inventia-kernel`).

@@ -45,6 +45,7 @@ fn part(id: u32, mesh: BRepSceneMesh) -> PartBody {
         mass_props: Default::default(),
         transparent: false,
         mate_references: Vec::new(),
+        info: Default::default(),
     }
 }
 

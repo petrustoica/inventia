@@ -1,12 +1,17 @@
 #![deny(unsafe_code)]
 
 pub mod drawing;
+mod frame;
+pub mod hole;
 mod memo;
 pub mod occt_ffi;
 pub mod preview;
+mod refs;
 pub mod script_ops;
+mod sheet_metal;
 pub mod sketch_loops;
 pub mod solid_ops;
+mod surfacing;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -203,9 +208,10 @@ pub struct OcctKernel {
     /// Finished meshes by shape: `(shape tag, part id, many parts)`.
     part_meshes: HashMap<(u64, PartId, u8), (SharedMesh, PartMassProps)>,
     /// Bodies of the last run of each script feature, with the inputs of that run.
-    script_runs: HashMap<FeatureId, (inventia_protocol::CustomScriptData, PlaneFrame3, Vec<script_ops::ScriptBody>)>,
+    script_runs: ScriptRuns,
     /// Each sketch as the last rebuild left it.
     solved_sketches: HashMap<FeatureId, SketchData>,
+    region_keys: refs::RegionKeys,
 }
 
 impl Default for OcctKernel {
@@ -230,6 +236,7 @@ impl OcctKernel {
             part_meshes: HashMap::new(),
             script_runs: HashMap::new(),
             solved_sketches: HashMap::new(),
+            region_keys: refs::RegionKeys::default(),
         }
     }
 
@@ -470,6 +477,12 @@ impl OcctKernel {
                 uv0.x, uv0.y, uv1.x, uv1.y
             ));
         }
+        // Where to fold a flat pattern, on a layer of its own.
+        for b in target_faces.iter().flat_map(|(part, _)| &part.info.bends) {
+            let (a, z) = (frame.to_uv(DVec3::from_array(b.start_mm)), frame.to_uv(DVec3::from_array(b.end_mm)));
+            let layer = if b.angle_deg > 0.0 { "BEND_UP" } else { "BEND_DOWN" };
+            dxf.push_str(&format!("0\nLINE\n8\n{layer}\n10\n{:.6}\n20\n{:.6}\n30\n0.0\n11\n{:.6}\n21\n{:.6}\n31\n0.0\n", a.x, a.y, z.x, z.y));
+        }
         dxf.push_str("0\nENDSEC\n0\nEOF\n");
 
         if let Some(parent) = Path::new(path).parent() {
@@ -580,56 +593,19 @@ impl OcctKernel {
             .map(|v| (v.name.clone(), v.value_mm))
             .collect();
 
-        let update_planar_face_origin = |frame: &mut PlaneFrame3, bodies: &[(PartId, String, [f32; 4], OcctShape)], source_face_id: Option<FaceId>| {
-            if let Some(target_fid) = source_face_id {
-                for (pid, _, _, shape) in bodies {
-                    if let Ok(mesh) = shape.tessellate_shared(0.2, 0.5) {
-                        for f in &mesh.faces {
-                            if solid_ops::stamped_face_id(f.face_id, *pid) == target_fid
-                                && let FaceSurfaceKind::Plane { origin, normal: _ } = f.kind {
-                                    let proj = (origin - frame.origin).dot(frame.normal);
-                                    frame.origin += frame.normal * proj;
-                                    return;
-                                }
-                        }
-                    }
-                }
-            }
-
-            let mut best_drift = f64::MAX;
-            let mut best_proj = 0.0;
-            for (_, _, _, shape) in bodies {
-                if let Ok(mesh) = shape.tessellate_shared(0.2, 0.5) {
-                    for f in &mesh.faces {
-                        if let FaceSurfaceKind::Plane { origin, normal } = f.kind
-                            && normal.dot(frame.normal) > 0.99
-                        {
-                            let diff = origin - frame.origin;
-                            let proj = diff.dot(frame.normal);
-                            let lateral = (diff - frame.normal * proj).length();
-                            if lateral < best_drift {
-                                best_drift = lateral;
-                                best_proj = proj;
-                            }
-                        }
-                    }
-                }
-            }
-            if best_drift < f64::MAX {
-                frame.origin += frame.normal * best_proj;
-            }
-        };
-
         // Hidden parts still take part in "Merge with all bodies"; see `apply_solid_feature`.
         let is_hidden = |pid: PartId| overrides.visibility.get(&pid) == Some(&false);
         let mut plane_frames: HashMap<FeatureId, PlaneFrame3> = HashMap::new();
         let mut sketch_cache: HashMap<FeatureId, SketchData> = HashMap::new();
         let mut bodies: Vec<(PartId, String, [f32; 4], OcctShape)> = Vec::new();
         // STEP solids, already stamped with their part id (shared with the global STEP cache).
-        let mut pre_computed_step_parts: HashMap<PartId, (SharedMesh, PartMassProps)> = HashMap::new();
+        // Good for as long as the part still has that shape (its tag).
+        let mut pre_computed_step_parts: HashMap<PartId, (u64, SharedMesh, PartMassProps)> = HashMap::new();
         let mut part_ids = std::mem::take(&mut self.part_ids);
         // Part metadata assigned by custom scripts to the parts they created.
         let mut script_part_meta: HashMap<PartId, script_ops::ScriptPartMeta> = HashMap::new();
+        let mut part_info: HashMap<PartId, inventia_protocol::PartInfo> = HashMap::new();
+        let mut region_keys = std::mem::take(&mut self.region_keys);
         let mut rolled_back = false;
         // Features are evaluated strictly in order: a failing feature is skipped (its input bodies
         // pass through unchanged) and recorded here, so it never blocks earlier features from
@@ -649,6 +625,16 @@ impl OcctKernel {
             let node = &mut features[idx];
             let t_feat = Instant::now();
             part_ids.begin(node_id);
+            if !rolled_back {
+                let up = refs::Upstream { bodies: &bodies, sketches: &sketch_cache, planes: &plane_frames, before: &self.cached_sketches };
+                match refs::refresh(node, &up, &mut region_keys) {
+                    Ok(note) => feature_errors.extend(note.map(|e| (node_id, node_name.clone(), e))),
+                    Err(e) => {
+                        feature_errors.push((node_id, node_name, e));
+                        continue;
+                    }
+                }
+            }
             match node {
                 FeatureNode::Plane(plane) => {
                     if !rolled_back {
@@ -657,13 +643,6 @@ impl OcctKernel {
                                 && let Ok(v) = inventia_math::eval_cad_expression(expr, &var_pairs, false) {
                                     plane.offset_mm = v;
                                 }
-                        if let SketchPlaneRef::CustomPlane { plane_id, frame } = &mut plane.base {
-                            if let Some(&f) = plane_frames.get(plane_id) {
-                                *frame = f;
-                            }
-                        } else if let SketchPlaneRef::PlanarFace { source_face_id, frame } = &mut plane.base {
-                            update_planar_face_origin(frame, &bodies, Some(*source_face_id));
-                        }
                         plane.recompute_frame();
                     }
                     plane_frames.insert(plane.id, plane.frame);
@@ -671,15 +650,6 @@ impl OcctKernel {
                 FeatureNode::Sketch(sketch) => {
                     let mut imprinted: Option<(Vec<DVec2>, Vec<SketchCurve>)> = None;
                     if !rolled_back {
-                        // 1. Update sketch.plane frame if referencing upstream CustomPlane or PlanarFace
-                        if let SketchPlaneRef::CustomPlane { plane_id, frame } = &mut sketch.plane {
-                            if let Some(&f) = plane_frames.get(plane_id) {
-                                *frame = f;
-                            }
-                        } else if let SketchPlaneRef::PlanarFace { source_face_id, frame } = &mut sketch.plane {
-                            update_planar_face_origin(frame, &bodies, Some(*source_face_id));
-                        }
-
                         // Gather live (upstream-only) part meshes, but only when something needs them:
                         // tessellating every body for every sketch is expensive.
                         let needs_meshes = sketch_loops::bindings_need_part_meshes(sketch)
@@ -688,7 +658,7 @@ impl OcctKernel {
                             bodies
                                 .iter()
                                 .filter_map(|(pid, _, _, shape)| {
-                                    if let Some((mesh, _)) = pre_computed_step_parts.get(pid) {
+                                    if let Some((_, mesh, _)) = pre_computed_step_parts.get(pid).filter(|p| p.0 == shape.tag()) {
                                         let mut m: BRepSceneMesh = (**mesh).clone();
                                         solid_ops::stamp_part_id_on_mesh(&mut m, *pid);
                                         Some((*pid, m))
@@ -761,7 +731,7 @@ impl OcctKernel {
 
                         // 5. Planar Face Imprinting (when sketch.imprint_face() is enabled)
                         if sketch.imprint_face()
-                            && let SketchPlaneRef::PlanarFace { source_face_id, frame } = &sketch.plane
+                            && let SketchPlaneRef::PlanarFace { source_face_id, frame, .. } = &sketch.plane
                         {
                                 let mut host_edges = Vec::new();
                                 for (_pid, mesh) in &live_part_meshes {
@@ -839,188 +809,6 @@ impl OcctKernel {
                 _ if rolled_back => {
                     // Do not execute solid features when rolled back!
                 }
-                FeatureNode::Extrude(ext) => {
-                    if let Some(expr) = &ext.depth_expr
-                        && !expr.trim().is_empty()
-                            && let Ok(v) = inventia_math::eval_cad_expression(expr, &var_pairs, false) {
-                                ext.depth_mm = v;
-                            }
-                    if let Some(expr) = &ext.offset_expr
-                        && !expr.trim().is_empty()
-                            && let Ok(v) = inventia_math::eval_cad_expression(expr, &var_pairs, false) {
-                                ext.offset_mm = v;
-                            }
-                    let backup_bodies = bodies.clone();
-                    let res = (|| -> Result<(), KernelError> {
-                        let tools = solid_ops::build_extrude_tool_shapes(ext, &sketch_cache, &bodies)?;
-                        for tool in tools {
-                            solid_ops::apply_solid_feature(
-                                &mut bodies,
-                                tool,
-                                ext.mode,
-                                &ext.target_parts,
-                                ext.merge_all,
-                                &is_hidden,
-                                &mut part_ids,
-                            )?;
-                        }
-                        Ok(())
-                    })();
-                    match res {
-                        Ok(()) => {
-                            if ext.mode != ExtrudeMode::New {
-                                if ext.merge_all {
-                                    pre_computed_step_parts.clear();
-                                } else {
-                                    for pid in &ext.target_parts {
-                                        pre_computed_step_parts.remove(pid);
-                                    }
-                                }
-                            }
-                            boolean_solid_ms += t_feat.elapsed().as_secs_f64() * 1000.0;
-                        }
-                        Err(e) => {
-                            bodies = backup_bodies;
-                            feature_errors.push((node_id, node_name.clone(), e));
-                        }
-                    }
-                }
-                FeatureNode::Revolve(rev) => {
-                    let backup_bodies = bodies.clone();
-                    let res = (|| -> Result<(), KernelError> {
-                        let tools = solid_ops::build_multi_sketch_revolve_shapes(rev, &sketch_cache)?;
-                        for tool in tools {
-                            solid_ops::apply_solid_feature(
-                                &mut bodies,
-                                tool,
-                                rev.mode,
-                                &rev.target_parts,
-                                rev.merge_all,
-                                &is_hidden,
-                                &mut part_ids,
-                            )?;
-                        }
-                        Ok(())
-                    })();
-                    match res {
-                        Ok(()) => {
-                            if rev.mode != ExtrudeMode::New {
-                                if rev.merge_all {
-                                    pre_computed_step_parts.clear();
-                                } else {
-                                    for pid in &rev.target_parts {
-                                        pre_computed_step_parts.remove(pid);
-                                    }
-                                }
-                            }
-                            boolean_solid_ms += t_feat.elapsed().as_secs_f64() * 1000.0;
-                        }
-                        Err(e) => {
-                            bodies = backup_bodies;
-                            feature_errors.push((node_id, node_name.clone(), e));
-                        }
-                    }
-                }
-                FeatureNode::Fillet(fillet) => {
-                    let backup_bodies = bodies.clone();
-                    match solid_ops::apply_fillet_feature(&mut bodies, fillet) {
-                        Ok(skipped) => {
-                            // Built, but not on every edge: keep it and say so.
-                            feature_errors.extend(skipped.map(|e| (node_id, node_name.clone(), e)));
-                            for e in &fillet.edges {
-                                pre_computed_step_parts.remove(&e.part_id);
-                            }
-                            boolean_solid_ms += t_feat.elapsed().as_secs_f64() * 1000.0;
-                        }
-                        Err(e) => {
-                            bodies = backup_bodies;
-                            feature_errors.push((node_id, node_name.clone(), e));
-                        }
-                    }
-                }
-                FeatureNode::Chamfer(chamfer) => {
-                    let backup_bodies = bodies.clone();
-                    match solid_ops::apply_chamfer_feature(&mut bodies, chamfer) {
-                        Ok(skipped) => {
-                            // Built, but not on every edge: keep it and say so.
-                            feature_errors.extend(skipped.map(|e| (node_id, node_name.clone(), e)));
-                            for e in &chamfer.edges {
-                                pre_computed_step_parts.remove(&e.part_id);
-                            }
-                            boolean_solid_ms += t_feat.elapsed().as_secs_f64() * 1000.0;
-                        }
-                        Err(e) => {
-                            bodies = backup_bodies;
-                            feature_errors.push((node_id, node_name.clone(), e));
-                        }
-                    }
-                }
-                FeatureNode::Mirror(mirror) => {
-                    let backup_bodies = bodies.clone();
-                    match solid_ops::apply_mirror_feature(&mut bodies, mirror, &plane_frames, &mut part_ids) {
-                        Ok(()) => {
-                            boolean_solid_ms += t_feat.elapsed().as_secs_f64() * 1000.0;
-                        }
-                        Err(e) => {
-                            bodies = backup_bodies;
-                            feature_errors.push((node_id, node_name.clone(), e));
-                        }
-                    }
-                }
-                FeatureNode::Boolean(bool_data) => {
-                    let backup_bodies = bodies.clone();
-                    match solid_ops::apply_boolean_feature(&mut bodies, bool_data, &mut part_ids) {
-                        Ok(()) => {
-                            for pid in &bool_data.targets {
-                                pre_computed_step_parts.remove(pid);
-                            }
-                            for tid in &bool_data.tools {
-                                pre_computed_step_parts.remove(tid);
-                            }
-                            boolean_solid_ms += t_feat.elapsed().as_secs_f64() * 1000.0;
-                        }
-                        Err(e) => {
-                            bodies = backup_bodies;
-                            feature_errors.push((node_id, node_name.clone(), e));
-                        }
-                    }
-                }
-                FeatureNode::Sweep(sweep) => {
-                    let backup_bodies = bodies.clone();
-                    let res = (|| -> Result<(), KernelError> {
-                        let tools = solid_ops::build_sweep_tool_shapes(sweep, &sketch_cache, &bodies)?;
-                        for tool in tools {
-                            solid_ops::apply_solid_feature(
-                                &mut bodies,
-                                tool,
-                                sweep.mode,
-                                &sweep.target_parts,
-                                sweep.merge_all,
-                                &is_hidden,
-                                &mut part_ids,
-                            )?;
-                        }
-                        Ok(())
-                    })();
-                    match res {
-                        Ok(()) => {
-                            if sweep.mode != ExtrudeMode::New {
-                                if sweep.merge_all {
-                                    pre_computed_step_parts.clear();
-                                } else {
-                                    for pid in &sweep.target_parts {
-                                        pre_computed_step_parts.remove(pid);
-                                    }
-                                }
-                            }
-                            boolean_solid_ms += t_feat.elapsed().as_secs_f64() * 1000.0;
-                        }
-                        Err(e) => {
-                            bodies = backup_bodies;
-                            feature_errors.push((node_id, node_name.clone(), e));
-                        }
-                    }
-                }
                 FeatureNode::Derived(_) => {}
                 // Assembly-only display reference: never evaluated by the kernel.
                 FeatureNode::AssemblySketch(_) => {}
@@ -1038,6 +826,7 @@ impl OcctKernel {
                         for s in cached.iter_mut() {
                             let part_id = part_ids.next();
                             bodies.push((part_id, s.name.clone(), s.color_rgba, s.shape.clone()));
+                            let tag = s.shape.tag();
                             let stamped = if s.stamped.0 == part_id {
                                 s.stamped.1.clone()
                             } else {
@@ -1047,7 +836,7 @@ impl OcctKernel {
                                 s.stamped = (part_id, m.clone());
                                 m
                             };
-                            pre_computed_step_parts.insert(part_id, (stamped, s.mass_props));
+                            pre_computed_step_parts.insert(part_id, (tag, stamped, s.mass_props));
                         }
                     } else {
                         drop(cache_lock);
@@ -1084,8 +873,8 @@ impl OcctKernel {
                                 stamped: (part_id, stamped_mesh.clone()),
                                 mass_props,
                             });
+                            pre_computed_step_parts.insert(part_id, (shape.tag(), stamped_mesh, mass_props));
                             bodies.push((part_id, name, color_rgba, shape));
-                            pre_computed_step_parts.insert(part_id, (stamped_mesh, mass_props));
                         }
                         let mut cache_lock = global_step_cache().lock().unwrap_or_else(|p| p.into_inner());
                         // Bounded: drop stale versions of this path, and everything when full.
@@ -1098,56 +887,32 @@ impl OcctKernel {
                     }
                     boolean_solid_ms += t_feat.elapsed().as_secs_f64() * 1000.0;
                 }
-                FeatureNode::CustomScript(fs) => {
+                _ => {
                     let backup_bodies = bodies.clone();
-                    let res: Result<(), KernelError> = (|| {
-                        let tools = script_bodies(&mut self.script_runs, fs, &plane_frames)?;
-                        for tool in tools {
-                            // Script metadata names/colors the parts this feature creates; tools
-                            // merged into or cut from existing parts leave those parts unchanged.
-                            let all_new = fs.mode == ExtrudeMode::New || (fs.mode == ExtrudeMode::Add && bodies.is_empty());
-                            let already = part_ids.made().len();
-                            solid_ops::apply_solid_feature(
-                                &mut bodies,
-                                tool.shape,
-                                fs.mode,
-                                &fs.target_parts,
-                                fs.merge_all,
-                                &is_hidden,
-                                &mut part_ids,
-                            )?;
-                            if all_new {
-                                let mut k = 0;
-                                for body in bodies.iter_mut().filter(|b| part_ids.made()[already..].contains(&b.0)) {
-                                    k += 1;
-                                    if let Some(n) = &tool.meta.name {
-                                        body.1 = if k == 1 { n.clone() } else { format!("{n} ({k})") };
-                                    }
-                                    if let Some(c) = tool.meta.color_rgba {
-                                        body.2 = c;
-                                    }
-                                    script_part_meta.insert(body.0, tool.meta.clone());
-                                }
-                            }
-                        }
-                        Ok(())
-                    })();
+                    let res = apply_feature(
+                        node,
+                        Build {
+                            bodies: &mut bodies,
+                            sketches: &sketch_cache,
+                            planes: &plane_frames,
+                            hidden: &is_hidden,
+                            part_ids: &mut part_ids,
+                            info: &mut part_info,
+                            script_runs: &mut self.script_runs,
+                            script_meta: &mut script_part_meta,
+                        },
+                        &var_pairs,
+                    );
                     match res {
-                        Ok(()) => {
-                            if fs.mode != ExtrudeMode::New {
-                                if fs.merge_all {
-                                    pre_computed_step_parts.clear();
-                                } else {
-                                    for pid in &fs.target_parts {
-                                        pre_computed_step_parts.remove(pid);
-                                    }
-                                }
-                            }
+                        // Built, but maybe not everything it asks for: keep it and say so.
+                        Ok(note) => {
+                            feature_errors.extend(note.map(|e| (node_id, node_name.clone(), e)));
                             boolean_solid_ms += t_feat.elapsed().as_secs_f64() * 1000.0;
                         }
                         Err(e) => {
                             bodies = backup_bodies;
                             script_part_meta.retain(|pid, _| !part_ids.made().contains(pid));
+                            part_info.retain(|pid, _| !part_ids.made().contains(pid));
                             feature_errors.push((node_id, node_name.clone(), e));
                         }
                     }
@@ -1160,6 +925,7 @@ impl OcctKernel {
         }
 
         self.part_ids = part_ids;
+        self.region_keys = region_keys;
         self.script_runs.retain(|id, _| features.iter().any(|f| f.id() == *id));
         self.solved_sketches = features.iter().filter_map(|f| if let FeatureNode::Sketch(s) = f { Some((s.id, s.clone())) } else { None }).collect();
 
@@ -1194,7 +960,7 @@ impl OcctKernel {
                 .or_else(|| script_meta.and_then(|m| m.material.as_ref()))
                 .cloned();
             let transparent = script_meta.and_then(|m| m.transparent).unwrap_or(false);
-            let (mesh, mass_props) = if let Some((cached_mesh, cached_props)) = pre_computed_step_parts.remove(part_id) {
+            let (mesh, mass_props) = if let Some((_, cached_mesh, cached_props)) = pre_computed_step_parts.remove(part_id).filter(|p| p.0 == shape.tag()) {
                 (cached_mesh, cached_props)
             } else if let Some(known) = part_meshes.get(&(shape.tag(), *part_id, detail)) {
                 known.clone()
@@ -1228,6 +994,7 @@ impl OcctKernel {
                 mass_props,
                 transparent,
                 mate_references: Vec::new(),
+                info: inventia_protocol::PartInfo { surface: !shape.has_solid(), ..part_info.remove(part_id).unwrap_or_default() },
             };
             solid_ops::generate_deterministic_mate_references(&mut part_body);
 
@@ -1272,10 +1039,87 @@ impl OcctKernel {
     }
 }
 
+/// What a feature is built from and into.
+struct Build<'a> {
+    bodies: &'a mut Vec<solid_ops::Body>,
+    sketches: &'a HashMap<FeatureId, SketchData>,
+    planes: &'a HashMap<FeatureId, PlaneFrame3>,
+    hidden: &'a dyn Fn(PartId) -> bool,
+    part_ids: &'a mut PartIds,
+    info: &'a mut HashMap<PartId, inventia_protocol::PartInfo>,
+    script_runs: &'a mut ScriptRuns,
+    script_meta: &'a mut HashMap<PartId, script_ops::ScriptPartMeta>,
+}
+
+type ScriptRuns = HashMap<FeatureId, (inventia_protocol::CustomScriptData, PlaneFrame3, Vec<script_ops::ScriptBody>)>;
+
+/// Builds one feature that makes or changes parts. `Ok(Some(..))`: built, with something left out.
+/// After an error `b.bodies` is in an undefined state.
+fn apply_feature(node: &mut FeatureNode, b: Build, vars: &[(String, f64)]) -> Result<Option<KernelError>, KernelError> {
+    let Build { bodies, sketches, planes, hidden, part_ids, info, .. } = b;
+    match node {
+        FeatureNode::Extrude(ext) => {
+            for (expr, value) in [(&ext.depth_expr, &mut ext.depth_mm), (&ext.offset_expr, &mut ext.offset_mm)] {
+                if let Some(expr) = expr
+                    && !expr.trim().is_empty()
+                    && let Ok(v) = inventia_math::eval_cad_expression(expr, vars, false)
+                {
+                    *value = v;
+                }
+            }
+            let tools = solid_ops::build_extrude_tool_shapes(ext, sketches, bodies)?;
+            solid_ops::apply_tools(bodies, tools, (ext.mode, &ext.target_parts, ext.merge_all), hidden, part_ids)?;
+        }
+        FeatureNode::Revolve(rev) => {
+            let tools = solid_ops::build_multi_sketch_revolve_shapes(rev, sketches)?;
+            solid_ops::apply_tools(bodies, tools, (rev.mode, &rev.target_parts, rev.merge_all), hidden, part_ids)?;
+        }
+        FeatureNode::Sweep(sw) => {
+            let tools = solid_ops::build_sweep_tool_shapes(sw, sketches, bodies)?;
+            solid_ops::apply_tools(bodies, tools, (sw.mode, &sw.target_parts, sw.merge_all), hidden, part_ids)?;
+        }
+        FeatureNode::Fillet(f) => return solid_ops::apply_fillet_feature(bodies, f),
+        FeatureNode::Chamfer(c) => return solid_ops::apply_chamfer_feature(bodies, c),
+        FeatureNode::Mirror(m) => solid_ops::apply_mirror_feature(bodies, m, planes, part_ids)?,
+        FeatureNode::Boolean(d) => solid_ops::apply_boolean_feature(bodies, d, part_ids)?,
+        FeatureNode::Hole(h) => {
+            let tools = solid_ops::hole_tools(h, sketches, planes, bodies)?;
+            solid_ops::apply_tools(bodies, tools, (ExtrudeMode::Remove, &h.target_parts, h.merge_all), hidden, part_ids)?;
+        }
+        FeatureNode::Loft(l) => solid_ops::apply_loft(bodies, l, sketches, hidden, part_ids)?,
+        FeatureNode::Surface(s) => solid_ops::apply_surface(bodies, s, sketches, planes, hidden, part_ids)?,
+        FeatureNode::SheetMetal(s) => solid_ops::apply_sheet_metal(bodies, s, sketches, info, part_ids)?,
+        FeatureNode::Frame(f) => frame::apply(bodies, f, sketches, info, part_ids)?,
+        FeatureNode::CustomScript(fs) => {
+            for tool in script_bodies(b.script_runs, fs, planes)? {
+                // Script metadata names/colors the parts this feature creates; tools merged into
+                // or cut from existing parts leave those parts unchanged.
+                let all_new = fs.mode == ExtrudeMode::New || (fs.mode == ExtrudeMode::Add && bodies.is_empty());
+                let already = part_ids.made().len();
+                solid_ops::apply_solid_feature(bodies, tool.shape, fs.mode, &fs.target_parts, fs.merge_all, hidden, part_ids)?;
+                if all_new {
+                    let new_ids = &part_ids.made()[already..];
+                    for (k, body) in bodies.iter_mut().filter(|b| new_ids.contains(&b.0)).enumerate() {
+                        if let Some(n) = &tool.meta.name {
+                            body.1 = if k == 0 { n.clone() } else { format!("{n} ({})", k + 1) };
+                        }
+                        if let Some(c) = tool.meta.color_rgba {
+                            body.2 = c;
+                        }
+                        b.script_meta.insert(body.0, tool.meta.clone());
+                    }
+                }
+            }
+        }
+        FeatureNode::Plane(_) | FeatureNode::Sketch(_) | FeatureNode::ImportStep(_) | FeatureNode::Derived(_) | FeatureNode::AssemblySketch(_) => {}
+    }
+    Ok(None)
+}
+
 /// Bodies of a script feature; the script runs again only when it, its parameters or its plane
 /// changed.
 fn script_bodies(
-    runs: &mut HashMap<FeatureId, (inventia_protocol::CustomScriptData, PlaneFrame3, Vec<script_ops::ScriptBody>)>,
+    runs: &mut ScriptRuns,
     fs: &inventia_protocol::CustomScriptData,
     plane_frames: &HashMap<FeatureId, PlaneFrame3>,
 ) -> Result<Vec<script_ops::ScriptBody>, KernelError> {
@@ -1312,6 +1156,7 @@ mod tests {
             mass_props: PartMassProps::default(),
             transparent: false,
             mate_references: Vec::new(),
+            info: Default::default(),
         };
 
         let live_mesh = BRepSceneMesh { bounds: Some(new_b), ..Default::default() };
@@ -1343,7 +1188,7 @@ mod tests {
             id: 2,
             name: "Extrude 1".into(),
             sketch_id: 1,
-            selected_regions: vec![inventia_protocol::RegionRef { sketch_id: 1, region_index: 0 }],
+            selected_regions: vec![inventia_protocol::RegionRef { sketch_id: 1, region_index: 0, pin: Default::default() }],
             selected_faces: Vec::new(),
             depth_mm: 20.0,
             symmetric: false,
@@ -1475,7 +1320,7 @@ mod tests {
             id: 2,
             name: "Extrude 1".into(),
             sketch_id: 1,
-            selected_regions: vec![inventia_protocol::RegionRef { sketch_id: 1, region_index: 0 }],
+            selected_regions: vec![inventia_protocol::RegionRef { sketch_id: 1, region_index: 0, pin: Default::default() }],
             selected_faces: Vec::new(),
             depth_mm: 20.0,
             symmetric: false,
@@ -1551,7 +1396,7 @@ mod tests {
             id: 2,
             name: "Extrude Standoff".into(),
             sketch_id: 1,
-            selected_regions: vec![inventia_protocol::RegionRef { sketch_id: 1, region_index: 0 }],
+            selected_regions: vec![inventia_protocol::RegionRef { sketch_id: 1, region_index: 0, pin: Default::default() }],
             selected_faces: Vec::new(),
             depth_mm: 20.0,
             symmetric: false,

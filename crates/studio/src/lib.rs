@@ -15,6 +15,7 @@ mod config_panel;
 mod connector_tree;
 mod mate_tree;
 mod measure;
+mod modelling_dialog;
 mod view_nav;
 mod dialogs;
 mod drawing_tab;

@@ -21,7 +21,8 @@ use inventia_protocol::cloud::{
 };
 use inventia_protocol::mate_anchor::{circular_edge_anchor, circular_edge_frame_and_signature, face_frame_and_signature, infer_mate_anchor};
 use inventia_protocol::{
-    AssemblyInstance, ClientRequest, DEFAULT_SERVER_ADDR, DocumentSnapshot, DrawingExportFormat, ExtrudeMode, FeatureNode, PartBody, PartMaterial, ServerResponse, SketchPlaneRef, StudioTabKind,
+    AssemblyInstance, ClientRequest, DEFAULT_SERVER_ADDR, DocumentSnapshot, DrawingExportFormat, ExtrudeMode, FeatureNode, PartBody, PartMaterial, ServerResponse, SheetMetalData, SheetMetalOp,
+    SketchPlaneRef, StudioTabKind, SurfaceOp,
 };
 use serde_json::{Map, Value, json};
 
@@ -29,6 +30,7 @@ mod batch;
 mod find;
 mod geometry;
 mod measure;
+mod modelling;
 mod node;
 mod picture;
 mod script;
@@ -246,7 +248,7 @@ pub fn tool_definitions(cfg: &ToolsConfig) -> Value {
         tool(
             "upsert_feature",
             "Create or change a feature",
-            format!("{FEATURE_HELP}{edits}"),
+            format!("{FEATURE_HELP}{}{edits}", modelling::HELP),
             json!({ "feature": { "type": "object", "description": "One feature, e.g. {\"Extrude\": {...}}." } }),
             &["feature"],
             false,
@@ -793,14 +795,7 @@ impl Tools {
             snap.parts.iter().filter(|p| shown(p)).map(|p| item(p, Box::new(|v| v))).collect()
         };
         let with_sketches = args.get("sketches").and_then(Value::as_bool);
-        let used = |id: u64| {
-            snap.features.iter().any(|f| match f {
-                FeatureNode::Extrude(e) => e.sketch_id == id,
-                FeatureNode::Revolve(r) => r.sketch_id == id,
-                FeatureNode::Sweep(s) => s.profile_sketch_id == id || s.path_sketch_id == id,
-                _ => false,
-            })
-        };
+        let used = |id: u64| snap.features.iter().any(|f| f.used_sketches().contains(&id));
         let sketches: Vec<_> = snap
             .features
             .iter()
@@ -1224,13 +1219,23 @@ fn complete_feature(snap: &DocumentSnapshot, raw: &Map<String, Value>) -> Result
             "Plane" => json!({ "offset_mm": 0.0, "tilt_u_deg": 0.0, "tilt_v_deg": 0.0, "visible": true, "frame": inventia_math::PlaneFrame3::default() }),
             "Fillet" => json!({}),
             "Sketch" => json!({ "segments": [], "constraints": [], "closed_loops": [], "regions": [], "visible": true }),
-            other => return Err(format!("{other:?} is not a feature kind this tool makes (Extrude, Revolve, Sweep, Fillet, Chamfer, Mirror, Boolean, Plane, Sketch); it must be a FeatureNode name")),
+            other => match modelling::defaults(other, given) {
+                Some(d) => d?,
+                None => return Err(format!("{other:?} is not a feature kind this tool makes (Extrude, Revolve, Sweep, Loft, Hole, Fillet, Chamfer, Mirror, Boolean, Plane, Sketch, Surface, SheetMetal, Frame); it must be a FeatureNode name")),
+            },
         };
         let mut d = d.as_object().cloned().unwrap_or_default();
-        d.insert("name".into(), json!(free_name(snap, kind)));
+        // "Flange 1" says more than "SheetMetal 1".
+        let label = match (kind, given.get("op").and_then(Value::as_str)) {
+            ("Surface", Some(op)) => format!("Surface {op}"),
+            ("SheetMetal", Some(op)) => format!("Sheet {op}"),
+            _ => kind.to_string(),
+        };
+        d.insert("name".into(), json!(free_name(snap, &label)));
         d
     };
-    for (k, v) in given {
+    let done = modelling::complete(snap, kind, given, &mut full)?;
+    for (k, v) in given.iter().filter(|(k, _)| !done.contains(k)) {
         let list = |f: &dyn Fn(&Value) -> ToolResult| -> ToolResult { v.as_array().ok_or_else(|| format!("{k} must be a list"))?.iter().map(f).collect() };
         let value = match k.as_str() {
             "plane" | "base" | "mirror_plane" => to_json(&plane_arg(snap, v)?),
@@ -1261,7 +1266,7 @@ fn complete_feature(snap: &DocumentSnapshot, raw: &Map<String, Value>) -> Result
     }
     full.insert("id".into(), json!(id));
     // Named parts mean "only these"; the feature itself looks at them only without merge_all.
-    if given.get("target_parts").and_then(Value::as_array).is_some_and(|t| !t.is_empty()) && !given.contains_key("merge_all") && matches!(kind, "Extrude" | "Revolve" | "Sweep") {
+    if given.get("target_parts").and_then(Value::as_array).is_some_and(|t| !t.is_empty()) && !given.contains_key("merge_all") && matches!(kind, "Extrude" | "Revolve" | "Sweep" | "Hole" | "Loft") {
         full.insert("merge_all".into(), json!(false));
     }
     // A formula gives the first value too.
@@ -1278,8 +1283,11 @@ fn complete_feature(snap: &DocumentSnapshot, raw: &Map<String, Value>) -> Result
         format!("{kind} is not a valid FeatureNode: {e} (given: {})", given.join(", "))
     })?;
     let known = to_json(&f);
+    if let Some((k, fields)) = known.get(kind).and_then(|o| modelling::unknown_field(o, &done)) {
+        return Err(format!("{kind}: unknown field {k:?}; it takes {}", fields.join(", ")));
+    }
     if let Some(o) = known.get(kind).and_then(Value::as_object)
-        && let Some(k) = given.keys().find(|k| !o.contains_key(*k))
+        && let Some(k) = given.keys().find(|k| !o.contains_key(*k) && !done.contains(k))
     {
         let fields: Vec<&str> = o.keys().map(String::as_str).collect();
         return Err(format!("{kind}: unknown field {k:?}; it takes {}", fields.join(", ")));
@@ -1289,6 +1297,15 @@ fn complete_feature(snap: &DocumentSnapshot, raw: &Map<String, Value>) -> Result
         FeatureNode::Boolean(b) => b.targets.iter().chain(&b.tools).copied().collect(),
         FeatureNode::Mirror(m) => m.target_parts.clone(),
         FeatureNode::Extrude(e) if !e.merge_all => e.target_parts.clone(),
+        FeatureNode::Hole(h) if !h.merge_all => h.target_parts.clone(),
+        FeatureNode::Loft(l) if !l.merge_all => l.target_parts.clone(),
+        FeatureNode::SheetMetal(SheetMetalData { op: SheetMetalOp::FlatPattern { part_id, .. }, .. }) => vec![*part_id],
+        FeatureNode::Surface(s) => match &s.op {
+            SurfaceOp::Cut { targets, .. } => targets.clone(),
+            SurfaceOp::Sew { parts, .. } => parts.clone(),
+            SurfaceOp::Thicken { part_id, .. } => vec![*part_id],
+            _ => vec![],
+        },
         _ => vec![],
     };
     if id == 0 && let Some(p) = used.iter().find(|p| !part_known(p)) {
@@ -1391,13 +1408,7 @@ fn warnings(before: &DocumentSnapshot, after: &DocumentSnapshot) -> Vec<String> 
     let (n0, n1) = (before.parts.len(), after.parts.len());
     // Whether this edit is meant to change how many parts there are.
     let expected = before.features.iter().any(|b| !after.features.iter().any(|f| f.id() == b.id()))
-        || touched.iter().any(|f| match f {
-            FeatureNode::Extrude(e) => e.mode == ExtrudeMode::New,
-            FeatureNode::Revolve(r) => r.mode == ExtrudeMode::New,
-            FeatureNode::Sweep(s) => s.mode == ExtrudeMode::New,
-            FeatureNode::Mirror(_) | FeatureNode::Boolean(_) => true,
-            _ => false,
-        });
+        || touched.iter().any(|f| f.changes_part_count());
     let adds = touched.iter().any(|f| is_new(f) && matches!(f, FeatureNode::Extrude(e) if e.mode == ExtrudeMode::Add));
     if n1 > n0 && n0 > 0 && adds {
         out.push("The added shape touches no part, so it became a part of its own.".to_string());
@@ -1521,6 +1532,7 @@ fn part_brief(p: &PartBody) -> Value {
     if !p.visible {
         o["hidden"] = json!(true);
     }
+    modelling::part_info(p, &mut o);
     o
 }
 
@@ -1550,8 +1562,22 @@ fn variable_lines(s: &DocumentSnapshot) -> Vec<String> {
 /// One line about a feature: id, kind, name, and the numbers that make it.
 fn feature_line(f: &FeatureNode) -> String {
     let full = to_json(f);
-    let (kind, o) = full.as_object().and_then(|o| o.iter().next()).map(|(k, v)| (k.clone(), v.clone())).unwrap_or_default();
+    let (kind, mut o) = full.as_object().and_then(|o| o.iter().next()).map(|(k, v)| (k.clone(), v.clone())).unwrap_or_default();
     let mut facts = Vec::new();
+    // The fields of an operation read like the feature's own.
+    if let Some((op, fields)) = o.get("op").and_then(Value::as_object).and_then(|x| x.iter().next()).map(|(k, v)| (k.clone(), v.clone())) {
+        o = fields;
+        o["op"] = json!(op);
+    }
+    match f {
+        FeatureNode::Hole(h) => facts.push(h.thread.as_ref().map_or_else(|| format!("diameter_mm {}", h.diameter_mm), |t| t.size.clone())),
+        FeatureNode::Loft(l) => facts.push(format!("{} sections", l.sections.len())),
+        FeatureNode::Frame(x) => facts.push(x.profile.label()),
+        _ => {}
+    }
+    if !matches!(f, FeatureNode::Extrude(_) | FeatureNode::Revolve(_) | FeatureNode::Sweep(_) | FeatureNode::Sketch(_)) && !f.used_sketches().is_empty() {
+        facts.push(format!("sketches {:?}", f.used_sketches()));
+    }
     if let FeatureNode::Sketch(s) = f {
         facts.push(match &s.plane {
             SketchPlaneRef::Datum(d) => format!("on {d:?}"),
@@ -1562,7 +1588,7 @@ fn feature_line(f: &FeatureNode) -> String {
         facts.extend((!s.visible).then(|| "hidden".to_string()));
     }
     // A formula says more than the number it gives now.
-    for (key, formula) in [("sketch_id", ""), ("profile_sketch_id", ""), ("path_sketch_id", ""), ("mode", ""), ("op", ""), ("depth_mm", "depth_expr"), ("offset_mm", "offset_expr"), ("angle_deg", ""), ("radius_mm", ""), ("dist1_mm", ""), ("target_parts", ""), ("targets", ""), ("tools", "")] {
+    for (key, formula) in [("sketch_id", ""), ("profile_sketch_id", ""), ("path_sketch_id", ""), ("mode", ""), ("op", ""), ("depth_mm", "depth_expr"), ("offset_mm", "offset_expr"), ("angle_deg", ""), ("radius_mm", ""), ("dist1_mm", ""), ("length_mm", ""), ("width_mm", ""), ("thickness_mm", ""), ("distance_mm", ""), ("part_id", ""), ("parts", ""), ("target_parts", ""), ("targets", ""), ("tools", "")] {
         let v = o.get(formula).filter(|v| v.is_string()).or(o.get(key));
         if let Some(v) = v.filter(|v| !v.is_null() && **v != json!(0.0) && **v != json!([])) {
             facts.push(format!("{key} {}", v.as_str().map_or_else(|| v.to_string(), str::to_string)));
@@ -1588,6 +1614,7 @@ fn frame(s: &inventia_protocol::SketchData) -> Value {
 /// A feature's JSON; a sketch's regions without their outlines, plus its plane's axes.
 fn feature_summary(f: &FeatureNode) -> Value {
     let mut v = to_json(f);
+    modelling::without_pins(&mut v);
     if let FeatureNode::Sketch(s) = f {
         v["Sketch"]["regions"] = json!(regions(s));
         v["Sketch"]["frame"] = frame(s);
@@ -1642,6 +1669,10 @@ fn tab_summary(s: &DocumentSnapshot, detail: bool) -> Value {
         o["features"] = s.features.iter().map(feature_line).collect();
         o["parts"] = s.parts.iter().map(part_brief).collect();
         o["variables"] = json!(variable_lines(s));
+        let cuts = modelling::cut_list_lines(&s.parts);
+        if !cuts.is_empty() {
+            o["cut_list"] = json!(cuts);
+        }
     }
     o
 }

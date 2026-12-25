@@ -17,7 +17,7 @@ pub(crate) fn fillet(id: u64, name: &str, r: f64) -> FeatureNode {
     FeatureNode::Fillet(FilletData {
         id,
         name: name.to_string(),
-        edges: vec![EdgeRef { part_id: 1, edge_id: 2, local_edge_index: 0, midpoint_mm: [1.0, 2.0, 3.0] }],
+        edges: vec![EdgeRef { part_id: 1, edge_id: 2, local_edge_index: 0, midpoint_mm: [1.0, 2.0, 3.0], pin: Default::default() }],
         radius_mm: r,
     })
 }

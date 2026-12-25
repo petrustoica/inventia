@@ -8,6 +8,7 @@ pub mod gateway;
 pub mod mate_anchor;
 pub mod material;
 pub mod messages;
+pub mod modelling;
 pub mod scene;
 pub mod shared_mesh;
 pub mod simulation;
@@ -31,6 +32,11 @@ pub use features::{
     FeatureNode, CustomScriptData, CustomScriptManifest, CustomScriptParamDef, FilletData,
     ImportStepData, MirrorData, PartId, PlaneCreationMode, PlaneData, RegionRef, RevolveAxis,
     RevolveData, SketchData, SketchPlaneRef, SketchSegment, SweepData,
+};
+pub use modelling::{
+    BeamInfo, BendLine, CurveSet, CutKeep, CutListRow, CutTool, EdgePin, FRAME_PROFILES, FacePin, FrameCorner, FrameData, FrameProfile,
+    HoleData, HoleDepth, HoleFit, HolePlacement, HoleStyle, HoleThread, LoftData, LoftSection, PartInfo, RegionPin, SCREW_SIZES, ScrewSize,
+    SheetMetalData, SheetMetalOp, SheetParams, SurfaceData, SurfaceOp, cut_list,
 };
 pub use messages::{
     BodyPair, ClientRequest, DEFAULT_SERVER_ADDR, InstancePose, MAX_FRAME_BYTES, PartAppearance, PRE_AUTH_MAX_FRAME_BYTES, ProtocolError, ServerResponse,
@@ -77,6 +83,7 @@ mod tests {
                         edge_id: 2,
                         local_edge_index: 0,
                         midpoint_mm: [1.0, 2.0, 3.0],
+                        pin: Default::default(),
                     }],
                     radius_mm: 2.5,
                 }),
@@ -174,7 +181,7 @@ mod tests {
             id: 42,
             name: "Sweep 1".to_string(),
             profile_sketch_id: 1,
-            selected_regions: vec![RegionRef { sketch_id: 1, region_index: 0 }],
+            selected_regions: vec![RegionRef { sketch_id: 1, region_index: 0, pin: Default::default() }],
             selected_faces: vec![],
             path_sketch_id: 2,
             path_curve_ids: vec![1, 2],

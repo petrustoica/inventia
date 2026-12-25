@@ -816,6 +816,11 @@ fn draw_part_studio_tree_panel(
                         }
                         FeatureNode::Fillet(f) => ("[Fil]", format!("R{:.1}mm, {}e", f.radius_mm, f.edges.len())),
                         FeatureNode::Chamfer(c) => ("[Ch]", format!("{:.1}mm, {}e", c.dist1_mm, c.edges.len())),
+                        FeatureNode::Hole(h) => ("[Hole]", h.thread.as_ref().map_or_else(|| format!("Ø{:.1}mm", h.diameter_mm), |t| t.size.clone())),
+                        FeatureNode::Loft(l) => ("[Loft]", format!("{} sections", l.sections.len())),
+                        FeatureNode::Surface(_) => ("[Surf]", String::new()),
+                        FeatureNode::SheetMetal(_) => ("[Sheet]", String::new()),
+                        FeatureNode::Frame(f) => ("[Frame]", f.profile.label()),
                         FeatureNode::Mirror(m) => ("[Mir]", format!("{} parts", m.target_parts.len())),
                         FeatureNode::Boolean(b) => ("[Bool]", format!("{:?}, {}t", b.op, b.targets.len())),
                         FeatureNode::ImportStep(_) => ("[STEP]", String::new()),
@@ -1100,9 +1105,13 @@ fn draw_part_studio_tree_panel(
                     let is_sel = ui_state.selected_part_id == Some(part.part_id)
                         || ui_state.selected_part_ids.contains(&part.part_id);
 
-                    let resp = ui.selectable_label(is_sel, format!("[Part] {}", part.name));
+                    let resp = ui.selectable_label(is_sel, format!("[{}] {}", if part.info.surface { "Surface" } else { "Part" }, part.name));
                     if resp.clicked() {
-                        if let Some(b) = &mut ui_state.boolean_dialog {
+                        let pick = crate::modelling_dialog::Pick { part: Some(part.part_id), ..Default::default() };
+                        if let Some(d) = ui_state.modelling_dialog.as_mut().filter(|d| d.wants().part) {
+                            d.click(&pick, rpc);
+                            ui_state.overlay_dirty = true;
+                        } else if let Some(b) = &mut ui_state.boolean_dialog {
                             let slot = ui_state.boolean_picking_slot;
                             if b.op == BooleanOp::Union || slot == 0 {
                                 if b.targets.contains(&part.part_id) {
@@ -1565,7 +1574,7 @@ fn apply_feature_tree_actions(
     }
 }
 
-fn start_edit_feature(
+pub(crate) fn start_edit_feature(
     node: FeatureNode,
     ui_state: &mut ClientUiState,
     camera: &mut OrbitCamera,
@@ -1579,6 +1588,7 @@ fn start_edit_feature(
     let preview = matches!(
         node,
         FeatureNode::Extrude(_) | FeatureNode::Revolve(_) | FeatureNode::Sweep(_) | FeatureNode::Fillet(_) | FeatureNode::Chamfer(_) | FeatureNode::Mirror(_) | FeatureNode::Boolean(_)
+            | FeatureNode::Hole(_) | FeatureNode::Loft(_) | FeatureNode::Surface(_) | FeatureNode::SheetMetal(_) | FeatureNode::Frame(_)
     )
     .then(|| node.clone());
     match node {
@@ -1762,6 +1772,12 @@ fn start_edit_feature(
                 before_feature_id: Some(fs.id),
             });
             crate::inspector_panels::open_custom_script_dialog_for_editing(ui_state, &fs);
+            ui_state.overlay_dirty = true;
+        }
+        node @ (FeatureNode::Hole(_) | FeatureNode::Loft(_) | FeatureNode::Surface(_) | FeatureNode::SheetMetal(_) | FeatureNode::Frame(_)) => {
+            ui_state.close_all_dialogs(rpc);
+            rpc.send(ClientRequest::SetRollback { before_feature_id: Some(node.id()) });
+            ui_state.modelling_dialog = Some(crate::modelling_dialog::ModellingDialog::new(node));
             ui_state.overlay_dirty = true;
         }
         FeatureNode::ImportStep(_) | FeatureNode::AssemblySketch(_) => {}
@@ -2055,6 +2071,7 @@ mod tests {
             mesh: Default::default(),
             material: None,
             mass_props: Default::default(),
+            info: Default::default(),
         }
     }
 

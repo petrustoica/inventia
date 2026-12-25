@@ -24,6 +24,11 @@ impl UiHarness {
         Self { ctx, time: 0.0, texts: Vec::new(), rects: Vec::new(), size: egui::vec2(width, height) }
     }
 
+    /// The window gets another size.
+    pub fn resize(&mut self, width: f32, height: f32) {
+        self.size = egui::vec2(width, height);
+    }
+
     pub fn ctx(&self) -> &egui::Context {
         &self.ctx
     }

@@ -18,14 +18,14 @@ Reading: node permission VIEW. Editing: `--allow-edits`, not view-only, then the
 | Tool | What it does | Kind |
 | :--- | :--- | :--- |
 | `list_documents`, `open_document` | find and open a document (branch, named version or commit) | read |
-| `get_snapshot` | tabs, features (one line each; `feature_ids` gives the JSON for `upsert_feature`), parts with size and mass, variables, instances, mates, drawing or study results, rebuild error | read |
+| `get_snapshot` | tabs, features (one line each; `feature_ids` gives the JSON for `upsert_feature`), parts with size and mass, variables, the cut list of frames, instances, mates, drawing or study results, rebuild error | read |
 | `get_geometry` | search faces and edges by kind, type, direction, size, place, part, `made_by` feature (`find.rs`); answers with reference strings | read |
 | `measure`, `check_overlaps` | distances and angles between faces, edges, points and bodies; bodies that go into each other or are closer than a clearance (`measure.rs`, node request `InspectBodies` on the exact shapes) | read |
 | `batch` | many edits in one call and one undo step (`batch.rs`) | edit |
 | `view` | PNG picture (`picture.rs`): direction, section, highlighted faces / edges, sketches | read |
 | `create_document`, `create_tab` | a local document (`LOCAL_REMOTE_ID`); a Part Studio or Assembly tab | edit |
 | `add_sketch` | sketch from simple shapes (`sketch.rs`), with real constraints, dimensions and `#var` sizes; answers with the regions | edit |
-| `upsert_feature` | create, or change some fields of, one feature; references as strings, defaults for left-out fields | edit |
+| `upsert_feature` | create, or change some fields of, one feature (solids, holes, lofts, surfaces, sheet metal, frames); references as strings, screws and profiles by name, defaults for left-out fields | edit |
 | `delete_items`, `undo`, `redo` | features, unused variables, instances, mates; `undo` / `redo` take `steps` | edit |
 | `set_variables`, `set_part` | variables; name, colour, material, visibility of parts (one undo step) | edit |
 | `insert_part`, `add_mate` | assembly instances; mates between faces or circular edges | edit |

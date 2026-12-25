@@ -50,7 +50,7 @@ use inventia_protocol::{
     AssemblyInstance, BRepSceneMesh, BranchInfo, CatalogPartEntry, ClientRequest,
     ConnectedPeerInfo, DocumentSnapshot, ExtrudeData, ExtrudeMode, FaceId, FaceSurfaceKind, FeatureId,
     FeatureNode, CustomScriptManifest, HistoryEntry,
-    MateReferenceDef, MeshHash, PartAppearance, PartBody, PartId, PartMaterial, RevolveAxis, RevolveData, SavedStudioTab, ServerResponse, SharedMesh,
+    MateReferenceDef, MeshHash, PartAppearance, PartBody, PartId, PartMaterial, RevolveData, SavedStudioTab, ServerResponse, SharedMesh,
     SketchData, SketchPlaneRef, SketchSegment, StudioTabId, StudioTabKind, StudioTabSummary, TreeFolder,
 };
 use inventia_protocol::cloud::{DocSyncState, DocumentInfo, DocumentState};
@@ -1372,6 +1372,7 @@ impl ServerEngine {
                             mass_props: part.mass_props,
                             transparent: part.transparent,
                             mate_references: part.mate_references.clone(),
+                            info: Default::default(),
                         },
                         instance_id: None,
                     });
@@ -2493,6 +2494,15 @@ impl ServerEngine {
                 if let Some(pos) = tab.features.iter().position(|f| f.id() == feature.id()) {
                     tab.features[pos] = feature;
                 } else {
+                    // Its sketches have done their work (once: shown again, they stay shown).
+                    for id in feature.used_sketches() {
+                        if let Some(FeatureNode::Sketch(sk)) = tab.features.iter_mut().find(|f| f.id() == id)
+                            && !sk.auto_hidden_once
+                        {
+                            sk.visible = false;
+                            sk.auto_hidden_once = true;
+                        }
+                    }
                     tab.features.push(feature);
                 }
                 tab.preview_feature = None;
@@ -3060,6 +3070,7 @@ pub fn demo_bracket_features(ids: &mut IdAllocator) -> Vec<FeatureNode> {
         let top_frame = PlaneFrame3::from_origin_normal(DVec3::new(0.0, 0.0, 12.0), DVec3::Z);
         let mut s2 = SketchData::new(s2_id, "Sketch 2 (Vertical Boss)".into(), SketchPlaneRef::PlanarFace {
             source_face_id: 1, frame: top_frame,
+            pin: Default::default(),
         });
         s2.points = vec![
             DVec2::new(-40.0, -30.0), DVec2::new(-26.0, -30.0),
@@ -3127,48 +3138,7 @@ pub(crate) fn feature_deletion_closure(features: &[FeatureNode], seeds: &[u64]) 
         changed = false;
         for f in features {
             if deleted.contains(&f.id()) { continue; }
-            let is_dep = match f {
-                FeatureNode::Plane(p) => match &p.base {
-                    SketchPlaneRef::CustomPlane { plane_id, .. } => deleted.contains(plane_id),
-                    _ => false,
-                },
-                FeatureNode::Sketch(s) => match &s.plane {
-                    SketchPlaneRef::CustomPlane { plane_id, .. } => deleted.contains(plane_id),
-                    _ => false,
-                },
-                FeatureNode::Extrude(e) => {
-                    deleted.contains(&e.sketch_id)
-                        || e.selected_regions.iter().any(|r| deleted.contains(&r.sketch_id))
-                }
-                FeatureNode::Revolve(r) => {
-                    deleted.contains(&r.sketch_id)
-                        || r.selected_regions.iter().any(|r| deleted.contains(&r.sketch_id))
-                        || match &r.axis {
-                            RevolveAxis::SketchLine { sketch_id, .. } => deleted.contains(sketch_id),
-                            _ => false,
-                        }
-                }
-                FeatureNode::Sweep(s) => {
-                    deleted.contains(&s.profile_sketch_id)
-                        || deleted.contains(&s.path_sketch_id)
-                        || s.selected_regions.iter().any(|r| deleted.contains(&r.sketch_id))
-                }
-                FeatureNode::Fillet(_) | FeatureNode::Chamfer(_) => false,
-                FeatureNode::Mirror(m) => match &m.mirror_plane {
-                    SketchPlaneRef::CustomPlane { plane_id, .. } => deleted.contains(plane_id),
-                    _ => false,
-                },
-                FeatureNode::Boolean(_) => false,
-                FeatureNode::ImportStep(_) => false,
-                FeatureNode::Derived(_) => false,
-                FeatureNode::CustomScript(fs) => match &fs.plane {
-                    SketchPlaneRef::CustomPlane { plane_id, .. } => deleted.contains(plane_id),
-                    _ => false,
-                },
-                // Placements reference sketches of OTHER tabs; they never depend on a feature of
-                // their own tab.
-                FeatureNode::AssemblySketch(_) => false,
-            };
+            let is_dep = f.used_sketches().iter().chain(&f.used_plane()).any(|id| deleted.contains(id));
             if is_dep {
                 deleted.push(f.id());
                 changed = true;
@@ -3730,6 +3700,7 @@ mod tests {
         };
 
         let old_part = PartBody {
+            info: Default::default(),
             part_id: 101,
             name: "Standoff 10mm".into(),
             color_rgba: [0.8, 0.8, 0.8, 1.0],
@@ -3772,6 +3743,7 @@ mod tests {
         };
 
         let new_part_50mm = PartBody {
+            info: Default::default(),
             part_id: 101,
             name: "Standoff 50mm".into(),
             color_rgba: [0.8, 0.8, 0.8, 1.0],
@@ -3814,6 +3786,7 @@ mod tests {
             area_mm2: 50.0,
         };
         let shrink_part_5mm = PartBody {
+            info: Default::default(),
             part_id: 101,
             name: "Standoff 5mm".into(),
             color_rgba: [0.8, 0.8, 0.8, 1.0],

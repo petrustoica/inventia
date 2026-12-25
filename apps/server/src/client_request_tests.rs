@@ -181,6 +181,7 @@ fn earlier_edit_rebuilds_while_a_later_feature_fails() {
             edge_id: top.edge_id,
             local_edge_index: top.local_edge_index,
             midpoint_mm: [0.5 * (a[0] + b[0]) as f64, 0.5 * (a[1] + b[1]) as f64, 0.5 * (a[2] + b[2]) as f64],
+            pin: Default::default(),
         }],
         mode: ChamferMode::EqualDistance,
         dist1_mm: 500.0,
