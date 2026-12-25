@@ -484,11 +484,6 @@ pub fn face_label(snapshot: &DocumentSnapshot, f: &SimFaceRef) -> String {
     format!("{} face {}", body_name(snapshot, f.body), f.face_id)
 }
 
-/// The materials offered per body: the shared part material library.
-pub fn material_presets() -> Vec<SimMaterial> {
-    SimMaterial::library()
-}
-
 const EXCLUDED: &str = "Not in study";
 /// Material box entry of a study body without its own material: the node solves it with its
 /// part's material.
@@ -528,14 +523,14 @@ pub fn material_choice_label(choice: &str, part_material: Option<&SimMaterial>) 
 }
 
 /// The request choosing `choice` (an entry of the material box) sends for `body`.
-pub fn material_request(body: SimBodyRef, choice: &str) -> Option<ClientRequest> {
+pub fn material_request(ui_state: &ClientUiState, body: SimBodyRef, choice: &str) -> Option<ClientRequest> {
     if choice == EXCLUDED {
         return Some(ClientRequest::DeleteSimulationBody { body });
     }
     if choice == PART_MATERIAL {
         return Some(ClientRequest::UpsertSimulationBody { body: SimBody { body, material: None } });
     }
-    let m = material_presets().into_iter().find(|m| m.name == choice)?;
+    let m = crate::materials::find(ui_state, choice)?;
     Some(ClientRequest::UpsertSimulationBody { body: SimBody { body, material: Some(m) } })
 }
 
@@ -589,9 +584,9 @@ pub fn format_value(v: f64) -> String {
     }
 }
 
-/// Safety factor text (`"1.53"`, `"-"` when nothing is stressed).
+/// Safety factor text (`"1.53"`, `"-"` when nothing is stressed or the strength is not known).
 pub fn safety_factor_text(sf: Option<f64>) -> String {
-    sf.map_or_else(|| "- (unstressed)".to_string(), |s| format!("{s:.2}"))
+    sf.map_or_else(|| "- (unstressed, or no yield strength)".to_string(), |s| format!("{s:.2}"))
 }
 
 /// The legend of the colour map currently drawn (results shown only).
@@ -1022,7 +1017,7 @@ pub fn draw_simulation_panel(ui: &mut egui::Ui, ui_state: &mut ClientUiState, rp
                         .selected_text(material_choice_label(&choice, part_material.as_ref()))
                         .height(420.0)
                         .show_ui(ui, |ui| {
-                            let options = [EXCLUDED.to_string(), PART_MATERIAL.to_string()].into_iter().chain(material_presets().into_iter().map(|m| m.name));
+                            let options = [EXCLUDED.to_string(), PART_MATERIAL.to_string()].into_iter().chain(crate::materials::groups(ui_state).into_iter().flat_map(|g| g.1).map(|m| m.name));
                             for option in options {
                                 let label = material_choice_label(&option, part_material.as_ref());
                                 ui.selectable_value(&mut choice, option, label);
@@ -1035,11 +1030,16 @@ pub fn draw_simulation_panel(ui: &mut egui::Ui, ui_state: &mut ClientUiState, rp
             }
             let effective = def.body(*body).and_then(|b| b.material.clone().or_else(|| part_material.clone()));
             if let Some(m) = effective {
-                ui.weak(format!("  E {} MPa, nu {}, yield {} MPa", format_value(m.youngs_modulus_mpa), m.poisson_ratio, format_value(m.yield_strength_mpa)));
+                if m.youngs_modulus_mpa > 0.0 {
+                    let strength = if m.yield_strength_mpa > 0.0 { format!("yield {} MPa", format_value(m.yield_strength_mpa)) } else { "yield not known".into() };
+                    ui.weak(format!("  E {} MPa, nu {}, {strength}", format_value(m.youngs_modulus_mpa), m.poisson_ratio));
+                } else {
+                    ui.colored_label(crate::inspector_panels::NO_MATERIAL_COLOR, format!("  {} has no values for simulations: enter them in Change Material.", m.name));
+                }
             }
             if choice != current
                 && !read_only
-                && let Some(req) = material_request(*body, &choice)
+                && let Some(req) = material_request(ui_state, *body, &choice)
             {
                 rpc.send(req);
             }
@@ -1841,9 +1841,9 @@ mod tests {
             has(&sent(&e.rpc), &ClientRequest::UpsertSimulationBody { body: SimBody { body: PLATE, material: Some(SimMaterial::steel()) } }),
             "choosing Steel puts the body in the study with that material"
         );
-        assert!(has(&material_request(PLATE, EXCLUDED).into_iter().collect::<Vec<_>>(), &ClientRequest::DeleteSimulationBody { body: PLATE }));
+        assert!(has(&material_request(&ui, PLATE, EXCLUDED).into_iter().collect::<Vec<_>>(), &ClientRequest::DeleteSimulationBody { body: PLATE }));
         let abs = ClientRequest::UpsertSimulationBody { body: SimBody { body: PLATE, material: Some(SimMaterial::abs()) } };
-        assert!(has(&material_request(PLATE, "ABS").into_iter().collect::<Vec<_>>(), &abs));
+        assert!(has(&material_request(&ui, PLATE, "ABS").into_iter().collect::<Vec<_>>(), &abs));
     }
 
     #[test]
@@ -1860,7 +1860,7 @@ mod tests {
         sent(&e.rpc);
         // The list is the shared part material library.
         h.click_exact_text("Part material (Steel S235)", &mut draw);
-        for m in inventia_protocol::PartMaterial::library() {
+        for m in inventia_protocol::PartMaterial::library().iter().take(10) {
             assert!(h.find_exact(&m.name).is_some(), "missing {}", m.name);
         }
         h.click_exact_text("Titanium Ti-6Al-4V", &mut draw);
@@ -1869,10 +1869,9 @@ mod tests {
         assert!(has(&sent(&e.rpc), &ClientRequest::UpsertSimulationBody { body: SimBody { body: PLATE, material: Some(ti) } }), "study-only override");
         // Back to the part material: the study material is cleared.
         assert!(has(
-            &material_request(PLATE, PART_MATERIAL).into_iter().collect::<Vec<_>>(),
+            &material_request(&ui, PLATE, PART_MATERIAL).into_iter().collect::<Vec<_>>(),
             &ClientRequest::UpsertSimulationBody { body: SimBody { body: PLATE, material: None } }
         ));
-        assert_eq!(material_presets(), inventia_protocol::PartMaterial::library());
     }
 
     #[test]
@@ -2588,7 +2587,7 @@ mod tests {
         assert_eq!(format_value(235.0), "235.0");
         assert_eq!(format_value(0.0), "0");
         assert_eq!(format_value(1.5e-5), "1.500e-5");
-        assert_eq!(safety_factor_text(None), "- (unstressed)");
+        assert_eq!(safety_factor_text(None), "- (unstressed, or no yield strength)");
         assert_eq!(safety_factor_text(Some(1.5333)), "1.53");
     }
 }

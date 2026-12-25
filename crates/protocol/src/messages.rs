@@ -357,6 +357,8 @@ pub enum ClientRequest {
         manifest: crate::features::CustomScriptManifest,
     },
     RequestPeersList,
+    /// The user's own materials, kept by the node for all documents. Answer: `Materials`.
+    Materials(MaterialRequest),
     /// What kind of program this connection is, shown to the others in the document.
     Introduce {
         agent: bool,
@@ -500,6 +502,14 @@ pub struct BodyPair {
     pub uncertain: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum MaterialRequest {
+    List,
+    /// Adds the material, or replaces the one of the same name. Parts keep their own copy.
+    Save(crate::material::PartMaterial),
+    Delete { name: String },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ServerResponse {
     Pong {
@@ -587,6 +597,9 @@ pub enum ServerResponse {
     /// Sent to every client of a document while a long computation runs on it, and `None` once
     /// it ended.
     Progress(Option<WorkProgress>),
+    /// The user's own materials, by name. Sent with every opened document and to everybody
+    /// after a change.
+    Materials(Vec<crate::material::PartMaterial>),
 }
 
 pub type WireError = ProtocolError;

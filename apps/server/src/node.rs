@@ -36,7 +36,7 @@ use inventia_protocol::cloud::{
 };
 use inventia_protocol::transport::{self, AcceptError, ClientTls, NetStream, PinStore, TlsServer};
 use inventia_protocol::{
-    ClientRequest, CustomScriptManifest, FeatureNode, HistoryEntry, MAX_FRAME_BYTES, ServerResponse, StudioTabId, WireError,
+    ClientRequest, CustomScriptManifest, FeatureNode, HistoryEntry, MAX_FRAME_BYTES, MaterialRequest, PartMaterial, ServerResponse, StudioTabId, WireError,
     read_frame_limited, write_frame,
 };
 use inventia_vault::{CommitMeta, DocRecord, Vault, merge_states, preview_merge};
@@ -466,6 +466,9 @@ impl Drop for CountDown {
 
 /// Vault `kv` entry with the hashes of the scripts the user trusts, one per line.
 const TRUSTED_SCRIPTS_KEY: &str = "trusted_scripts";
+/// Vault `kv` entry with the user's own materials (JSON list).
+const MATERIALS_KEY: &str = "materials";
+const MAX_MATERIALS: usize = 500;
 
 fn is_mutating(req: &ClientRequest) -> bool {
     !matches!(
@@ -480,6 +483,7 @@ fn is_mutating(req: &ClientRequest) -> bool {
             | ClientRequest::ExportDrawing { .. }
             | ClientRequest::InspectBodies { .. }
             | ClientRequest::RequestPeersList
+            | ClientRequest::Materials(_)
             | ClientRequest::Introduce { .. }
             | ClientRequest::SpectatePeer { .. }
             | ClientRequest::SendViewportState { .. }
@@ -1377,6 +1381,7 @@ impl Node {
     /// `Cloud(DocumentOpened)` and the active tab: as it is, or as it was last while the
     /// document is computed.
     fn announce(&self, conn: &Conn, sess: &SessionRef) {
+        conn.send(ServerResponse::Materials(self.materials()));
         loop {
             if let Some(s) = sess.free(VIEW_PATIENCE) {
                 conn.cloud(CloudResponse::DocumentOpened {
@@ -1666,6 +1671,7 @@ impl Node {
                     self.sync.send_presence(&remote_id, &doc_id, presence);
                 }
             }
+            ClientRequest::Materials(r) => self.handle_materials(conn, r),
             ClientRequest::Introduce { agent } => {
                 conn.agent.store(agent, Ordering::SeqCst);
                 if let Some(sess) = &conn.session {
@@ -1739,6 +1745,57 @@ impl Node {
             if let Err(e) = self.vault.kv_set(TRUSTED_SCRIPTS_KEY, Some(&list)) {
                 warn!("Could not save the trusted script list: {e}");
             }
+        }
+    }
+
+    /// The user's own materials, by name.
+    fn materials(&self) -> Vec<PartMaterial> {
+        let saved = self.vault.kv_get(MATERIALS_KEY).ok().flatten().unwrap_or_default();
+        if saved.is_empty() {
+            return Vec::new();
+        }
+        serde_json::from_str(&saved).unwrap_or_else(|e| {
+            warn!("The saved materials cannot be read: {e}");
+            Vec::new()
+        })
+    }
+
+    fn handle_materials(&self, conn: &Conn, r: MaterialRequest) {
+        static WRITE: Mutex<()> = Mutex::new(());
+        let _one_at_a_time = lock(&WRITE);
+        let mut list = self.materials();
+        match r {
+            MaterialRequest::List => {
+                conn.send(ServerResponse::Materials(list));
+                return;
+            }
+            MaterialRequest::Save(m) => {
+                let m = PartMaterial { name: m.name.trim().to_string(), ..m };
+                if let Some(problem) = m.problem() {
+                    conn.error(problem);
+                    return;
+                }
+                if PartMaterial::library_material(&m.name).is_some() {
+                    conn.error(format!("\"{}\" is a built-in material: choose another name", m.name));
+                    return;
+                }
+                list.retain(|x| x.name != m.name);
+                if list.len() >= MAX_MATERIALS {
+                    conn.error(format!("There are already {MAX_MATERIALS} materials: delete some first"));
+                    return;
+                }
+                list.push(m);
+                list.sort_by_key(|m| m.name.to_lowercase());
+            }
+            MaterialRequest::Delete { name } => list.retain(|x| x.name != name),
+        }
+        let saved = serde_json::to_string(&list).map_err(|e| e.to_string()).and_then(|j| self.vault.kv_set(MATERIALS_KEY, Some(&j)).map_err(|e| e.to_string()));
+        if let Err(e) = saved {
+            conn.error(format!("The materials could not be saved: {e}"));
+            return;
+        }
+        for c in lock(&self.conns).values() {
+            let _ = c.tx.send(ServerResponse::Materials(list.clone()));
         }
     }
 

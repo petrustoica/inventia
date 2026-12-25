@@ -722,6 +722,7 @@ pub fn draw_ui(
     draw_isolate_banner(ctx, ui_state, rpc);
     draw_config_popup(ctx, ui_state, rpc);
     draw_material_popup(ctx, ui_state, rpc);
+    crate::materials::draw_editor(ctx, ui_state, rpc);
     draw_appearance_popup(ctx, ui_state, rpc);
     draw_part_studio_mate_reference_dialog(ctx, ui_state, rpc);
     draw_assembly_pattern_dialog(ctx, ui_state, rpc);

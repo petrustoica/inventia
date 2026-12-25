@@ -1735,7 +1735,7 @@ impl ServerEngine {
             let material = meta.material.map(|(mat_name, density)| {
                 match PartMaterial::library_material(&mat_name) {
                     Some(lib) if (lib.density_g_cm3 - density).abs() < 1e-6 => lib,
-                    _ => PartMaterial { name: mat_name, density_g_cm3: density, ..PartMaterial::aluminum_6061() },
+                    _ => PartMaterial::with_density(&mat_name, density),
                 }
             });
             let material = material.filter(|m| m.problem().is_none());
@@ -3007,6 +3007,7 @@ impl ServerEngine {
                 let snap = self.snapshot_for_tab(*active_tab_id, connected_clients);
                 (ServerResponse::Snapshot(Box::new(snap)), true)
             }
+            ClientRequest::Materials(_) => (ServerResponse::Materials(Vec::new()), false),
             ClientRequest::RequestPeersList => {
                 let tab_name = self.tabs.iter().find(|t| t.id == *active_tab_id).map(|t| t.name.clone()).unwrap_or_default();
                 (

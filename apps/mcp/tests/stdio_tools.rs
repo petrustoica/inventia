@@ -1006,3 +1006,21 @@ fn long_lists_come_in_pages_and_a_part_cut_away_is_reported() {
     drop(mcp);
     node.shutdown();
 }
+
+/// A material the agent makes up needs only a density; it can be used again by its name.
+#[test]
+fn a_part_gets_a_material_of_its_own() {
+    let (node, mut mcp, _dir) = session("material");
+    let sk = ok(&mut mcp, "add_sketch", json!({ "plane": "Top", "shapes": [{ "rect": { "x": 0, "y": 0, "width": 100, "height": 100 } }, { "circle": { "center": [200, 0], "diameter": 50 } }] }));
+    ok(&mut mcp, "upsert_feature", json!({ "feature": { "Extrude": { "sketch_id": sk["feature_id"], "depth_mm": 10 } } }));
+    let r = short(&mut mcp, "set_part", json!({ "part_id": 1, "material": { "name": "Depron", "density_g_cm3": 0.033 } }));
+    assert!(r["part"]["material"] == "Depron" && near(&r["part"]["mass_g"], 3.3), "{r}");
+    let r = short(&mut mcp, "set_part", json!({ "part_id": 2, "material": "depron" }));
+    assert_eq!(r["part"]["material"], "Depron", "{r}");
+    let r = mcp.tool("set_part", json!({ "part_id": 2, "material": "Unobtainium" }));
+    assert!(is_error(&r) && text(&r).contains("density_g_cm3"), "{r}");
+    let r = mcp.tool("set_part", json!({ "part_id": 2, "material": { "name": "X", "density": 1 } }));
+    assert!(is_error(&r) && text(&r).contains("unknown field"), "{r}");
+    drop(mcp);
+    node.shutdown();
+}

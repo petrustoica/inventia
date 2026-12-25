@@ -1185,11 +1185,11 @@ pub fn draw_config_popup(ctx: &egui::Context, ui_state: &mut ClientUiState, rpc:
     crate::config_panel::draw_instance_config_popup(ctx, ui_state, rpc);
 }
 
-/// Material picker of Change Material: a combo box of "None" and the
-/// library names and, next to it, a table of the material's values. Picking an entry returns
+/// Material picker of Change Material: a combo box of "None" and the names of `groups`
+/// (`materials::groups`) and, next to it, a table of the material's values. Picking an entry returns
 /// that choice (`Some(None)` = no material); committing an edited value (Enter / focus loss,
 /// Esc reverts) returns "Custom <name>" with that value and every other value kept.
-pub fn material_picker(ui: &mut egui::Ui, id_salt: &str, current: Option<&inventia_protocol::PartMaterial>, editable: bool) -> Option<Option<inventia_protocol::PartMaterial>> {
+pub fn material_picker(ui: &mut egui::Ui, id_salt: &str, groups: &[(&str, Vec<inventia_protocol::PartMaterial>)], current: Option<&inventia_protocol::PartMaterial>, editable: bool) -> Option<Option<inventia_protocol::PartMaterial>> {
     use crate::selection_actions::{MaterialField, custom_material};
     let mut out = None;
     let problem_id = egui::Id::new((id_salt, "material_problem"));
@@ -1199,9 +1199,12 @@ pub fn material_picker(ui: &mut egui::Ui, id_salt: &str, current: Option<&invent
                 if ui.selectable_label(current.is_none(), "None").clicked() && current.is_some() {
                     out = Some(None);
                 }
-                for m in inventia_protocol::PartMaterial::library() {
-                    if ui.selectable_label(current.is_some_and(|c| c.name == m.name), &m.name).clicked() && Some(&m) != current {
-                        out = Some(Some(m));
+                for (title, list) in groups {
+                    ui.weak(*title);
+                    for m in list {
+                        if ui.selectable_label(current.is_some_and(|c| c.name == m.name), &m.name).clicked() && Some(m) != current {
+                            out = Some(Some(m.clone()));
+                        }
                     }
                 }
             });
@@ -1215,7 +1218,8 @@ pub fn material_picker(ui: &mut egui::Ui, id_salt: &str, current: Option<&invent
                 let (label, unit) = field.label_and_unit();
                 ui.label(label);
                 let id = egui::Id::new((id_salt, "material_cell", field));
-                if let Some(v) = material_cell(ui, id, field.get(current), editable) {
+                let optional = field != MaterialField::Density;
+                if let Some(v) = material_cell(ui, id, field.get(current), optional, editable) {
                     out = Some(Some(custom_material(current, field, v)));
                 }
                 ui.weak(unit);
@@ -1247,17 +1251,18 @@ pub fn format_material_value(v: f64) -> String {
 
 /// One editable table value. The text being typed lives in egui temp memory while the field
 /// has focus; it is returned on Enter / focus loss when it changed, dropped on Esc.
-fn material_cell(ui: &mut egui::Ui, id: egui::Id, value: f64, editable: bool) -> Option<f64> {
-    let shown = format_material_value(value);
+/// An `optional` value is empty while it is not known (0).
+fn material_cell(ui: &mut egui::Ui, id: egui::Id, value: f64, optional: bool, editable: bool) -> Option<f64> {
+    let shown = if optional && value == 0.0 { String::new() } else { format_material_value(value) };
     let mut text = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_else(|| shown.clone());
     crate::widgets::select_on_focus(ui, id, &text);
-    let resp = ui.add_enabled(editable, egui::TextEdit::singleline(&mut text).id(id).desired_width(72.0));
+    let resp = ui.add_enabled(editable, egui::TextEdit::singleline(&mut text).id(id).hint_text(if optional { "not known" } else { "" }).desired_width(72.0));
     if resp.lost_focus() {
         ui.data_mut(|d| d.remove::<String>(id));
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             return None;
         }
-        let v: f64 = text.trim().parse().ok()?;
+        let v: f64 = if optional && text.trim().is_empty() { 0.0 } else { text.trim().parse().ok()? };
         return (text.trim() != shown && v != value).then_some(v);
     }
     if resp.has_focus() {
@@ -1298,16 +1303,29 @@ pub fn draw_material_popup(
         .min_size(crate::widgets::DIALOG_MIN_SIZE)
         .collapsible(false)
         .show_dialog(ctx, |ui| {
-            if let Some(m) = material_picker(ui, "change_material_popup", part.material.as_ref(), editable) {
+            let groups = crate::materials::groups(ui_state);
+            if let Some(m) = material_picker(ui, "change_material_popup", &groups, part.material.as_ref(), editable) {
                 for r in crate::selection_actions::part_material_requests(&targets, m.as_ref()) {
                     rpc.send(r);
                 }
             }
 
             ui.add_space(4.0);
-            if ui.button("Done").clicked() {
-                keep_open = false;
-            }
+            ui.horizontal(|ui| {
+                if ui.button("New material...").on_hover_text("Your own material, for all your documents; only its density is needed").clicked() {
+                    ui_state.material_editor = Some(Default::default());
+                }
+                // One of the user's own, or one that exists only in this document.
+                if let Some(m) = part.material.as_ref().filter(|m| inventia_protocol::PartMaterial::library_material(&m.name).is_none()) {
+                    let saved = ui_state.own_materials.iter().any(|x| x.name == m.name);
+                    if ui.button(if saved { "Change my material..." } else { "Keep for my documents..." }).clicked() {
+                        ui_state.material_editor = Some(crate::materials::MaterialEditor::from(m, &ui_state.own_materials));
+                    }
+                }
+                if ui.button("Done").clicked() {
+                    keep_open = false;
+                }
+            });
         });
 
     if !keep_open {
@@ -2512,7 +2530,8 @@ mod tests {
         assert_eq!(h.texts_equal("Aluminum 6061"), 1);
         assert!(!h.has_text("Steel S235") && !h.has_text("Custom Density"));
         h.click_exact_text("Aluminum 6061", &mut draw);
-        for m in PartMaterial::library() {
+        // The rest of the list is reached by scrolling.
+        for m in PartMaterial::library().iter().take(12) {
             assert!(h.find_exact(&m.name).is_some(), "the combo lists {}", m.name);
         }
         assert!(PartMaterial::library().len() >= 15);

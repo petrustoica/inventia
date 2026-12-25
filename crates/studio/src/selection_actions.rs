@@ -121,6 +121,10 @@ impl MaterialField {
         }
     }
 
+    pub fn set(self, m: &mut PartMaterial, value: f64) {
+        *self.slot(m) = value;
+    }
+
     fn slot(self, m: &mut PartMaterial) -> &mut f64 {
         match self {
             Self::Density => &mut m.density_g_cm3,

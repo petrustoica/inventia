@@ -355,6 +355,7 @@ impl StudioApp {
                             self.ui_state.reapply_local_view();
                             self.ui_state.geometry_dirty = true;
                         }
+                        ServerResponse::Materials(list) => self.ui_state.own_materials = list,
                         ServerResponse::PeersListUpdated {
                             peers,
                             your_client_id,

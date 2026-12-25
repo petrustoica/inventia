@@ -1899,3 +1899,33 @@ fn following_somebody_starts_with_what_they_look_at() {
     assert_eq!(eye(&person.call(ClientRequest::Ping)), Some((other.client_id, 25.0)));
     node.shutdown();
 }
+
+/// The user's own materials are there in every document and for every client, also after a
+/// restart; a name of the library cannot be taken.
+#[test]
+fn own_materials_are_kept_for_all_documents() {
+    use inventia_protocol::{MaterialRequest, PartMaterial};
+    let dir = temp_dir("materials");
+    std::fs::create_dir_all(&dir).unwrap();
+    let list = |frames: &[ServerResponse]| frames.iter().rev().find_map(|f| if let ServerResponse::Materials(m) = f { Some(m.clone()) } else { None });
+    let depron = PartMaterial::with_density("Depron", 0.033);
+    {
+        let node = start(&dir);
+        let (mut a, mut b) = (Client::connect(node.local_addr), Client::connect(node.local_addr));
+        b.call(ClientRequest::Materials(MaterialRequest::List));
+        a.call(ClientRequest::Materials(MaterialRequest::Save(PartMaterial::with_density("Depron", 0.05))));
+        a.call(ClientRequest::Materials(MaterialRequest::Save(depron.clone())));
+        assert_eq!(list(&b.call(ClientRequest::Ping)), Some(vec![depron.clone()]), "the other client hears of it");
+        for bad in [PartMaterial::with_density("Balsa", 0.2), PartMaterial::with_density("Nothing", 0.0)] {
+            let r = a.call(ClientRequest::Materials(MaterialRequest::Save(bad)));
+            assert!(r.iter().any(|f| matches!(f, ServerResponse::Error { .. })), "{r:?}");
+        }
+        drop((a, b));
+        node.shutdown();
+    }
+    let node = start(&dir);
+    let mut c = Client::connect(node.local_addr);
+    assert_eq!(list(&c.call(ClientRequest::Materials(MaterialRequest::List))), Some(vec![depron]));
+    assert_eq!(list(&c.call(ClientRequest::Materials(MaterialRequest::Delete { name: "Depron".into() }))), Some(vec![]));
+    node.shutdown();
+}

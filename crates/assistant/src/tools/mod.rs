@@ -23,7 +23,7 @@ use inventia_protocol::cloud::{
 };
 use inventia_protocol::mate_anchor::{circular_edge_anchor, circular_edge_frame_and_signature, face_frame_and_signature, infer_mate_anchor};
 use inventia_protocol::{
-    AssemblyInstance, ClientRequest, DEFAULT_SERVER_ADDR, DocumentSnapshot, DrawingExportFormat, ExtrudeMode, FeatureNode, PartBody, PartMaterial, ServerResponse, SheetMetalData, SheetMetalOp,
+    AssemblyInstance, ClientRequest, MaterialRequest, DEFAULT_SERVER_ADDR, DocumentSnapshot, DrawingExportFormat, ExtrudeMode, FeatureNode, PartBody, PartMaterial, ServerResponse, SheetMetalData, SheetMetalOp,
     SketchPlaneRef, StudioTabKind, SurfaceOp,
 };
 use serde_json::{Map, Value, json};
@@ -305,7 +305,7 @@ pub fn tool_definitions(cfg: &ToolsConfig) -> Value {
             "set_part",
             "Name, colour, material",
             format!("Set the name, colour or material of a part, or hide it; colour, material and visible also for several (part_ids). Materials: {}.{edits}", PartMaterial::library().iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(", ")),
-            json!({ "part_id": { "type": "integer" }, "part_ids": ids("Several parts instead of part_id."), "visible": { "type": "boolean" }, "name": text("New name."), "color": text("\"#rrggbb\"."), "material": text("Material name from the list.") }),
+            json!({ "part_id": { "type": "integer" }, "part_ids": ids("Several parts instead of part_id."), "visible": { "type": "boolean" }, "name": text("New name."), "color": text("\"#rrggbb\"."), "material": { "description": "A name from the list, one of the user's own or one already used in the document; or a new one: {\"name\": \"Depron\", \"density_g_cm3\": 0.033}, for simulations also youngs_modulus_mpa, poisson_ratio, yield_strength_mpa, ultimate_strength_mpa." } }),
             &[],
             false,
         ),
@@ -1148,8 +1148,8 @@ impl Tools {
             let ch = |shift: u32| ((hex >> shift) & 255) as f32 / 255.0;
             requests.push(ClientRequest::SetPartColor { part_ids: part_ids.clone(), color_rgba: [ch(16), ch(8), ch(0), 1.0] });
         }
-        if let Some(m) = str_arg(args, "material")? {
-            let material = PartMaterial::library().into_iter().find(|x| x.name.eq_ignore_ascii_case(m)).ok_or_else(|| format!("unknown material {m:?}"))?;
+        if let Some(m) = args.get("material").filter(|v| !v.is_null()) {
+            let material = self.material(&before, m)?;
             requests.push(ClientRequest::SetPartMaterial { part_ids: part_ids.clone(), material: Some(material) });
         }
         if let Some(visible) = args.get("visible").and_then(Value::as_bool) {
@@ -1167,6 +1167,34 @@ impl Tools {
         Ok(match part_ids[..] {
             [id] => json!({ "part": now(&id).map(if self.detail { part_summary } else { part_brief }) }),
             _ => json!({ "parts_changed": part_ids.len() }),
+        })
+    }
+
+    /// A material by name (built in, the user's own, or used in this document) or with its values.
+    fn material(&mut self, snap: &DocumentSnapshot, v: &Value) -> Result<PartMaterial, String> {
+        let Value::String(name) = v else {
+            let known = ["name", "density_g_cm3", "youngs_modulus_mpa", "poisson_ratio", "yield_strength_mpa", "ultimate_strength_mpa"];
+            if let Some(k) = v.as_object().and_then(|o| o.keys().find(|k| !known.contains(&k.as_str()))) {
+                return Err(format!("material: unknown field {k:?}; it takes {}", known.join(", ")));
+            }
+            let m: PartMaterial = serde_json::from_value(v.clone()).map_err(|e| format!("material is a name or {{\"name\", \"density_g_cm3\"}} with optional values: {e}"))?;
+            return m.problem().map_or(Ok(m), Err);
+        };
+        let of_the_document = || snap.parts.iter().chain(snap.part_catalog.iter().map(|c| &c.part)).filter_map(|p| p.material.clone());
+        let fits = |m: &PartMaterial| m.name.eq_ignore_ascii_case(name.trim());
+        if let Some(m) = PartMaterial::library().into_iter().chain(of_the_document()).find(fits) {
+            return Ok(m);
+        }
+        let own: Vec<PartMaterial> = self
+            .node_call(&ClientRequest::Materials(MaterialRequest::List))?
+            .into_iter()
+            .rev()
+            .find_map(|f| if let ServerResponse::Materials(list) = f { Some(list) } else { None })
+            .unwrap_or_default();
+        let names: Vec<String> = own.iter().map(|m| m.name.clone()).collect();
+        own.into_iter().find(fits).ok_or_else(|| {
+            let mine = if names.is_empty() { String::new() } else { format!(" The user's own: {}.", names.join(", ")) };
+            format!("unknown material {name:?}: take one from the list of set_part, or give {{\"name\": ..., \"density_g_cm3\": ...}}.{mine}")
         })
     }
 

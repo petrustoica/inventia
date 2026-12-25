@@ -7,7 +7,7 @@ use inventia_math::DVec3;
 use inventia_protocol::drawing::{LINE_PITCH_MM, wrap_text};
 use inventia_protocol::{
     ClientRequest, DocumentSnapshot, DrawingAnnotation, DrawingAnnotationKind, DrawingSheet, DrawingView, DrawingViewDirection, DrawingViewSource,
-    PartMaterial, SheetOrientation, SheetSize, SimBody, SimBodyRef, SimFaceRef, SimFixture, SimFixtureKind, SimForceDirection, SimLoad, SimLoadKind,
+    SheetOrientation, SheetSize, SimBody, SimBodyRef, SimFaceRef, SimFixture, SimFixtureKind, SimForceDirection, SimLoad, SimLoadKind,
     SimulationRun, SimulationSource, SimulationStatus, StudioTabKind,
 };
 use serde_json::{Value, json};
@@ -239,9 +239,9 @@ impl Tools {
             };
             loads.push(kind);
         }
-        let default = match str_arg(args, "material")? {
+        let default = match args.get("material").filter(|v| !v.is_null()) {
             None => None,
-            Some(m) => Some(PartMaterial::library().into_iter().find(|x| x.name.eq_ignore_ascii_case(m)).ok_or_else(|| format!("unknown material {m:?}"))?),
+            Some(m) => Some(self.material(&snap, m)?),
         };
         let wanted = id_list(args, "bodies")?;
         let all: Vec<_> = if snap.is_assembly {

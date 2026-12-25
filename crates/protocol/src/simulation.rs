@@ -255,7 +255,7 @@ impl SimulationDef {
             }
             match &b.material {
                 None => out.push(format!("{:?} has no material", b.body)),
-                Some(m) => out.extend(m.problem()),
+                Some(m) => out.extend(m.problem_in_study()),
             }
         }
         let check_faces = |what: &str, faces: &[SimFaceRef], out: &mut Vec<String>| {
@@ -426,9 +426,10 @@ impl SimBodyResult {
     }
 }
 
-/// `yield / von_mises`, `None` when the stress is zero (or not finite).
+/// `yield / von_mises`, `None` when the stress is zero (or not finite) or the yield strength is
+/// not known (0).
 pub fn safety_factor(yield_strength_mpa: f64, von_mises_mpa: f64) -> Option<f64> {
-    (von_mises_mpa.is_finite() && von_mises_mpa > 0.0).then(|| yield_strength_mpa / von_mises_mpa)
+    (von_mises_mpa.is_finite() && von_mises_mpa > 0.0 && yield_strength_mpa > 0.0).then(|| yield_strength_mpa / von_mises_mpa)
 }
 
 /// Results of one run of a study.

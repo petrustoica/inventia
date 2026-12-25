@@ -32,7 +32,7 @@ pub struct Material {
     pub poisson_ratio: f64,
     /// Density, tonne/mm^3 (`g/cm^3 * 1e-9`), used by gravity loads.
     pub density_t_mm3: f64,
-    /// Yield strength, MPa (safety factor = yield / von Mises).
+    /// Yield strength, MPa (safety factor = yield / von Mises); 0 = not known.
     pub yield_strength_mpa: f64,
 }
 
@@ -52,8 +52,8 @@ impl Material {
         if !(self.density_t_mm3.is_finite() && self.density_t_mm3 >= 0.0) {
             return Some("density must not be negative".into());
         }
-        if !(self.yield_strength_mpa.is_finite() && self.yield_strength_mpa > 0.0) {
-            return Some("yield strength must be positive".into());
+        if !(self.yield_strength_mpa.is_finite() && self.yield_strength_mpa >= 0.0) {
+            return Some("yield strength must not be negative".into());
         }
         None
     }
@@ -682,7 +682,7 @@ pub(crate) fn solve_scaled(model: &StaticModel, scales: &[Vec<f64>], cancel: &At
         let element_vm: Vec<f64> = element_stress.iter().map(|s| von_mises(*s)).collect();
         let max_disp = disp.iter().map(|d| norm(*d)).fold(0.0, f64::max);
         let max_vm = element_vm.iter().chain(node_vm.iter()).copied().fold(0.0, f64::max);
-        let sf = (max_vm > 0.0).then(|| body.material.yield_strength_mpa / max_vm);
+        let sf = (max_vm > 0.0 && body.material.yield_strength_mpa > 0.0).then(|| body.material.yield_strength_mpa / max_vm);
         bodies.push(BodyResult {
             displacements_mm: disp,
             node_von_mises_mpa: node_vm,

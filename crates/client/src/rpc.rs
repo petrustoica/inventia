@@ -435,6 +435,7 @@ pub fn is_mutating_request(req: &ClientRequest) -> bool {
             | ClientRequest::ExportDrawing { .. }
             | ClientRequest::InspectBodies { .. }
             | ClientRequest::RequestPeersList
+            | ClientRequest::Materials(_)
             | ClientRequest::Introduce { .. }
             | ClientRequest::SpectatePeer { .. }
             | ClientRequest::SendViewportState { .. }

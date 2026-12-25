@@ -113,7 +113,7 @@ impl ServerEngine {
         if !self.simulation_body_exists(source, body.body) {
             return err(format!("{:?} is not a body of the simulated model", body.body));
         }
-        if let Some(problem) = body.material.as_ref().and_then(|m| m.problem()) {
+        if let Some(problem) = body.material.as_ref().and_then(|m| m.problem_in_study()) {
             return err(problem);
         }
         let label = match &body.material {
