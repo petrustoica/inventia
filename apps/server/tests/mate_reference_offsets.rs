@@ -120,6 +120,7 @@ fn an_origin_reference_mated_to_the_assembly_origin_keeps_the_part_studio_pose()
         config_overrides: vec![],
         grounded: false,
         source_version_tag: None,
+        sub: None,
     };
     let s = in_assembly(&mut engine, ClientRequest::UpsertAssemblyInstances { instances: vec![instance], fixed_instance_id: None });
     let id = s.assembly_instances[0].instance_id;

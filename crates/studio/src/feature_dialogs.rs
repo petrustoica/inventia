@@ -5,7 +5,7 @@ use inventia_protocol::{
     AssemblyInstance, BooleanData, BooleanOp, ChamferData, ChamferMode, ClientRequest, DerivedData,
     EdgeRef, ExtrudeData, ExtrudeMode, FaceRef, FeatureId, FeatureNode, CustomScriptData,
     CustomScriptManifest, FilletData, MirrorData, PartId, RegionRef, RevolveAxis, RevolveData,
-    SketchPlaneRef, SweepData, TreeFolder,
+    SketchPlaneRef, SweepData,
 };
 
 use crate::assembly_drag::InstancePose;
@@ -1239,6 +1239,7 @@ fn draw_insert_part_dialog(ctx: &egui::Context, ui_state: &mut ClientUiState, rp
                                 config_overrides: overrides.clone(),
                                 grounded: false,
                                 source_version_tag: src.version_tag.clone(),
+                                sub: None,
                             })
                             .collect();
                         rpc.send(ClientRequest::UpsertAssemblyInstances { instances, fixed_instance_id: None });
@@ -1325,6 +1326,7 @@ fn draw_insert_part_dialog(ctx: &egui::Context, ui_state: &mut ClientUiState, rp
                                                             config_overrides: tab_overrides.clone(),
                                                             grounded: false,
                                                             source_version_tag: None,
+                                                            sub: None,
                                                         });
                                                     }
                                                     rpc.send(ClientRequest::UpsertAssemblyInstances {
@@ -1367,6 +1369,7 @@ fn draw_insert_part_dialog(ctx: &egui::Context, ui_state: &mut ClientUiState, rp
                                                             config_overrides: tab_overrides.clone(),
                                                             grounded: false,
                                                             source_version_tag: None,
+                                                            sub: None,
                                                         },
                                                     });
                                                     // Stays open for the next part; "Close" closes it.
@@ -1395,61 +1398,9 @@ fn draw_insert_part_dialog(ctx: &egui::Context, ui_state: &mut ClientUiState, rp
                             for sub_tab in sub_assemblies {
                                 ui.horizontal(|ui| {
                                     ui.label(&sub_tab.name);
-                                    if ui.small_button("Insert").on_hover_text("Insert a copy of this sub-assembly's instances").clicked() {
-                                        let instances_to_clone = ui_state
-                                            .cached_saved_tabs
-                                            .get(&sub_tab.id)
-                                            .map(|st| st.assembly_instances.clone())
-                                            .unwrap_or_default();
-
-                                        let mut cur_max_id = ui_state
-                                            .snapshot
-                                            .assembly_instances
-                                            .iter()
-                                            .map(|i| i.instance_id)
-                                            .max()
-                                            .unwrap_or(0);
-                                        let mut new_instances = Vec::new();
-                                        let mut inserted_ids = Vec::new();
-
-                                        for orig in instances_to_clone {
-                                            cur_max_id += 1;
-                                            let mut copy = orig.clone();
-                                            copy.instance_id = cur_max_id;
-                                            copy.name = format!(
-                                                "{} <sub:{}>",
-                                                orig.name.split('<').next().unwrap_or(&orig.name).trim(),
-                                                sub_tab.id
-                                            );
-                                            copy.grounded = false;
-                                            inserted_ids.push(cur_max_id);
-                                            new_instances.push(copy);
-                                        }
-
-                                        if !new_instances.is_empty() {
-                                            rpc.send(ClientRequest::UpsertAssemblyInstances {
-                                                instances: new_instances,
-                                                fixed_instance_id: None,
-                                            });
-                                        }
-
-                                        let next_fid = ui_state
-                                            .snapshot
-                                            .folders
-                                            .iter()
-                                            .map(|f| f.id)
-                                            .max()
-                                            .unwrap_or(0)
-                                            + 1;
-                                        rpc.send(ClientRequest::UpsertFolder {
-                                            folder: TreeFolder {
-                                                id: next_fid,
-                                                name: format!("{} <1>", sub_tab.name),
-                                                kind: format!("subassembly:{}", sub_tab.id),
-                                                item_ids: inserted_ids,
-                                                collapsed: false,
-                                            },
-                                        });
+                                    if ui.small_button("Insert").on_hover_text("Puts it in as one body that follows its changes").clicked() {
+                                        let translation_mm = [free_x(&ui_state.snapshot, None), 0.0, 0.0];
+                                        rpc.send(ClientRequest::InsertSubassembly { tab_id: sub_tab.id, translation_mm, rotation_deg: [0.0; 3] });
                                         keep_open = false;
                                     }
                                 });
@@ -2335,6 +2286,7 @@ mod dialog_tests {
             config_overrides: Vec::new(),
             grounded,
             source_version_tag: None,
+            sub: None,
         }
     }
 

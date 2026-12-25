@@ -853,6 +853,7 @@ fn configurable_expression_overrides_apply_through_imports_and_survive_restart()
         config_overrides: vec![("boss_h".into(), 40.0)],
         grounded: true,
         source_version_tag: Some("V1".into()),
+        sub: None,
     };
     let snap = dst.request_snapshot(ClientRequest::UpsertAssemblyInstance { instance: inst.clone() });
     inst.instance_id = snap.assembly_instances[0].instance_id;

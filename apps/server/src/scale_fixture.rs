@@ -41,7 +41,7 @@ fn rect(half_x: f64, half_y: f64) -> Vec<DVec2> {
 
 fn circle_wire(r: f64) -> ExactClassifiedWire {
     ExactClassifiedWire {
-        segs: vec![OcctWireSegC { kind: 2, p0: [0.0, 0.0], pmid: [r, 0.0], p1: [0.0, 0.0] }],
+        segs: vec![OcctWireSegC { kind: 2, p0: [0.0, 0.0], pmid: [r, 0.0], p1: [0.0, 0.0], c2: [0.0; 2] }],
         wire_seg_offsets: vec![0, 1],
         parent_loop: vec![-1],
     }

@@ -227,6 +227,7 @@ pub fn point_on_curve_residual(points: &[DVec2], curves: &[SketchCurve], pt_idx:
             let (c, r) = (*center_idx, *radius_mm);
             if c < points.len() { ((pt - points[c]).length() - r).abs() } else { 0.0 }
         }
+        Some(c @ SketchCurve::Spline { .. }) => c.bezier(points).map_or(0.0, |b| crate::sketch_types::bezier_closest(&b, pt).1),
         Some(SketchCurve::Arc { center_idx, .. }) if *center_idx < points.len() => {
             let r = curves.iter().find(|c| c.id() == curve_id).and_then(|cv| cv.radius(points)).unwrap_or(0.0);
             ((pt - points[*center_idx]).length() - r).abs()
@@ -253,7 +254,22 @@ pub fn symmetric_residual(points: &[DVec2], curves: &[SketchCurve], p0: usize, p
     0.0
 }
 
+/// How far a spline and another curve are from meeting smoothly at the end they share
+/// (signed; 10 = at a right angle). `None`: neither is a spline, or they share no end.
+pub fn spline_tangency(points: &[DVec2], ca: &SketchCurve, cb: &SketchCurve, constraints: &[SketchConstraint]) -> Option<f64> {
+    if ![ca, cb].iter().any(|c| matches!(c, SketchCurve::Spline { .. })) {
+        return None;
+    }
+    let (a, b) = (ca.end_directions(points)?, cb.end_directions(points)?);
+    a.iter().flat_map(|x| b.iter().map(move |y| (x, y)))
+        .find(|(x, y)| are_pts_coincident_with_distance(x.0, y.0, constraints, Some(points)))
+        .map(|(x, y)| x.1.perp_dot(y.1) * 10.0)
+}
+
 pub fn tangent_residual(points: &[DVec2], ca: &SketchCurve, cb: &SketchCurve, constraints: &[SketchConstraint]) -> f64 {
+    if let Some(r) = spline_tangency(points, ca, cb, constraints) {
+        return r.abs();
+    }
     let (line, circ) = match (ca, cb) {
         (SketchCurve::Line { .. }, _) => (ca, cb),
         (_, SketchCurve::Line { .. }) => (cb, ca),

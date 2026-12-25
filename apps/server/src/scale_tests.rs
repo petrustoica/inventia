@@ -168,6 +168,7 @@ fn scale_soak_two_clients() {
                         config_overrides: Vec::new(),
                         grounded: false,
                         source_version_tag: None,
+                        sub: None,
                     },
                 }
             }

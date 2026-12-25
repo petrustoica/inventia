@@ -95,7 +95,7 @@ fn section(p: &FrameProfile, solid: bool) -> ExactClassifiedWire {
     };
     let poly = |segs: &mut Vec<OcctWireSegC>, pts: &[[f64; 2]]| {
         for i in 0..pts.len() {
-            segs.push(OcctWireSegC { kind: 0, p0: pts[i], pmid: [0.0; 2], p1: pts[(i + 1) % pts.len()] });
+            segs.push(OcctWireSegC { kind: 0, p0: pts[i], pmid: [0.0; 2], p1: pts[(i + 1) % pts.len()], c2: [0.0; 2] });
         }
     };
     let rounded = |segs: &mut Vec<OcctWireSegC>, w: f64, h: f64, r: f64| {
@@ -112,12 +112,12 @@ fn section(p: &FrameProfile, solid: bool) -> ExactClassifiedWire {
             (DVec2::new(r - x, r - y), DVec2::new(-r, 0.0), DVec2::new(0.0, -r)),
         ] {
             let mid = (from + to).normalize() * (q * std::f64::consts::SQRT_2);
-            segs.push(OcctWireSegC { kind: 1, p0: (c + from).to_array(), pmid: (c + mid).to_array(), p1: (c + to).to_array() });
+            segs.push(OcctWireSegC { kind: 1, p0: (c + from).to_array(), pmid: (c + mid).to_array(), p1: (c + to).to_array(), c2: [0.0; 2] });
             let next = c + to + to.perp().normalize() * (if to.x.abs() > 0.5 * r { h } else { w } - 2.0 * r);
-            segs.push(OcctWireSegC { kind: 0, p0: (c + to).to_array(), pmid: [0.0; 2], p1: next.to_array() });
+            segs.push(OcctWireSegC { kind: 0, p0: (c + to).to_array(), pmid: [0.0; 2], p1: next.to_array(), c2: [0.0; 2] });
         }
     };
-    let circle = |segs: &mut Vec<OcctWireSegC>, r: f64, hole: bool| segs.push(OcctWireSegC { kind: 2, p0: [0.0; 2], pmid: [r, f64::from(u8::from(hole))], p1: [0.0; 2] });
+    let circle = |segs: &mut Vec<OcctWireSegC>, r: f64, hole: bool| segs.push(OcctWireSegC { kind: 2, p0: [0.0; 2], pmid: [r, f64::from(u8::from(hole))], p1: [0.0; 2], c2: [0.0; 2] });
     let (x, y) = (w * 0.5, h * 0.5);
     match *p {
         FrameProfile::RectTube { wall_mm, radius_mm, .. } => {
@@ -290,7 +290,7 @@ pub(crate) fn build(f: &FrameData, sketches: &HashMap<FeatureId, SketchData>, bo
             let c = size * 0.5;
             let mut square = Vec::new();
             for (p, q) in [([-c, -c], [c, -c]), ([c, -c], [c, c]), ([c, c], [-c, c]), ([-c, c], [-c, -c])] {
-                square.push(OcctWireSegC { kind: 0, p0: p, pmid: [0.0; 2], p1: q });
+                square.push(OcctWireSegC { kind: 0, p0: p, pmid: [0.0; 2], p1: q, c2: [0.0; 2] });
             }
             let block = ExactClassifiedWire { segs: square, wire_seg_offsets: vec![0, 4], parent_loop: vec![-1] };
             let cut = PlaneFrame3::from_origin_normal(m.end(k), -n);

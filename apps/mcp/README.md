@@ -28,8 +28,9 @@ Reading: node permission VIEW. Editing: `--allow-edits`, not view-only, then the
 | `add_sketch` | sketch from simple shapes (`sketch.rs`), with real constraints, dimensions and `#var` sizes; answers with the regions | edit |
 | `upsert_feature` | create, or change some fields of, one feature (solids, holes, lofts, surfaces, sheet metal, frames); references as strings, screws and profiles by name, defaults for left-out fields | edit |
 | `delete_items`, `undo`, `redo` | features, unused variables, instances, mates; `undo` / `redo` take `steps` | edit |
+| `set_folder` | folders in the tree | edit |
 | `set_variables`, `set_part` | variables; name, colour, material (also one of its own: name and density are enough), visibility of parts (one undo step) | edit |
-| `insert_part`, `add_mate` | assembly instances; mates between faces or circular edges | edit |
+| `insert_part`, `add_mate` | assembly instances (a whole assembly as one live subassembly too); mates between faces or circular edges | edit |
 | `script_api` | how to write a Python script, with examples (`crates/script/src/python/API.md`) | read |
 | `add_script` | create or change a Python feature with parameters; without code only its settings change; needs `--allow-scripts` for code | edit |
 | `make_drawing` | Drawing tab: third-angle views at a fitting standard scale, notes (`study.rs`) | edit |

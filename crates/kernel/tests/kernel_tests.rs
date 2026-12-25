@@ -836,12 +836,14 @@ fn sweep_pipe_wire_2d_and_3d_spine() {
             p0: [0.0, 0.0],
             pmid: [0.0, 0.0],
             p1: [0.0, 50.0],
+            c2: [0.0; 2],
         },
         inventia_kernel::occt_ffi::OcctWireSegC {
             kind: 0,
             p0: [0.0, 50.0],
             pmid: [0.0, 0.0],
             p1: [30.0, 50.0],
+            c2: [0.0; 2],
         },
     ];
 

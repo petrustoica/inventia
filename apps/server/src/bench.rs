@@ -298,6 +298,7 @@ pub fn run(n: usize, instances: usize, drag_frames: usize) -> BenchReport {
                 config_overrides: Vec::new(),
                 grounded: k == 0,
                 source_version_tag: None,
+                sub: None,
             }
         })
         .collect();

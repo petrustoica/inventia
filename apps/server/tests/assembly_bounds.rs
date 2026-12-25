@@ -66,6 +66,7 @@ fn instance(id: u64, part_id: u32, translation_mm: [f64; 3], rotation_deg: [f64;
         config_overrides: vec![],
         grounded: true,
         source_version_tag: None,
+        sub: None,
     }
 }
 

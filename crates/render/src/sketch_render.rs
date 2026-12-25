@@ -930,7 +930,7 @@ pub fn get_entity_anchor(entity: EntityKey, sketch: &SketchData) -> Option<DVec2
                         None
                     }
                 }
-                SketchCurve::Arc { .. } => {
+                SketchCurve::Arc { .. } | SketchCurve::Spline { .. } => {
                     let poly = cv.sample_polyline(&sketch.points, 16);
                     if !poly.is_empty() {
                         Some(poly[poly.len() / 2])
@@ -1069,6 +1069,12 @@ fn host_frame(host: EntityKey, sketch: &SketchData) -> Option<(DVec2, DVec2, DVe
                     let c = *sketch.points.get(center_idx)?;
                     let n = DVec2::new(std::f64::consts::FRAC_1_SQRT_2, std::f64::consts::FRAC_1_SQRT_2);
                     Some((c + n * radius_mm, n, DVec2::new(std::f64::consts::FRAC_1_SQRT_2, -std::f64::consts::FRAC_1_SQRT_2)))
+                }
+                SketchCurve::Spline { .. } => {
+                    let b = cv.bezier(&sketch.points)?;
+                    let along = (inventia_math::bezier_at(&b, 0.51) - inventia_math::bezier_at(&b, 0.49)).try_normalize().unwrap_or(DVec2::X);
+                    let along = if along.x < 0.0 { -along } else { along };
+                    Some((inventia_math::bezier_at(&b, 0.5), along.perp(), along))
                 }
                 SketchCurve::Arc { center_idx, .. } => {
                     let c = *sketch.points.get(center_idx)?;

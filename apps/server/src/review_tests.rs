@@ -189,6 +189,7 @@ fn inst(id: u64, name: &str, part_id: u32, t: [f64; 3], grounded: bool) -> Assem
         config_overrides: vec![],
         grounded,
         source_version_tag: None,
+        sub: None,
     }
 }
 

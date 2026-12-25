@@ -405,8 +405,11 @@ fn draw_assembly_folder(
     instance_index: &std::collections::HashMap<u64, usize>,
 ) {
     let is_replicate = folder.kind == "replicate";
+    let live = ui_state.snapshot.assembly_instances.iter().any(|i| i.sub.as_ref().is_some_and(|m| m.group == folder.id));
     let (badge, empty_text, delete_hint) = if is_replicate {
         ("[Replicate]", "Replicate is empty.", "Delete replicate (copies and their mates)")
+    } else if live {
+        ("[Sub-Assy]", "Sub-Assembly is empty.", "Delete the sub-assembly with its parts")
     } else if folder.kind.starts_with("subassembly:") {
         ("[Sub-Assy]", "Sub-Assembly is empty.", "Delete sub-assembly group")
     } else {
@@ -415,7 +418,10 @@ fn draw_assembly_folder(
     let id = ui.make_persistent_id(("assembly_folder_node", folder.id));
     let state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, !folder.collapsed);
     let header = state.show_header(ui, |ui| {
-        crate::widgets::row_label(ui, false, format!("{badge} {}", folder.name), 28.0);
+        crate::widgets::row_label(ui, false, format!("{badge} {}", folder.name), if live { 56.0 } else { 28.0 });
+        if live && ui.add_enabled(!ui_state.is_read_only(), egui::Button::new("[free]").small()).on_hover_text("Make its parts independent: each moves on its own and no longer follows the sub-assembly").clicked() {
+            rpc.send(ClientRequest::DetachSubassembly { folder_id: folder.id });
+        }
         if ui.add_enabled(!ui_state.is_read_only(), egui::Button::new("[x]").small()).on_hover_text(delete_hint).clicked() {
             if is_replicate {
                 rpc.send(crate::mate_tree::replicate_delete_request(ui_state, folder));
@@ -2078,6 +2084,7 @@ mod tests {
             config_overrides: Vec::new(),
             grounded: false,
             source_version_tag: None,
+            sub: None,
         }
     }
 

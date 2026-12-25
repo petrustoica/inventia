@@ -203,6 +203,7 @@ fn instance(id: u64, part_id: u32, grounded: bool) -> AssemblyInstance {
         config_overrides: vec![],
         grounded,
         source_version_tag: None,
+        sub: None,
     }
 }
 

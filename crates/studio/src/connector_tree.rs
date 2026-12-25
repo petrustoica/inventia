@@ -289,6 +289,7 @@ pub(crate) mod tests {
             config_overrides: Vec::new(),
             grounded: false,
             source_version_tag: None,
+            sub: None,
         };
         ui.snapshot.assembly_instances = vec![inst(1, 1, 0.0), inst(2, 2, 100.0)];
         ui

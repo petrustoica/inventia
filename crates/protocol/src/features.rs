@@ -432,16 +432,7 @@ impl SketchData {
         self.external_bindings.iter().any(|b| {
             b.local_pt_indices.contains(&pt_idx)
                 || b.local_curve_id.is_some_and(|cid| {
-                    self.curves.iter().any(|c| {
-                        c.id() == cid
-                            && match *c {
-                                SketchCurve::Line { start_idx, end_idx, .. } => start_idx == pt_idx || end_idx == pt_idx,
-                                SketchCurve::Circle { center_idx, .. } => center_idx == pt_idx,
-                                SketchCurve::Arc { center_idx, start_idx, end_idx, .. } => {
-                                    center_idx == pt_idx || start_idx == pt_idx || end_idx == pt_idx
-                                }
-                            }
-                    })
+                    self.curves.iter().any(|c| c.id() == cid && c.points_used().any(|p| p == pt_idx))
                 })
         })
     }

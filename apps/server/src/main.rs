@@ -502,6 +502,7 @@ mod tests {
             config_overrides: vec![],
             grounded: true,
             source_version_tag: None,
+            sub: None,
         };
         let (resp1, _) = engine.handle_client_request(1, &mut tab_id, ClientRequest::UpsertAssemblyInstance { instance: inst1 }, 1);
         let snap1 = match resp1 {
@@ -525,6 +526,7 @@ mod tests {
             config_overrides: vec![],
             grounded: false,
             source_version_tag: None,
+            sub: None,
         };
         let (resp2, _) = engine.handle_client_request(1, &mut tab_id, ClientRequest::UpsertAssemblyInstance { instance: inst2 }, 1);
         let snap2 = match resp2 {
@@ -555,6 +557,7 @@ mod tests {
             config_overrides: vec![],
             grounded: false,
             source_version_tag: None,
+            sub: None,
         };
         let (resp3, _) = engine.handle_client_request(1, &mut tab_id, ClientRequest::UpsertAssemblyInstance { instance: inst3 }, 1);
         let snap3 = match resp3 {
@@ -594,6 +597,7 @@ mod tests {
             config_overrides: vec![],
             grounded: true,
             source_version_tag: None,
+            sub: None,
         };
         let inst2 = inventia_protocol::AssemblyInstance {
             instance_id: 1002,
@@ -607,6 +611,7 @@ mod tests {
             config_overrides: vec![],
             grounded: false,
             source_version_tag: None,
+            sub: None,
         };
         engine.handle_client_request(1, &mut tab_id, ClientRequest::UpsertAssemblyInstances {
             instances: vec![inst1, inst2],

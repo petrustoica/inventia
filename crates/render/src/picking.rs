@@ -485,7 +485,7 @@ pub fn pick_sketch_curve_3d(
                         continue;
                     }
                 }
-                SketchCurve::Arc { start_idx, end_idx, .. } => {
+                SketchCurve::Arc { start_idx, end_idx, .. } | SketchCurve::Spline { start_idx, end_idx, .. } => {
                     if start_idx < sk.points.len() && end_idx < sk.points.len() {
                         (frame.to_world(sk.points[start_idx]), frame.to_world(sk.points[end_idx]))
                     } else if pts_world.len() >= 2 {
@@ -2738,6 +2738,7 @@ mod tests {
             external_doc_path: None,
             grounded: false,
             source_version_tag: None,
+            sub: None,
         };
 
         // Instance 2 at (-50, 0, 0)
@@ -2753,6 +2754,7 @@ mod tests {
             external_doc_path: None,
             grounded: false,
             source_version_tag: None,
+            sub: None,
         };
 
         let instances = vec![(inst1, &part), (inst2, &part)];
@@ -3007,6 +3009,7 @@ mod tests {
             external_doc_path: None,
             grounded: false,
             source_version_tag: None,
+            sub: None,
         };
         let instances = vec![(inst, &part)];
         let (s_inst_mc, _) = cam.project_world_to_screen(DVec3::new(110.0, 20.0, 0.0), vp).unwrap();
@@ -3165,6 +3168,7 @@ mod tests {
             external_doc_path: None,
             grounded: false,
             source_version_tag: None,
+            sub: None,
         };
         let ro_inst = Vec3::new(52.0, 3.0, 50.0);
         let hit_inst = pick_assembly_face(&[(inst, &part)], ro_inst, rd);
@@ -3352,6 +3356,7 @@ mod tests {
             external_doc_path: None,
             grounded: false,
             source_version_tag: None,
+            sub: None,
         };
 
         let mut cam = OrbitCamera {
@@ -3634,6 +3639,7 @@ mod tests {
             external_doc_path: None,
             grounded: false,
             source_version_tag: None,
+            sub: None,
         };
 
         let inst_back = AssemblyInstance {
@@ -3648,6 +3654,7 @@ mod tests {
             external_doc_path: None,
             grounded: false,
             source_version_tag: None,
+            sub: None,
         };
 
         let instances = [(inst_front, &front_part), (inst_back, &back_part)];
@@ -3709,6 +3716,7 @@ mod tests {
             external_doc_path: None,
             grounded: false,
             source_version_tag: None,
+            sub: None,
         };
 
         let instances = vec![(inst, &part)];
@@ -4010,6 +4018,7 @@ mod tests {
             external_doc_path: None,
             grounded: false,
             source_version_tag: None,
+            sub: None,
         };
         let instances = vec![(inst, &part)];
         let mut cam = OrbitCamera { target: Vec3::ZERO, distance_mm: 200.0, ..Default::default() };

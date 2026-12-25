@@ -201,6 +201,7 @@ fn assembly_catalog_meshes_are_deduplicated_and_shared() {
             config_overrides: Vec::new(),
             grounded: false,
             source_version_tag: None,
+            sub: None,
         });
     }
     let snap = e.snapshot_for_tab(assy, 1);

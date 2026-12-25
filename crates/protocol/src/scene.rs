@@ -168,7 +168,7 @@ pub struct PartBody {
 pub struct TreeFolder {
     pub id: u64,
     pub name: String,
-    /// `"feature"`, `"part"`, `"instance"`, `"comment"`, or `"replicate"` (assembly folder created by
+    /// `"feature"`, `"part"`, `"instance"`, `"comment"`, `"subassembly:<tab>"`, or `"replicate"` (assembly folder created by
     /// `ReplicateInstance`; deleting it deletes its instances)
     pub kind: String,
     pub item_ids: Vec<u64>,
@@ -210,6 +210,23 @@ pub struct AssemblyInstance {
     pub grounded: bool,
     #[serde(default)]
     pub source_version_tag: Option<String>,
+    /// Set for a part that came with a live subassembly.
+    #[serde(default)]
+    pub sub: Option<SubMember>,
+}
+
+/// Ties an instance to the assembly it was inserted with. All members of a group move as one body
+/// and follow that assembly.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SubMember {
+    /// The `TreeFolder` (kind `subassembly:<tab>`) of this insertion.
+    pub group: u64,
+    /// The assembly tab it comes from, and the instance there.
+    pub tab_id: StudioTabId,
+    pub member: u64,
+    /// Where that instance stands in its own assembly.
+    pub translation_mm: [f64; 3],
+    pub rotation_deg: [f64; 3],
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

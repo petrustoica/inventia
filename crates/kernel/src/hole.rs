@@ -17,11 +17,7 @@ fn err<T>(msg: impl Into<String>) -> Result<T, KernelError> {
 /// Points a hole feature without an explicit list drills at: free points, else circle centres.
 pub fn hole_points(sketch: &SketchData) -> Vec<usize> {
     let used = |i: usize| {
-        sketch.curves.iter().any(|c| match *c {
-            SketchCurve::Line { start_idx, end_idx, .. } => i == start_idx || i == end_idx,
-            SketchCurve::Circle { center_idx, .. } => i == center_idx,
-            SketchCurve::Arc { center_idx, start_idx, end_idx, .. } => i == center_idx || i == start_idx || i == end_idx,
-        })
+        sketch.curves.iter().any(|c| c.points_used().any(|p| p == i))
     };
     let mut out: Vec<usize> = (0..sketch.points.len()).filter(|&i| !used(i) && !sketch.is_reference_point(i)).collect();
     for c in &sketch.curves {
@@ -121,7 +117,7 @@ pub(crate) fn tools(hole: &HoleData, sketches: &HashMap<FeatureId, SketchData>, 
         .fold(0.0_f64, f64::max)
         + 1.0;
     let pts = outline(hole, through)?;
-    let segs: Vec<OcctWireSegC> = (0..pts.len()).map(|i| OcctWireSegC { kind: 0, p0: pts[i].to_array(), pmid: [0.0; 2], p1: pts[(i + 1) % pts.len()].to_array() }).collect();
+    let segs: Vec<OcctWireSegC> = (0..pts.len()).map(|i| OcctWireSegC { kind: 0, p0: pts[i].to_array(), pmid: [0.0; 2], p1: pts[(i + 1) % pts.len()].to_array(), c2: [0.0; 2] }).collect();
     let wire = ExactClassifiedWire { wire_seg_offsets: vec![0, segs.len() as u32], parent_loop: vec![-1], segs };
     at.iter()
         .map(|&(p, number)| {

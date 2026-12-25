@@ -105,6 +105,7 @@ fn instance(id: u64, part_id: u32, t: [f64; 3], grounded: bool) -> AssemblyInsta
         config_overrides: vec![],
         grounded,
         source_version_tag: None,
+        sub: None,
     }
 }
 

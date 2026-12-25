@@ -10,10 +10,12 @@ extern "C" {
 typedef struct OcctShapeHandle OcctShapeHandle;
 
 typedef struct OcctWireSegC {
-    uint32_t kind; // 0 = Line (p0->p1), 1 = Arc3Pt (p0->pmid->p1), 2 = FullCircle (center=p0, radius=pmid[0], cw=pmid[1]>0.5)
+    uint32_t kind; // 0 = Line (p0->p1), 1 = Arc3Pt (p0->pmid->p1), 2 = FullCircle (center=p0, radius=pmid[0], cw=pmid[1]>0.5),
+                   // 3 = cubic Bezier (p0, pmid, c2, p1)
     double p0[2];
     double pmid[2];
     double p1[2];
+    double c2[2];
 } OcctWireSegC;
 
 typedef struct OcctWireSegC OcctWireSeg2DC;
@@ -396,10 +398,11 @@ int occt_has_solid(const OcctShapeHandle* shape);
 /// Box around the shape: min x, y, z, max x, y, z.
 int occt_bounds(const OcctShapeHandle* shape, double out[6]);
 
-/// A curve in space: 0 = line a->b, 1 = arc a->b->c, 2 = circle (centre a, normal b, x axis c).
+/// A curve in space: 0 = line a->b, 1 = arc a->b->c, 2 = circle (centre a, normal b, x axis c),
+/// 3 = cubic Bezier a, b, c, d.
 typedef struct OcctCurve3C {
     uint32_t kind;
-    double a[3], b[3], c[3];
+    double a[3], b[3], c[3], d[3];
     double radius;
     uint64_t tag;
 } OcctCurve3C;

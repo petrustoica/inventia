@@ -28,6 +28,7 @@ use inventia_protocol::mate_anchor::{
 };
 use inventia_protocol::{AssemblyInstance, EdgeId, FaceId, MateReferenceDef, PartBody, PartId, ServerResponse, StudioTabId, TreeFolder};
 
+use crate::subassembly;
 use crate::{ServerEngine, StudioTab, update_mate_frame_for_part_change};
 
 /// `TreeFolder::kind` of the folder `ReplicateInstance` creates: it owns its instances, so
@@ -46,31 +47,52 @@ const MAX_LEFT_OUT: usize = 6;
 /// is dragged) the one that fits worst, so one bad mate does not stop the others. Poses change
 /// only as far as a solve succeeded. Mate statuses are refreshed (dangling statuses are kept).
 pub(crate) fn solve_tab_mates_dragged(tab: &mut StudioTab, dragged: &[u64]) -> AssemblySolveReport {
+    subassembly::hold_together(&mut tab.assembly_instances, dragged);
     if tab.assembly_mates.is_empty() {
         return AssemblySolveReport { accepted: true, converged: true, drag_target_reached: true, ..Default::default() };
     }
+    // A subassembly is one body to the solver, under the id of its first member.
+    let rigid = subassembly::groups(&tab.assembly_instances);
+    let lead_of = |i: &AssemblyInstance| i.sub.as_ref().map_or(i.instance_id, |m| tab.assembly_instances[rigid[&m.group][0]].instance_id);
     let start: Vec<AssemblySolveInstance> = tab
         .assembly_instances
         .iter()
-        .map(|inst| AssemblySolveInstance {
-            id: inst.instance_id,
-            translation_mm: inst.translation_mm,
-            rotation_deg: inst.rotation_deg,
-            grounded: inst.grounded,
-            dragged: dragged.contains(&inst.instance_id),
+        .filter(|i| lead_of(i) == i.instance_id)
+        .map(|inst| {
+            let one = |i: &AssemblyInstance| (i.grounded, dragged.contains(&i.instance_id));
+            let whole = inst.sub.as_ref().map(|m| {
+                let pose = subassembly::group_pose(inst, m);
+                let held = rigid[&m.group].iter().map(|&k| one(&tab.assembly_instances[k])).fold((false, false), |a, b| (a.0 || b.0, a.1 || b.1));
+                ((pose.t.to_array(), pose.euler_deg_near(inst.rotation_deg)), held)
+            });
+            let ((translation_mm, rotation_deg), (grounded, dragged)) = whole.unwrap_or(((inst.translation_mm, inst.rotation_deg), one(inst)));
+            AssemblySolveInstance { id: inst.instance_id, translation_mm, rotation_deg, grounded, dragged }
         })
         .collect();
+    let mut inside = Vec::new();
+    let mut all = tab.assembly_mates.clone();
+    if !rigid.is_empty() {
+        let by_id: HashMap<u64, &AssemblyInstance> = tab.assembly_instances.iter().map(|i| (i.instance_id, i)).collect();
+        for m in all.iter_mut().filter(|m| !m.is_movement_relation()) {
+            for (id, frame) in [(&mut m.instance_a, &mut m.connector_a), (&mut m.instance_b, &mut m.connector_b)] {
+                if let Some(i) = by_id.get(id)
+                    && let Some(member) = &i.sub
+                {
+                    (*id, *frame) = (lead_of(i), subassembly::frame_in_group(member, frame));
+                }
+            }
+            if m.instance_a == m.instance_b {
+                inside.push(m.id);
+            }
+        }
+    }
     let solve = |left_out: &[u64]| {
-        let out = |id: u64| left_out.contains(&id);
-        let mates: Vec<AssemblyMateSpec> = tab
-            .assembly_mates
-            .iter()
-            .filter(|m| !out(m.id) && !m.movement_relation_info().is_some_and(|(_, a, b, _, _)| out(a) || out(b)))
-            .cloned()
-            .collect();
+        let out = |id: u64| left_out.contains(&id) || inside.contains(&id);
+        let mates: Vec<AssemblyMateSpec> =
+            all.iter().filter(|m| !out(m.id) && !m.movement_relation_info().is_some_and(|(_, a, b, _, _)| out(a) || out(b))).cloned().collect();
         let mut work = start.clone();
         let mut report = solve_assembly(&mut work, &mates, SOLVE_ITERS);
-        let gone = tab.assembly_mates.iter().map(|m| m.id).filter(|id| !mates.iter().any(|m| m.id == *id));
+        let gone = all.iter().map(|m| m.id).filter(|id| !inside.contains(id) && !mates.iter().any(|m| m.id == *id));
         report.unsatisfied_mates.extend(gone);
         (work, report)
     };
@@ -102,9 +124,18 @@ pub(crate) fn solve_tab_mates_dragged(tab: &mut StudioTab, dragged: &[u64]) -> A
     // What did not fit together, also when leaving something out helped.
     report.misfits = misfits;
     for w in &work {
-        if let Some(inst) = tab.assembly_instances.iter_mut().find(|i| i.instance_id == w.id) {
+        let Some(inst) = tab.assembly_instances.iter_mut().find(|i| i.instance_id == w.id) else { continue };
+        let Some(group) = inst.sub.as_ref().map(|m| m.group) else {
             inst.translation_mm = w.translation_mm;
             inst.rotation_deg = w.rotation_deg;
+            continue;
+        };
+        let pose = Iso::new(w.translation_mm, w.rotation_deg);
+        for &k in &rigid[&group] {
+            let i = &mut tab.assembly_instances[k];
+            if let Some(h) = i.sub.as_ref().map(subassembly::home) {
+                subassembly::place(i, &pose.mul(&h));
+            }
         }
     }
     for mate in &mut tab.assembly_mates {
@@ -514,6 +545,8 @@ impl ServerEngine {
         for inst in instances {
             last_id = tab.upsert_instance(inst, &mut self.ids);
         }
+        // Moving one part of a subassembly moves all of it.
+        subassembly::hold_together(&mut tab.assembly_instances, &requested);
         let dragged: Vec<u64> = if single { vec![last_id] } else { fixed_instance_id.into_iter().collect() };
         solve_tab_mates_dragged(tab, &dragged);
         let what = if n_requested > 1 { format!("{n_requested} instances") } else { first_name };
@@ -637,6 +670,10 @@ impl ServerEngine {
         let Some(idx) = self.assembly_tab_idx(active_tab_id) else {
             return (ServerResponse::Error { message: "Active tab is not an Assembly tab".into() }, false);
         };
+        if self.tabs[idx].assembly_instances.iter().any(|i| i.instance_id == instance_id && i.sub.is_some()) {
+            let items = crate::DeleteItemsSet { instance_ids: vec![instance_id], mate_ids: vec![], feature_ids: vec![], folder_ids: vec![], connector_ids: vec![] };
+            return self.handle_delete_items(active_tab_id, items, connected_clients);
+        }
         self.epoch += 1;
         self.drag_undo_bases.remove(&active_tab_id);
         let tab = &mut self.tabs[idx];
@@ -664,6 +701,14 @@ impl ServerEngine {
             let mine = mate.id;
             if let Some((_, why)) = validate_assembly_mates(&all, &ids).into_iter().find(|(id, _)| *id == mine) {
                 return (ServerResponse::Error { message: format!("Mate \"{}\": {why}", mate.name) }, false);
+            }
+        }
+        if !mate.is_movement_relation() {
+            let group = |id: u64| self.tabs[idx].assembly_instances.iter().find(|i| i.instance_id == id).and_then(|i| i.sub.as_ref()).map(|m| m.group);
+            if let (Some(a), Some(b)) = (group(mate.instance_a), group(mate.instance_b))
+                && a == b
+            {
+                return (ServerResponse::Error { message: format!("Mate \"{}\": both parts belong to one subassembly, which moves as one; mate them in its own tab", mate.name) }, false);
             }
         }
         if mate.id == 0 {
@@ -971,6 +1016,7 @@ impl ServerEngine {
                     translation_mm: pl.translation_mm,
                     rotation_deg: pl.rotation_deg,
                     grounded: false,
+                    sub: None,
                     ..source.clone()
                 };
                 let new_id = tab.upsert_instance(inst, &mut self.ids);
@@ -1042,28 +1088,37 @@ pub(crate) fn remove_orphan_relations(mates: &mut Vec<AssemblyMateSpec>) {
 
 /// Rigid transform (rotation + translation), `p -> r * p + t`.
 #[derive(Clone, Copy, Debug)]
-struct Iso {
-    r: glam::DMat3,
-    t: glam::DVec3,
+pub(crate) struct Iso {
+    pub(crate) r: glam::DMat3,
+    pub(crate) t: glam::DVec3,
 }
 
 impl Iso {
-    fn of_instance(i: &AssemblyInstance) -> Self {
-        let [rx, ry, rz] = i.rotation_deg.map(f64::to_radians);
-        Self { r: glam::DMat3::from_euler(glam::EulerRot::XYZ, rx, ry, rz), t: glam::DVec3::from_array(i.translation_mm) }
+    pub(crate) fn new(translation_mm: [f64; 3], rotation_deg: [f64; 3]) -> Self {
+        let [rx, ry, rz] = rotation_deg.map(f64::to_radians);
+        Self { r: glam::DMat3::from_euler(glam::EulerRot::XYZ, rx, ry, rz), t: glam::DVec3::from_array(translation_mm) }
+    }
+    pub(crate) fn of_instance(i: &AssemblyInstance) -> Self {
+        Self::new(i.translation_mm, i.rotation_deg)
+    }
+    pub(crate) fn at(&self, p: [f64; 3]) -> [f64; 3] {
+        (self.r * glam::DVec3::from_array(p) + self.t).to_array()
+    }
+    pub(crate) fn turn(&self, v: [f64; 3]) -> [f64; 3] {
+        (self.r * glam::DVec3::from_array(v)).to_array()
     }
     fn of_frame(f: &inventia_math::MateFrame) -> Self {
         let (x, y, z) = f.orthonormal_basis();
         Self { r: glam::DMat3::from_cols(x, y, z), t: glam::DVec3::from_array(f.origin_local_mm) }
     }
-    fn inverse(&self) -> Self {
+    pub(crate) fn inverse(&self) -> Self {
         let rt = self.r.transpose();
         Self { r: rt, t: -(rt * self.t) }
     }
-    fn mul(&self, o: &Iso) -> Iso {
+    pub(crate) fn mul(&self, o: &Iso) -> Iso {
         Iso { r: self.r * o.r, t: self.r * o.t + self.t }
     }
-    fn euler_deg_near(&self, prev: [f64; 3]) -> [f64; 3] {
+    pub(crate) fn euler_deg_near(&self, prev: [f64; 3]) -> [f64; 3] {
         inventia_math::assembly_solver::quat_to_euler_deg_near(glam::DQuat::from_mat3(&self.r), prev)
     }
 }

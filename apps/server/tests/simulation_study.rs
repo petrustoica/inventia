@@ -186,6 +186,7 @@ fn assembly_study_uses_instances_and_switching_the_model_clears_its_references()
         config_overrides: vec![],
         grounded: id == 1001,
         source_version_tag: None,
+        sub: None,
     };
     let mut at = ASSY_TAB;
     call(&mut engine, &mut at, ClientRequest::SelectTab { tab_id: ASSY_TAB });

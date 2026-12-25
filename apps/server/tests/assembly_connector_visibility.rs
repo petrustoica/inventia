@@ -42,6 +42,7 @@ fn instance(source_part_id: u32) -> AssemblyInstance {
         config_overrides: vec![],
         grounded: true,
         source_version_tag: None,
+        sub: None,
     }
 }
 

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::polygon_tri::signed_polygon_area;
-use crate::sketch_types::SketchCurve;
+use crate::sketch_types::{SPLINE_CHORDS, SketchCurve, bezier_at, bezier_closest, bezier_part};
 use glam::DVec2;
 use serde::{Deserialize, Serialize};
 
@@ -10,6 +10,8 @@ pub enum ExactWireSeg2D {
     Line { p0: DVec2, p1: DVec2 },
     Arc { p_start: DVec2, p_mid: DVec2, p_end: DVec2 },
     FullCircle { center: DVec2, radius: f64, cw: bool },
+    /// Cubic Bezier curve.
+    Spline { control: [DVec2; 4] },
 }
 
 pub fn fit_exact_wire_loop(
@@ -22,6 +24,7 @@ pub fn fit_exact_wire_loop(
     if poly_ccw.len() < 3 { return Vec::new(); }
 
     let mut circle_defs: Vec<(DVec2, f64)> = Vec::new();
+    let mut splines: Vec<[DVec2; 4]> = Vec::new();
     for curve in curves {
         if construction_curves.contains(&curve.id()) { continue; }
         match *curve {
@@ -39,6 +42,7 @@ pub fn fit_exact_wire_loop(
                 }
             }
             SketchCurve::Line { .. } => {}
+            SketchCurve::Spline { .. } => splines.extend(curve.bezier(points)),
         }
     }
 
@@ -75,6 +79,20 @@ pub fn fit_exact_wire_loop(
         }
     }
 
+    // Edges on a spline span carry its number after those of the circles. The chord's middle tells
+    // a span from a straight line between the same two points.
+    let reach: Vec<f64> = splines.iter().map(|b| (0..SPLINE_CHORDS).map(|i| (bezier_at(b, (i + 1) as f64 / SPLINE_CHORDS as f64) - bezier_at(b, i as f64 / SPLINE_CHORDS as f64)).length()).fold(0.0, f64::max)).collect();
+    for i in 0..n {
+        let (a, b) = (pts[i], pts[(i + 1) % n]);
+        for (si, s) in splines.iter().enumerate().filter(|_| edge_circle[i].is_none()) {
+            let near = |p: DVec2| bezier_closest(s, p).1 <= 2.5e-2_f64.max(2e-3 * reach[si]);
+            if (b - a).length() <= 1.01 * reach[si] + 1e-6 && near(a) && near(b) && near(0.5 * (a + b)) {
+                edge_circle[i] = Some(circle_defs.len() + si);
+                break;
+            }
+        }
+    }
+
     // Rotate so index 0 is at a boundary between different circle tags (avoiding run wrap-around)
     if let Some(k) = (0..n).find(|&k| edge_circle[k] != edge_circle[(k + n - 1) % n]) {
         pts.rotate_left(k);
@@ -90,7 +108,13 @@ pub fn fit_exact_wire_loop(
             j += 1;
         }
         let count = j - i;
-        if let Some(ci) = cur_circ && count >= 2 {
+        if let Some(si) = cur_circ.and_then(|c| c.checked_sub(circle_defs.len())) {
+            let (a, b) = (pts[i], pts[j % n]);
+            let part = |t: DVec2| bezier_closest(&splines[si], t).0;
+            let mut control = bezier_part(&splines[si], part(a), part(b));
+            (control[0], control[3]) = (a, b);
+            out.push(ExactWireSeg2D::Spline { control });
+        } else if let Some(ci) = cur_circ && count >= 2 {
             let (c, r) = circle_defs[ci];
             emit_arc_runs(&pts, i, j, c, r, &mut out);
         } else {

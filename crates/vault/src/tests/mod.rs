@@ -51,6 +51,7 @@ pub(crate) fn instance(id: u64, name: &str, x: f64) -> AssemblyInstance {
         config_overrides: vec![],
         grounded: false,
         source_version_tag: None,
+        sub: None,
     }
 }
 

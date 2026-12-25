@@ -232,9 +232,9 @@ pub fn apply_rigid(shape: &OcctShape, r: &M3, t: DVec3) -> Result<OcctShape, Ker
 // ----------------------------------------------------------------------------- profiles
 fn seg(j: &Value) -> Result<OcctWireSegC, KernelError> {
     match j["t"].as_str() {
-        Some("l") => Ok(OcctWireSegC { kind: 0, p0: vec2(&j["a"])?, pmid: [0.0, 0.0], p1: vec2(&j["b"])? }),
-        Some("a") => Ok(OcctWireSegC { kind: 1, p0: vec2(&j["a"])?, pmid: vec2(&j["m"])?, p1: vec2(&j["b"])? }),
-        Some("c") => Ok(OcctWireSegC { kind: 2, p0: vec2(&j["c"])?, pmid: [num(j, "r"), 0.0], p1: [0.0, 0.0] }),
+        Some("l") => Ok(OcctWireSegC { kind: 0, p0: vec2(&j["a"])?, pmid: [0.0, 0.0], p1: vec2(&j["b"])?, c2: [0.0; 2] }),
+        Some("a") => Ok(OcctWireSegC { kind: 1, p0: vec2(&j["a"])?, pmid: vec2(&j["m"])?, p1: vec2(&j["b"])?, c2: [0.0; 2] }),
+        Some("c") => Ok(OcctWireSegC { kind: 2, p0: vec2(&j["c"])?, pmid: [num(j, "r"), 0.0], p1: [0.0, 0.0], c2: [0.0; 2] }),
         _ => Err(bad("segment type")),
     }
 }

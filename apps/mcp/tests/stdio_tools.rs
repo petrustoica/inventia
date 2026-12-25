@@ -1050,3 +1050,47 @@ fn whole_parts_are_shelled_repeated_and_deleted() {
     drop(mcp);
     node.shutdown();
 }
+
+/// A whole assembly goes into another one, and rows of the tree go into folders.
+#[test]
+fn assemblies_are_inserted_whole_and_rows_get_folders() {
+    let (node, mut mcp, _dir) = session("subassembly");
+    let sk = ok(&mut mcp, "add_sketch", json!({ "plane": "Top", "shapes": [{ "rect": { "x": 0, "y": 0, "width": 10, "height": 10 } }] }));
+    let ex = ok(&mut mcp, "upsert_feature", json!({ "feature": { "Extrude": { "sketch_id": sk["feature_id"], "depth_mm": 10 } } }));
+    let f = ok(&mut mcp, "set_folder", json!({ "name": "Base", "features": [sk["feature_id"], ex["feature_id"]] }));
+    assert_eq!(f["folder"]["holds"], "feature", "{f}");
+    // A row is in one folder only.
+    ok(&mut mcp, "set_folder", json!({ "name": "Solid", "features": [ex["feature_id"]] }));
+    let s = short(&mut mcp, "get_snapshot", json!({}));
+    assert_eq!(s["folders"][0]["ids"], json!([sk["feature_id"]]), "{s}");
+    let part_tab = s["active_tab_id"].clone();
+    ok(&mut mcp, "delete_items", json!({ "folder_ids": [f["folder"]["folder_id"]] }));
+    let make = |mcp: &mut Mcp, name: &str| ok(mcp, "create_tab", json!({ "name": name, "kind": "Assembly" }))["tab_id"].clone();
+    let leg = make(&mut mcp, "Leg");
+    for x in [0, 20] {
+        ok(&mut mcp, "insert_part", json!({ "tab_id": part_tab, "part_id": 1, "position_mm": [x, 0, 0] }));
+    }
+    make(&mut mcp, "Table");
+    let r = short(&mut mcp, "insert_part", json!({ "tab_id": leg, "position_mm": [0, 0, 50] }));
+    assert_eq!(r["instances"].as_array().map(Vec::len), Some(2), "{r}");
+    let one = r["instances"][0]["instance_id"].clone();
+    ok(&mut mcp, "insert_part", json!({ "instance_id": one, "position_mm": [0, 0, 70] }));
+    let s = short(&mut mcp, "get_snapshot", json!({}));
+    assert!(s["instances"].as_array().unwrap().iter().all(|i| i["position_mm"][2] == 70.0), "{s}");
+    drop(mcp);
+    node.shutdown();
+}
+
+/// A wing section: a smooth curve that ends in a sharp corner, extruded and cut.
+#[test]
+fn splines_make_smooth_solids() {
+    let (node, mut mcp, _dir) = session("spline");
+    let wing = json!([[100, 0], [60, 8], [20, 9], [0, 0], [20, -5], [60, -3], [100, 0]]);
+    let sk = ok(&mut mcp, "add_sketch", json!({ "plane": "Front", "shapes": [{ "spline": { "points": wing } }] }));
+    let r = ok(&mut mcp, "upsert_feature", json!({ "feature": { "Extrude": { "sketch_id": sk["feature_id"], "depth_mm": 50 } } }));
+    assert_eq!(r["changes"]["ok"], true, "{r}");
+    let g = ok(&mut mcp, "get_geometry", json!({}));
+    assert_eq!(g["parts"][0]["face_count"], 8, "six smooth sides and two ends: {g}");
+    drop(mcp);
+    node.shutdown();
+}

@@ -25,7 +25,7 @@ pub use polygon2d::{
 };
 pub use profiler::{RebuildMetrics, StageMetric};
 pub use sketch_solver::{
-    DimensionKind, EntityConstraintStatus, SketchConstraint, SketchCurve, are_pts_coincident,
+    DimensionKind, EntityConstraintStatus, SketchConstraint, SketchCurve, bezier_at, bezier_closest, bezier_part, spline_tangency, spline_through, are_pts_coincident,
     classify_sketch_status, compute_residuals, compute_single_constraint_residual, is_curve_fixed, is_point_fixed,
     measure_angle_between_lines_at, measure_dimension, solve_sketch_constraints, solve_sketch_with_drag,
     would_constraint_overconstrain,

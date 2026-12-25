@@ -60,7 +60,7 @@ pub use scene::{
     default_main_branch, default_user_email, AssemblyInstance,
     BRepSceneMesh, BranchInfo, CatalogPartEntry, ConnectedPeerInfo, DocumentSnapshot, EdgePolyline,
     FaceDescriptor, FaceSurfaceKind, HistoryEntry,
-    MateReferenceDef, PartBody, PartMassProps, PartIdEntry, SavedStudioTab, StudioTabId,
+    MateReferenceDef, SubMember, PartBody, PartMassProps, PartIdEntry, SavedStudioTab, StudioTabId,
     StudioTabSummary, TreeFolder,
 };
 pub use material::PartMaterial;
@@ -226,6 +226,7 @@ mod tests {
                 config_overrides: vec![],
                 grounded: false,
                 source_version_tag: None,
+                sub: None,
             }],
             fixed_instance_id: Some(1000),
         };

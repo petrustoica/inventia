@@ -501,6 +501,20 @@ inline double seg_distance_uv(const OcctWireSegC& s, double pu, double pv) {
             return dist;
         }
     }
+    if (s.kind == 3) {
+        double best = 1e300, x0 = s.p0[0], y0 = s.p0[1];
+        for (int i = 1; i <= 128; ++i) {
+            double t = i / 128.0, w = 1.0 - t;
+            double x1 = w * w * w * s.p0[0] + 3 * w * w * t * s.pmid[0] + 3 * w * t * t * s.c2[0] + t * t * t * s.p1[0];
+            double y1 = w * w * w * s.p0[1] + 3 * w * w * t * s.pmid[1] + 3 * w * t * t * s.c2[1] + t * t * t * s.p1[1];
+            double ex = x1 - x0, ey = y1 - y0, l = ex * ex + ey * ey;
+            double k = l > 1e-24 ? std::clamp(((pu - x0) * ex + (pv - y0) * ey) / l, 0.0, 1.0) : 0.0;
+            best = std::min(best, std::hypot(pu - (x0 + k * ex), pv - (y0 + k * ey)));
+            x0 = x1;
+            y0 = y1;
+        }
+        return best;
+    }
     // Line (or degenerate arc): point-segment distance.
     double ax = s.p0[0], ay = s.p0[1], bx = s.p1[0], by = s.p1[1];
     double dx = bx - ax, dy = by - ay;

@@ -4,10 +4,12 @@ use glam::DVec2;
 use serde::{Deserialize, Serialize};
 
 pub use crate::sketch_residuals::{
+    spline_tangency,
     are_pts_coincident, are_pts_coincident_with_distance, compute_residuals,
     compute_single_constraint_residual, point_on_curve_residual, symmetric_residual, tangent_residual,
 };
 pub use crate::sketch_types::{
+    SPLINE_CHORDS, bezier_at, bezier_closest, bezier_part, spline_through,
     DimensionKind, SketchConstraint, SketchCurve, is_curve_fixed, is_point_fixed, measure_angle_between_lines_at,
     measure_dimension,
 };
@@ -836,7 +838,17 @@ fn eval_residual_vec(
                                 r_vec.push(w_geo * res);
                             }
                         }
-                        _ => {}
+                        Some(c @ SketchCurve::Spline { .. }) => {
+                            if let Some(b) = c.bezier(points) {
+                                // Signed, so that it changes smoothly through zero.
+                                let (t, d) = bezier_closest(&b, points[pt_idx]);
+                                let along = bezier_at(&b, (t + 1e-4).min(1.0)) - bezier_at(&b, (t - 1e-4).max(0.0));
+                                let res = d * along.perp_dot(points[pt_idx] - bezier_at(&b, t)).signum();
+                                max_geo_res = max_geo_res.max(res.abs());
+                                r_vec.push(w_geo * res);
+                            }
+                        }
+                        None => {}
                     }
                 }
             }
@@ -887,6 +899,12 @@ fn eval_residual_vec(
                 let ca = curves.iter().find(|c| c.id() == *curve_a);
                 let cb = curves.iter().find(|c| c.id() == *curve_b);
                 if let (Some(ca), Some(cb)) = (ca, cb) {
+                    if let Some(res) = spline_tangency(points, ca, cb, constraints) {
+                        max_geo_res = max_geo_res.max(res.abs());
+                        r_vec.push(w_geo * res);
+                        tan_idx += 1;
+                        continue;
+                    }
                     let (line, circ) = match (ca, cb) {
                         (SketchCurve::Line { .. }, _) => (ca, cb),
                         (_, SketchCurve::Line { .. }) => (cb, ca),
@@ -1343,6 +1361,13 @@ pub fn classify_sketch_status(
                                 pt_status[end_idx] = EntityConstraintStatus::UnderConstrained;
                             }
                         }
+                        SketchCurve::Spline { .. } => {
+                            for i in curves[ia].points_used().filter(|i| *i < points.len()) {
+                                if pt_status[i] == EntityConstraintStatus::OverConstrained {
+                                    pt_status[i] = EntityConstraintStatus::UnderConstrained;
+                                }
+                            }
+                        }
                         SketchCurve::Circle { center_idx, .. } => {
                             if center_idx < pt_status.len() && pt_status[center_idx] == EntityConstraintStatus::OverConstrained {
                                 pt_status[center_idx] = EntityConstraintStatus::UnderConstrained;
@@ -1372,6 +1397,13 @@ pub fn classify_sketch_status(
                             }
                             if end_idx < pt_status.len() && pt_status[end_idx] == EntityConstraintStatus::OverConstrained {
                                 pt_status[end_idx] = EntityConstraintStatus::UnderConstrained;
+                            }
+                        }
+                        SketchCurve::Spline { .. } => {
+                            for i in curves[ib].points_used().filter(|i| *i < points.len()) {
+                                if pt_status[i] == EntityConstraintStatus::OverConstrained {
+                                    pt_status[i] = EntityConstraintStatus::UnderConstrained;
+                                }
                             }
                         }
                         SketchCurve::Circle { center_idx, .. } => {
@@ -1414,14 +1446,9 @@ pub fn classify_sketch_status(
                 x_locked[cnt] = true;
                 y_locked[cnt] = true;
             }
-            if let SketchCurve::Line { start_idx, end_idx, .. } = *c {
-                if start_idx < points.len() { x_locked[start_idx] = true; y_locked[start_idx] = true; }
-                if end_idx < points.len() { x_locked[end_idx] = true; y_locked[end_idx] = true; }
-            }
-            if let SketchCurve::Arc { start_idx, end_idx, center_idx, .. } = *c {
-                if start_idx < points.len() { x_locked[start_idx] = true; y_locked[start_idx] = true; }
-                if end_idx < points.len() { x_locked[end_idx] = true; y_locked[end_idx] = true; }
-                if center_idx < points.len() { x_locked[center_idx] = true; y_locked[center_idx] = true; }
+            for i in c.points_used().filter(|i| *i < points.len()) {
+                x_locked[i] = true;
+                y_locked[i] = true;
             }
         }
     }
@@ -1659,6 +1686,7 @@ pub fn classify_sketch_status(
                     && pt_status[start_idx] == EntityConstraintStatus::FullyConstrained
                     && pt_status[end_idx] == EntityConstraintStatus::FullyConstrained
             }
+            SketchCurve::Spline { .. } => curve.points_used().all(|i| i < points.len() && pt_status[i] == EntityConstraintStatus::FullyConstrained),
             SketchCurve::Circle { center_idx, .. } => {
                 center_idx < points.len()
                     && pt_status[center_idx] == EntityConstraintStatus::FullyConstrained

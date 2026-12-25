@@ -464,6 +464,8 @@ fn is_document_mutation(req: &ClientRequest) -> bool {
             | ClientRequest::UpsertFeature { .. }
             | ClientRequest::DeleteFeature { .. }
             | ClientRequest::DeleteItems { .. }
+            | ClientRequest::InsertSubassembly { .. }
+            | ClientRequest::DetachSubassembly { .. }
             | ClientRequest::RenameVariable { .. }
             | ClientRequest::ReplicateInstance { .. }
             | ClientRequest::ClearDocument

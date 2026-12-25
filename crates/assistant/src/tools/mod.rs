@@ -23,7 +23,7 @@ use inventia_protocol::cloud::{
 };
 use inventia_protocol::mate_anchor::{circular_edge_anchor, circular_edge_frame_and_signature, face_frame_and_signature, infer_mate_anchor};
 use inventia_protocol::{
-    AssemblyInstance, ClientRequest, MaterialRequest, DEFAULT_SERVER_ADDR, DocumentSnapshot, DrawingExportFormat, ExtrudeMode, FeatureNode, PartBody, PartMaterial, ServerResponse, SheetMetalData, SheetMetalOp,
+    AssemblyInstance, ClientRequest, MaterialRequest, TreeFolder, DEFAULT_SERVER_ADDR, DocumentSnapshot, DrawingExportFormat, ExtrudeMode, FeatureNode, PartBody, PartMaterial, ServerResponse, SheetMetalData, SheetMetalOp,
     SketchPlaneRef, StudioTabKind, SurfaceOp,
 };
 use serde_json::{Map, Value, json};
@@ -76,9 +76,9 @@ pub fn check_loopback(addr: &str) -> Result<(), String> {
 }
 
 /// Names of the tools, in `tools/list` order.
-pub const TOOL_NAMES: [&str; 26] = [
+pub const TOOL_NAMES: [&str; 27] = [
     "list_documents", "create_document", "open_document", "create_tab", "get_snapshot", "get_geometry", "measure", "check_overlaps", "view", "wait", "batch", "add_sketch",
-    "upsert_feature", "delete_items", "undo", "redo", "set_variables", "set_part", "insert_part", "add_mate", "script_api", "add_script", "make_drawing", "simulate", "versions", "export",
+    "upsert_feature", "delete_items", "undo", "redo", "set_variables", "set_part", "insert_part", "set_folder", "add_mate", "script_api", "add_script", "make_drawing", "simulate", "versions", "export",
 ];
 /// Tools that answer in full with `detail: true`.
 const WITH_DETAIL: [&str; 13] = [
@@ -282,8 +282,8 @@ pub fn tool_definitions(cfg: &ToolsConfig) -> Value {
         tool(
             "delete_items",
             "Delete",
-            format!("Delete features (with everything built on them), variables nothing uses, assembly instances or mates of the active tab, in one undo step.{edits}"),
-            json!({ "feature_ids": ids("Feature ids."), "instance_ids": ids("Assembly instance ids."), "mate_ids": ids("Mate ids."), "variables": { "type": "array", "items": { "type": "string" }, "description": "Variable names." } }),
+            format!("Delete features (with everything built on them), variables nothing uses, assembly instances (one of a subassembly takes all of it along), mates or folders of the active tab, in one undo step.{edits}"),
+            json!({ "feature_ids": ids("Feature ids."), "instance_ids": ids("Assembly instance ids."), "mate_ids": ids("Mate ids."), "folder_ids": ids("Folders; the contents stay, except those of a subassembly."), "variables": { "type": "array", "items": { "type": "string" }, "description": "Variable names." } }),
             &[],
             false,
         ),
@@ -312,7 +312,7 @@ pub fn tool_definitions(cfg: &ToolsConfig) -> Value {
         tool(
             "insert_part",
             "Insert part",
-            format!("Put a part of a Part Studio into the active Assembly, or move an existing instance (instance_id). Ground the first one, then position the others with add_mate.{edits}"),
+            format!("Put a part of a Part Studio into the active Assembly, or move an existing instance (instance_id). The tab_id of another Assembly without a part_id inserts all of it as one body that follows its changes. Ground the first one, then position the others with add_mate.{edits}"),
             json!({
                 "tab_id": { "type": "integer", "description": "Part Studio tab the part comes from." },
                 "part_id": { "type": "integer" },
@@ -321,6 +321,14 @@ pub fn tool_definitions(cfg: &ToolsConfig) -> Value {
                 "rotation_deg": vec3("Rotation about x, y, z (default none)."),
                 "grounded": { "type": "boolean", "description": "Fixed in place." }
             }),
+            &[],
+            false,
+        ),
+        tool(
+            "set_folder",
+            "Folder",
+            format!("Group rows of the active tab's tree in a folder, so that people find their way: give a name and features, parts or instances. With folder_id: another name or other contents. delete_items with folder_ids removes a folder and keeps its contents.{edits}"),
+            json!({ "folder_id": { "type": "integer", "description": "Folder to change." }, "name": text("Name."), "features": ids("Feature ids."), "parts": ids("Part ids."), "instances": ids("Instance ids.") }),
             &[],
             false,
         ),
@@ -632,6 +640,7 @@ impl Tools {
             "set_variables" => self.set_variables(args),
             "set_part" => self.set_part(args),
             "insert_part" => self.insert_part(args),
+            "set_folder" => self.set_folder(args),
             "add_mate" => self.add_mate(args),
             "script_api" => Ok(json!({ "reference": inventia_script::runtime::SCRIPT_API_MD })),
             "add_script" => self.add_script(args),
@@ -1054,21 +1063,23 @@ impl Tools {
 
     fn delete_items(&mut self, args: &Value) -> ToolResult {
         let (feature_ids, instance_ids, mate_ids) = (id_list(args, "feature_ids")?, id_list(args, "instance_ids")?, id_list(args, "mate_ids")?);
+        let folder_ids = id_list(args, "folder_ids")?;
         let gone: Vec<String> = match args.get("variables").filter(|v| !v.is_null()) {
             None => vec![],
             Some(v) => serde_json::from_value(v.clone()).map_err(|_| "variables must be a list of names")?,
         };
         let gone: Vec<&str> = gone.iter().map(|n| n.trim_start_matches('#')).collect();
-        let items = !(feature_ids.is_empty() && instance_ids.is_empty() && mate_ids.is_empty());
+        let items = [&feature_ids, &instance_ids, &mate_ids, &folder_ids].iter().any(|l| !l.is_empty());
         if !items && gone.is_empty() {
-            return Err("give feature_ids, variables, instance_ids or mate_ids".into());
+            return Err("give feature_ids, variables, instance_ids, mate_ids or folder_ids".into());
         }
         self.may_edit()?;
         let snap = self.current()?;
         let missing = |ids: &[u64], known: Vec<u64>| ids.iter().find(|id| !known.contains(id)).copied();
         let unknown = missing(&feature_ids, snap.features.iter().map(FeatureNode::id).collect())
             .or(missing(&instance_ids, snap.assembly_instances.iter().map(|i| i.instance_id).collect()))
-            .or(missing(&mate_ids, snap.assembly_mates.iter().map(|m| m.id).collect()));
+            .or(missing(&mate_ids, snap.assembly_mates.iter().map(|m| m.id).collect()))
+            .or(missing(&folder_ids, snap.folders.iter().map(|f| f.id).collect()));
         if let Some(id) = unknown {
             return Err(format!("nothing with id {id} in this tab; nothing was deleted"));
         }
@@ -1078,7 +1089,7 @@ impl Tools {
         }
         let mut after = snap.clone();
         if items {
-            after = self.snapshot_of(&ClientRequest::DeleteItems { instance_ids, mate_ids, feature_ids, folder_ids: vec![], connector_ids: vec![] })?;
+            after = self.snapshot_of(&ClientRequest::DeleteItems { instance_ids, mate_ids, feature_ids, folder_ids, connector_ids: vec![] })?;
         }
         if !gone.is_empty() {
             // Looked at after the features are gone: what used the variable may be among them.
@@ -1208,6 +1219,9 @@ impl Tools {
             Some(id) => before.assembly_instances.iter().find(|i| i.instance_id == id).cloned().ok_or_else(|| format!("there is no instance {id}"))?,
             None => {
                 let tab = args.get("tab_id").and_then(Value::as_u64).ok_or("tab_id and part_id are required")?;
+                if before.tabs.iter().any(|t| t.id == tab && t.kind.is_assembly()) {
+                    return self.insert_subassembly(tab, args, &before);
+                }
                 let part = args.get("part_id").and_then(Value::as_u64).ok_or("tab_id and part_id are required")?;
                 let found = before.part_catalog.iter().find(|c| c.instance_id.is_none() && c.tab_id == tab && c.part.part_id as u64 == part);
                 let found = found.ok_or_else(|| {
@@ -1227,6 +1241,7 @@ impl Tools {
                     config_overrides: vec![],
                     grounded: false,
                     source_version_tag: None,
+                    sub: None,
                 }
             }
         };
@@ -1243,6 +1258,67 @@ impl Tools {
         let after = self.snapshot_of(&ClientRequest::UpsertAssemblyInstance { instance })?;
         let made = after.assembly_instances.iter().find(|i| if asked != 0 { i.instance_id == asked } else { !before.assembly_instances.iter().any(|b| b.instance_id == i.instance_id) });
         Ok(json!({ "instance": made.map(|i| if self.detail { to_json(i) } else { instance_brief(i) }), "changes": self.changed(&before, &after) }))
+    }
+
+    fn insert_subassembly(&mut self, tab_id: u64, args: &Value, before: &DocumentSnapshot) -> ToolResult {
+        let translation_mm = vec3_arg(args, "position_mm")?.unwrap_or_default();
+        let rotation_deg = vec3_arg(args, "rotation_deg")?.unwrap_or_default();
+        let after = self.snapshot_of(&ClientRequest::InsertSubassembly { tab_id, translation_mm, rotation_deg })?;
+        let folder = after.folders.iter().find(|f| !before.folders.iter().any(|b| b.id == f.id));
+        let made: Vec<Value> = after.assembly_instances.iter().filter(|i| i.sub.as_ref().is_some_and(|m| Some(m.group) == folder.map(|f| f.id))).map(instance_brief).collect();
+        Ok(json!({ "folder_id": folder.map(|f| f.id), "name": folder.map(|f| &f.name), "instances": made }))
+    }
+
+    /// Groups rows of the tree; or changes, or empties, a folder that is there.
+    fn set_folder(&mut self, args: &Value) -> ToolResult {
+        self.may_edit()?;
+        let before = self.current()?;
+        let id = args.get("folder_id").and_then(Value::as_u64).unwrap_or(0);
+        let mut folder = match before.folders.iter().find(|f| f.id == id) {
+            Some(f) if f.kind == "replicate" || f.kind.starts_with("subassembly:") => return Err(format!("\"{}\" belongs to its parts and cannot be changed", f.name)),
+            Some(f) => f.clone(),
+            None if id != 0 => return Err(format!("there is no folder {id}")),
+            None => TreeFolder { id: 0, name: String::new(), kind: String::new(), item_ids: Vec::new(), collapsed: false },
+        };
+        for (key, kind) in [("features", "feature"), ("parts", "part"), ("instances", "instance")] {
+            if args.get(key).is_none_or(Value::is_null) {
+                continue;
+            }
+            let ids = id_list(args, key)?;
+            let known = |id: &u64| match kind {
+                "feature" => before.features.iter().any(|f| f.id() == *id),
+                "part" => before.parts.iter().any(|p| u64::from(p.part_id) == *id),
+                _ => before.assembly_instances.iter().any(|i| i.instance_id == *id),
+            };
+            if let Some(bad) = ids.iter().find(|id| !known(id)) {
+                return Err(format!("there is no {kind} {bad} in this tab"));
+            }
+            if !folder.kind.is_empty() && folder.kind != kind {
+                return Err(format!("a folder holds one kind of rows, this one {}s", folder.kind));
+            }
+            folder.kind = kind.into();
+            folder.item_ids = ids;
+        }
+        if let Some(n) = str_arg(args, "name")? {
+            folder.name = n.to_string();
+        }
+        if folder.kind.is_empty() || folder.name.trim().is_empty() {
+            return Err("a new folder needs a name and features, parts or instances".into());
+        }
+        // A row is in one folder only.
+        let mut requests: Vec<ClientRequest> = Vec::new();
+        for f in before.folders.iter().filter(|f| f.id != folder.id && f.kind == folder.kind && f.item_ids.iter().any(|i| folder.item_ids.contains(i))) {
+            let item_ids = f.item_ids.iter().copied().filter(|i| !folder.item_ids.contains(i)).collect();
+            requests.push(ClientRequest::UpsertFolder { folder: TreeFolder { item_ids, ..f.clone() } });
+        }
+        requests.push(ClientRequest::UpsertFolder { folder: folder.clone() });
+        let mut after = before.clone();
+        for r in &requests {
+            after = self.snapshot_of(r)?;
+        }
+        let after = self.join_steps(before.undo_depth, after)?;
+        let made = after.folders.iter().find(|f| if folder.id != 0 { f.id == folder.id } else { !before.folders.iter().any(|b| b.id == f.id) });
+        Ok(json!({ "folder": made.map(folder_brief) }))
     }
 
     fn add_mate(&mut self, args: &Value) -> ToolResult {
@@ -1778,6 +1854,10 @@ fn part_brief(p: &PartBody) -> Value {
     o
 }
 
+fn folder_brief(f: &TreeFolder) -> Value {
+    json!({ "folder_id": f.id, "name": f.name, "holds": f.kind, "ids": f.item_ids })
+}
+
 fn instance_brief(i: &AssemblyInstance) -> Value {
     let mut o = json!({
         "instance_id": i.instance_id, "name": i.name, "tab_id": i.source_tab_id, "part_id": i.source_part_id,
@@ -1788,6 +1868,9 @@ fn instance_brief(i: &AssemblyInstance) -> Value {
     }
     if i.rotation_deg.iter().any(|v| v.abs() >= MOVED) {
         o["rotation_deg"] = json!(geometry::tidy_rotation(i.rotation_deg));
+    }
+    if let Some(m) = &i.sub {
+        o["subassembly"] = json!(m.group);
     }
     for (key, on) in [("grounded", i.grounded), ("hidden", !i.visible)] {
         if on {
@@ -1932,6 +2015,9 @@ fn tab_summary(s: &DocumentSnapshot, detail: bool, rows: &Rows) -> Value {
     if s.read_only {
         o["read_only"] = json!(true);
     }
+    if !s.folders.is_empty() {
+        rows.put(&mut o, "folders", s.folders.iter().map(folder_brief));
+    }
     if s.is_assembly {
         o["is_assembly"] = json!(true);
         rows.put(&mut o, "instances", s.assembly_instances.iter().map(instance_brief));
@@ -1973,6 +2059,7 @@ fn snapshot_summary(s: &DocumentSnapshot) -> Value {
         "features": s.features.iter().map(feature_summary).collect::<Vec<_>>(),
         "parts": s.parts.iter().map(part_summary).collect::<Vec<_>>(),
         "variables": to_json(&s.variables),
+        "folders": s.folders.iter().map(folder_brief).collect::<Vec<_>>(),
         "last_error": s.last_error,
         "rollback_before": s.rollback_before,
         "can_undo": s.can_undo,

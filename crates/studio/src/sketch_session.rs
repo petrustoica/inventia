@@ -36,6 +36,8 @@ pub enum SketchTool {
     CenterPointArc,
     /// Click the end of a line / arc, then where the arc ends; continues from there.
     TangentArc,
+    /// Click point after point; a smooth curve goes through all of them.
+    Spline,
     Trim,
     Polygon,
     LinearPattern,
@@ -214,6 +216,8 @@ pub struct ActiveSketchSession {
     pub pending_point: Option<usize>,
 
     pub chain_last_idx: Option<usize>,
+    /// Points of the spline being drawn (its last one is `chain_last_idx`).
+    pub spline_pts: Vec<usize>,
     pub rect_start_uv: Option<DVec2>,
     pub circle_center_idx: Option<usize>,
     pub arc_state: Option<(usize, usize)>,
@@ -294,6 +298,7 @@ impl ActiveSketchSession {
             pending_point: None,
 
             chain_last_idx: None,
+            spline_pts: Vec::new(),
             rect_start_uv: None,
             circle_center_idx: None,
             arc_state: None,
@@ -749,6 +754,7 @@ impl ActiveSketchSession {
                             SketchCurve::Line { start_idx, end_idx, .. } => Some(RefGeom::Line(pj(start_idx)?, pj(end_idx)?)),
                             SketchCurve::Circle { center_idx, radius_mm, .. } => Some(RefGeom::Circle(pj(center_idx)?, radius_mm)),
                             SketchCurve::Arc { center_idx, .. } => pj(center_idx).map(RefGeom::Point),
+                            SketchCurve::Spline { .. } => None,
                         }
                     }
                     _ => None,
@@ -848,6 +854,7 @@ impl ActiveSketchSession {
             || !matches!(self.drag_state, DragState::None);
 
         self.chain_last_idx = None;
+        self.spline_pts.clear();
         self.rect_start_uv = None;
         self.circle_center_idx = None;
         self.arc_state = None;
@@ -900,6 +907,7 @@ impl ActiveSketchSession {
 
     pub fn reset_pending(&mut self) {
         self.chain_last_idx = None;
+        self.spline_pts.clear();
         self.rect_start_uv = None;
         self.circle_center_idx = None;
         self.arc_state = None;
@@ -1032,13 +1040,7 @@ impl ActiveSketchSession {
         // 0. Curves with out-of-range indices are corrupt: drop them instead of panicking later.
         let n_pts_before = self.sketch.points.len();
         for curve in &self.sketch.curves {
-            let bad = match *curve {
-                SketchCurve::Line { start_idx, end_idx, .. } => start_idx >= n_pts_before || end_idx >= n_pts_before,
-                SketchCurve::Circle { center_idx, .. } => center_idx >= n_pts_before,
-                SketchCurve::Arc { center_idx, start_idx, end_idx, .. } => {
-                    center_idx >= n_pts_before || start_idx >= n_pts_before || end_idx >= n_pts_before
-                }
-            };
+            let bad = curve.points_used().any(|p| p >= n_pts_before);
             if bad {
                 del_curves.insert(curve.id());
             }
@@ -1051,11 +1053,7 @@ impl ActiveSketchSession {
             .curves
             .iter()
             .filter(|c| !del_curves.contains(&c.id()))
-            .flat_map(|c| match *c {
-                SketchCurve::Line { start_idx, end_idx, .. } => vec![start_idx, end_idx],
-                SketchCurve::Circle { center_idx, .. } => vec![center_idx],
-                SketchCurve::Arc { center_idx, start_idx, end_idx, .. } => vec![center_idx, start_idx, end_idx],
-            })
+            .flat_map(SketchCurve::points_used)
             .collect();
         let mut del_points: std::collections::HashSet<usize> = std::collections::HashSet::new();
         for &p in point_indices {
@@ -1078,25 +1076,8 @@ impl ActiveSketchSession {
 
         // 1. Any curve referencing a deleted (reference) point must be deleted
         for curve in &self.sketch.curves {
-            match *curve {
-                SketchCurve::Line { id, start_idx, end_idx } => {
-                    if del_points.contains(&start_idx) || del_points.contains(&end_idx) {
-                        del_curves.insert(id);
-                    }
-                }
-                SketchCurve::Circle { id, center_idx, .. } => {
-                    if del_points.contains(&center_idx) {
-                        del_curves.insert(id);
-                    }
-                }
-                SketchCurve::Arc { id, center_idx, start_idx, end_idx, .. } => {
-                    if del_points.contains(&center_idx)
-                        || del_points.contains(&start_idx)
-                        || del_points.contains(&end_idx)
-                    {
-                        del_curves.insert(id);
-                    }
-                }
+            if curve.points_used().any(|p| del_points.contains(&p)) {
+                del_curves.insert(curve.id());
             }
         }
 
@@ -1130,31 +1111,8 @@ impl ActiveSketchSession {
         let num_pts = self.sketch.points.len();
         let mut pt_referenced = vec![false; num_pts];
         for c in &self.sketch.curves {
-            match *c {
-                SketchCurve::Line { start_idx, end_idx, .. } => {
-                    if start_idx < num_pts {
-                        pt_referenced[start_idx] = true;
-                    }
-                    if end_idx < num_pts {
-                        pt_referenced[end_idx] = true;
-                    }
-                }
-                SketchCurve::Circle { center_idx, .. } => {
-                    if center_idx < num_pts {
-                        pt_referenced[center_idx] = true;
-                    }
-                }
-                SketchCurve::Arc { center_idx, start_idx, end_idx, .. } => {
-                    if center_idx < num_pts {
-                        pt_referenced[center_idx] = true;
-                    }
-                    if start_idx < num_pts {
-                        pt_referenced[start_idx] = true;
-                    }
-                    if end_idx < num_pts {
-                        pt_referenced[end_idx] = true;
-                    }
-                }
+            for p in c.points_used().filter(|&p| p < num_pts) {
+                pt_referenced[p] = true;
             }
         }
         for &up in &self.sketch.user_points {
@@ -1221,6 +1179,8 @@ impl ActiveSketchSession {
         self.badge_sticky_constraint = None;
         self.pattern_center_pt = None;
         self.chain_last_idx = self.chain_last_idx.and_then(|i| remap.get(i).copied().flatten());
+        let pts: Option<Vec<usize>> = self.spline_pts.iter().map(|&i| remap.get(i).copied().flatten()).collect();
+        self.spline_pts = pts.unwrap_or_default();
         self.circle_center_idx = self.circle_center_idx.and_then(|i| remap.get(i).copied().flatten());
         self.pending_point = self.pending_point.and_then(|i| remap.get(i).copied().flatten());
         self.arc_state = None;
@@ -1234,6 +1194,11 @@ impl ActiveSketchSession {
                 SketchCurve::Line { start_idx, end_idx, .. } => {
                     *start_idx = remap[*start_idx].unwrap();
                     *end_idx = remap[*end_idx].unwrap();
+                }
+                SketchCurve::Spline { before_idx, start_idx, end_idx, after_idx, .. } => {
+                    for p in [before_idx, start_idx, end_idx, after_idx] {
+                        *p = remap[*p].unwrap();
+                    }
                 }
                 SketchCurve::Circle { center_idx, .. } => {
                     *center_idx = remap[*center_idx].unwrap();
@@ -1505,7 +1470,7 @@ impl ActiveSketchSession {
 
     fn tool_draws(&self) -> bool {
         use SketchTool::*;
-        matches!(self.tool, Line | Rectangle | Circle | Arc | CenterPointArc | TangentArc | Point | Slot | Polygon)
+        matches!(self.tool, Line | Rectangle | Circle | Arc | CenterPointArc | TangentArc | Spline | Point | Slot | Polygon)
     }
 
     /// Shift while drawing: only the grid applies, nothing is inferred or constrained. The
@@ -1582,6 +1547,8 @@ impl ActiveSketchSession {
                         push(id, -along);
                     }
                 }
+                // An arc starts where the drawn curve ends; splines are left by a Tangent constraint.
+                SketchCurve::Spline { .. } => {}
                 SketchCurve::Circle { id, center_idx, .. } => {
                     if let Some(&c) = pts.get(center_idx).filter(|_| on_it()) {
                         push(id, (at - c).perp());
@@ -1728,13 +1695,59 @@ impl ActiveSketchSession {
         self.set_tangent_snap(kind, pos, (start, pos));
     }
 
+    /// The next point of a spline. Its last point again ends it; its first one closes it, smoothly
+    /// or (with Shift) with a corner.
+    fn add_spline_point(&mut self, uv: DVec2) -> bool {
+        let p = self.alloc_or_snap_point(uv);
+        let n = self.spline_pts.len();
+        let Some(&last) = self.spline_pts.last() else {
+            self.spline_pts.push(p);
+            self.chain_last_idx = Some(p);
+            return false;
+        };
+        if p == last {
+            self.spline_pts.clear();
+            self.chain_last_idx = None;
+            return n > 1;
+        }
+        self.push_undo();
+        let first = self.spline_pts[0];
+        let closes = p == first && n > 2;
+        let smooth = closes && !self.shift_held;
+        let id = self.sketch.alloc_curve_id();
+        let before_idx = if n > 1 { self.spline_pts[n - 2] } else { last };
+        let after_idx = if smooth { self.spline_pts[1] } else { p };
+        // The spans next to the new one bend with it.
+        let (second, one_but_last) = (self.spline_pts.get(1).copied(), before_idx);
+        for c in &mut self.sketch.curves {
+            if let SketchCurve::Spline { before_idx, start_idx, end_idx, after_idx, .. } = c {
+                if n > 1 && *start_idx == one_but_last && *end_idx == last && *after_idx == last {
+                    *after_idx = p;
+                }
+                if smooth && *start_idx == first && Some(*end_idx) == second && *before_idx == first {
+                    *before_idx = last;
+                }
+            }
+        }
+        self.sketch.curves.push(SketchCurve::Spline { id, before_idx, start_idx: last, end_idx: p, after_idx });
+        if self.construction_mode {
+            self.sketch.construction_curves.push(id);
+        }
+        if closes {
+            self.spline_pts.clear();
+            self.chain_last_idx = None;
+        } else {
+            self.spline_pts.push(p);
+            self.chain_last_idx = Some(p);
+        }
+        self.clear_woken_context();
+        self.refresh_loops();
+        true
+    }
+
     /// No curve other than the one being drawn, and no constraint, uses point `p`.
     fn point_is_free(&self, p: usize) -> bool {
-        let uses = |c: &SketchCurve| match *c {
-            SketchCurve::Line { start_idx, end_idx, .. } => start_idx == p || end_idx == p,
-            SketchCurve::Arc { center_idx, start_idx, end_idx, .. } => [center_idx, start_idx, end_idx].contains(&p),
-            _ => c.center_idx() == Some(p),
-        };
+        let uses = |c: &SketchCurve| c.points_used().any(|i| i == p);
         !self.sketch.curves.iter().any(uses)
             && !self.sketch.constraints.iter().any(|k| constraint_entities(k).1.contains(&p))
     }
@@ -1934,6 +1947,13 @@ impl ActiveSketchSession {
                     }
                     match *curve {
                         SketchCurve::Line { start_idx, end_idx, .. } => {
+                            for p in [start_idx, end_idx] {
+                                if p < self.sketch.points.len() && !self.woken_points.contains(&p) {
+                                    self.woken_points.push(p);
+                                }
+                            }
+                        }
+                        SketchCurve::Spline { start_idx, end_idx, .. } => {
                             for p in [start_idx, end_idx] {
                                 if p < self.sketch.points.len() && !self.woken_points.contains(&p) {
                                     self.woken_points.push(p);
@@ -2604,7 +2624,7 @@ impl ActiveSketchSession {
                 let (cid, d) = (*curve_id, raw_uv - *last_uv);
                 *last_uv = raw_uv;
                 let pts: Vec<usize> = match self.sketch.curves.iter().find(|c| c.id() == cid) {
-                    Some(SketchCurve::Line { start_idx: s, end_idx: e, .. }) => vec![*s, *e],
+                    Some(SketchCurve::Line { start_idx: s, end_idx: e, .. } | SketchCurve::Spline { start_idx: s, end_idx: e, .. }) => vec![*s, *e],
                     Some(SketchCurve::Arc { center_idx: c, start_idx: s, end_idx: e, .. }) => vec![*c, *s, *e],
                     _ => vec![],
                 };
@@ -2848,6 +2868,7 @@ impl ActiveSketchSession {
                     _ => false,
                 }
             }
+            SketchTool::Spline => self.add_spline_point(uv),
             SketchTool::Rectangle => match self.rect_start_uv.take() {
                 Some(p0) if (uv.x - p0.x).abs() > 1e-3 && (uv.y - p0.y).abs() > 1e-3 => {
                     self.push_undo();
@@ -3247,6 +3268,8 @@ impl ActiveSketchSession {
                                     self.dim_stage = DimStage::PickedCircle { circle_id: id, click_uv: uv };
                                     false
                                 }
+                                // Sized by its points.
+                                SketchCurve::Spline { .. } => false,
                                 SketchCurve::Line { .. } => {
                                     self.dim_stage = DimStage::PickedLine { line_id: cid, click_uv: uv };
                                     false
@@ -3266,6 +3289,7 @@ impl ActiveSketchSession {
                             }
                         } else if let Some((curve, cid)) = clicked_curve {
                             match curve {
+                                SketchCurve::Spline { .. } => false,
                                 SketchCurve::Line { .. } => {
                                     self.await_dimension_placement(DimensionKind::LinePointDistance { line_id: cid, pt_idx: p0 })
                                 }
@@ -3373,6 +3397,7 @@ impl ActiveSketchSession {
                                 }
                             } else {
                                 match curve2 {
+                                    SketchCurve::Spline { .. } => false,
                                     SketchCurve::Line { start_idx: s, end_idx: e, .. } => {
                                         let (p0, p1) = (self.sketch.points[s], self.sketch.points[e]);
                                         let proj = project_pt_onto_line(c_center, p0, p1);
@@ -3464,7 +3489,7 @@ impl ActiveSketchSession {
         match self.sketch.curves.iter().find(|c| c.id() == curve_id)? {
             SketchCurve::Circle { .. } => Some(DimensionKind::Diameter { curve_id }),
             SketchCurve::Arc { .. } => Some(DimensionKind::Radius { curve_id }),
-            SketchCurve::Line { .. } => None,
+            SketchCurve::Line { .. } | SketchCurve::Spline { .. } => None,
         }
     }
 
@@ -3729,7 +3754,7 @@ impl ActiveSketchSession {
                             endpoints.insert(start_idx);
                             endpoints.insert(end_idx);
                         }
-                        SketchCurve::Arc { start_idx, end_idx, .. } => {
+                        SketchCurve::Arc { start_idx, end_idx, .. } | SketchCurve::Spline { start_idx, end_idx, .. } => {
                             endpoints.insert(start_idx);
                             endpoints.insert(end_idx);
                         }
@@ -3744,7 +3769,7 @@ impl ActiveSketchSession {
                         SketchCurve::Line { start_idx, end_idx, .. } => {
                             endpoints.contains(&start_idx) || endpoints.contains(&end_idx)
                         }
-                        SketchCurve::Arc { start_idx, end_idx, .. } => {
+                        SketchCurve::Arc { start_idx, end_idx, .. } | SketchCurve::Spline { start_idx, end_idx, .. } => {
                             endpoints.contains(&start_idx) || endpoints.contains(&end_idx)
                         }
                         _ => false,
@@ -3759,9 +3784,16 @@ impl ActiveSketchSession {
         chain
     }
 
+    fn is_spline(&self, id: u32) -> bool {
+        self.sketch.curves.iter().any(|c| c.id() == id && matches!(c, SketchCurve::Spline { .. }))
+    }
+
     pub fn apply_offset_to_selection(&mut self) -> Result<usize, String> {
         if self.selected_curves.is_empty() {
             return Err("Select one or more curves to offset".into());
+        }
+        if self.selected_curves.iter().any(|&c| self.is_spline(c)) {
+            return Err("Splines cannot be offset yet".into());
         }
         self.push_undo();
         let base_d = if self.offset_flipped { -self.offset_distance_mm } else { self.offset_distance_mm };
@@ -3865,7 +3897,7 @@ impl ActiveSketchSession {
                 let curve_opt = self.sketch.curves.iter().find(|c| c.id() == cid).copied();
                 let Some(curve) = curve_opt else { continue; };
                 match curve {
-                    SketchCurve::Line { .. } => {}
+                    SketchCurve::Line { .. } | SketchCurve::Spline { .. } => {}
                     SketchCurve::Circle { center_idx: c, radius_mm: r, .. } => {
                         let new_r = (r + d).max(0.2);
                         let id = self.sketch.alloc_curve_id();
@@ -3989,6 +4021,24 @@ impl ActiveSketchSession {
                             self.sketch.constraints.push(SketchConstraint::Equal { curve_a: cid, curve_b: id });
                             created_count += 1;
                         }
+                        SketchCurve::Spline { before_idx, start_idx, end_idx, after_idx, .. } => {
+                            if curve.points_used().any(|p| p >= self.sketch.points.len()) {
+                                continue;
+                            }
+                            let [before_idx, start_idx, end_idx, after_idx] = [before_idx, start_idx, end_idx, after_idx].map(|p| {
+                                *pt_map.entry(p).or_insert_with(|| {
+                                    let np = self.sketch.points[p] + offset;
+                                    self.sketch.points.push(np);
+                                    self.sketch.points.len() - 1
+                                })
+                            });
+                            let id = self.sketch.alloc_curve_id();
+                            self.sketch.curves.push(SketchCurve::Spline { id, before_idx, start_idx, end_idx, after_idx });
+                            if self.sketch.construction_curves.contains(&cid) || self.construction_mode {
+                                self.sketch.construction_curves.push(id);
+                            }
+                            created_count += 1;
+                        }
                         SketchCurve::Circle { center_idx: c, radius_mm: r, .. } => {
                             if c >= self.sketch.points.len() {
                                 continue;
@@ -4109,6 +4159,25 @@ impl ActiveSketchSession {
                         self.sketch.constraints.push(SketchConstraint::Equal { curve_a: cid, curve_b: id });
                         created_count += 1;
                     }
+                    SketchCurve::Spline { before_idx, start_idx, end_idx, after_idx, .. } => {
+                        if curve.points_used().any(|p| p >= self.sketch.points.len()) {
+                            continue;
+                        }
+                        let [before_idx, start_idx, end_idx, after_idx] = [before_idx, start_idx, end_idx, after_idx].map(|p| {
+                            *pt_map.entry(p).or_insert_with(|| {
+                                let v = self.sketch.points[p] - center;
+                                let np = center + DVec2::new(v.x * cos_t - v.y * sin_t, v.x * sin_t + v.y * cos_t);
+                                self.sketch.points.push(np);
+                                self.sketch.points.len() - 1
+                            })
+                        });
+                        let id = self.sketch.alloc_curve_id();
+                        self.sketch.curves.push(SketchCurve::Spline { id, before_idx, start_idx, end_idx, after_idx });
+                        if self.sketch.construction_curves.contains(&cid) || self.construction_mode {
+                            self.sketch.construction_curves.push(id);
+                        }
+                        created_count += 1;
+                    }
                     SketchCurve::Circle { center_idx: c, radius_mm: r, .. } => {
                         if c >= self.sketch.points.len() {
                             continue;
@@ -4208,7 +4277,7 @@ impl ActiveSketchSession {
                     continue;
                 };
                 match *curve {
-                    SketchCurve::Line { .. } => {}
+                    SketchCurve::Line { .. } | SketchCurve::Spline { .. } => {}
                     SketchCurve::Circle { center_idx: c, radius_mm: r, .. } => {
                         if let Some(&center) = self.sketch.points.get(c) {
                             let new_r = (r + d).max(0.2);
@@ -4282,6 +4351,9 @@ impl ActiveSketchSession {
                             if let (Some(&p0), Some(&p1)) = (self.sketch.points.get(s), self.sketch.points.get(e)) {
                                 segs.push((p0 + offset, p1 + offset));
                             }
+                        }
+                        SketchCurve::Spline { .. } => {
+                            segs.extend(curve.sample_polyline(&self.sketch.points, 0).windows(2).map(|w| (w[0] + offset, w[1] + offset)));
                         }
                         SketchCurve::Circle { center_idx: c, radius_mm: r, .. } => {
                             if let Some(&center) = self.sketch.points.get(c) {
@@ -4366,6 +4438,9 @@ impl ActiveSketchSession {
                             segs.push((rot(p0), rot(p1)));
                         }
                     }
+                    SketchCurve::Spline { .. } => {
+                        segs.extend(curve.sample_polyline(&self.sketch.points, 0).windows(2).map(|w| (rot(w[0]), rot(w[1]))));
+                    }
                     SketchCurve::Circle { center_idx: c, radius_mm: r, .. } => {
                         if let Some(&c_pt) = self.sketch.points.get(c) {
                             let rc = rot(c_pt);
@@ -4408,6 +4483,26 @@ impl ActiveSketchSession {
     }
 
     pub fn trigger_constraint(&mut self, kind: ConstraintTool) -> Result<String, String> {
+        if self.selected_curves.iter().any(|&c| self.is_spline(c)) {
+            let ok = match kind {
+                ConstraintTool::Fix | ConstraintTool::Coincident => true,
+                ConstraintTool::Tangent => self.selected_curves.windows(2).all(|w| {
+                    let get = |id: u32| self.sketch.curves.iter().find(|c| c.id() == id);
+                    let either = w.iter().any(|&c| self.is_spline(c));
+                    !either
+                        || get(w[0])
+                            .zip(get(w[1]))
+                            .is_some_and(|(a, b)| inventia_math::spline_tangency(&self.sketch.points, a, b, &self.sketch.constraints).is_some())
+                }),
+                _ => false,
+            };
+            if !ok {
+                return Err(match kind {
+                    ConstraintTool::Tangent => "A spline can only be tangent to a line or curve that starts at its end point".into(),
+                    _ => format!("{kind:?} does not work on a spline: use its points"),
+                });
+            }
+        }
         self.tool = SketchTool::Select;
         self.reset_pending();
         match kind {
@@ -4901,6 +4996,10 @@ impl ActiveSketchSession {
                         end_idx: mirror_get_pt(&mut self.sketch, &mut pt_map, e, axis_id, refl),
                     });
                 }
+                SketchCurve::Spline { before_idx, start_idx, end_idx, after_idx, .. } => {
+                    let mut to = |p| mirror_get_pt(&mut self.sketch, &mut pt_map, p, axis_id, refl);
+                    new_c.push(SketchCurve::Spline { id, before_idx: to(before_idx), start_idx: to(start_idx), end_idx: to(end_idx), after_idx: to(after_idx) });
+                }
                 SketchCurve::Circle { id: orig, center_idx: c, radius_mm: r } => {
                     new_c.push(SketchCurve::Circle {
                         id,
@@ -4932,17 +5031,15 @@ impl ActiveSketchSession {
         let curve_opt = self.sketch.curves.iter().find(|c| c.id() == cid).copied();
         let Some(curve) = curve_opt else { return; };
         let n_pts = self.sketch.points.len();
-        let indices_ok = match curve {
-            SketchCurve::Line { start_idx, end_idx, .. } => start_idx < n_pts && end_idx < n_pts,
-            SketchCurve::Circle { center_idx, .. } => center_idx < n_pts,
-            SketchCurve::Arc { center_idx, start_idx, end_idx, .. } => center_idx < n_pts && start_idx < n_pts && end_idx < n_pts,
-        };
+        let indices_ok = curve.points_used().all(|p| p < n_pts);
         if !indices_ok || self.sketch.is_reference_curve(cid) || !click_uv.is_finite() {
             return;
         }
         let intersections = intersect_curve_with_sketch(cid, &self.sketch.points, &self.sketch.curves);
 
         match curve {
+            // Goes from point to point: the span between two of them is what can be taken out.
+            SketchCurve::Spline { id, .. } => self.delete_curve_by_id(id),
             SketchCurve::Line { id, start_idx: s, end_idx: e } => {
                 let p0 = self.sketch.points[s];
                 let p1 = self.sketch.points[e];
@@ -5118,6 +5215,7 @@ impl ActiveSketchSession {
         let intersections = intersect_curve_with_sketch(cid, &self.sketch.points, &self.sketch.curves);
 
         match curve {
+            SketchCurve::Spline { .. } => curve.sample_polyline(&self.sketch.points, 0).windows(2).map(|w| (w[0], w[1])).collect(),
             SketchCurve::Line { start_idx: s, end_idx: e, .. } => {
                 let p0 = self.sketch.points[s];
                 let p1 = self.sketch.points[e];
@@ -5237,6 +5335,15 @@ impl ActiveSketchSession {
                     None => vec![(p, cur)],
                 })
                 .unwrap_or_default(),
+            SketchTool::Spline => {
+                // The span so far bends with the next point: show both.
+                let mut points = self.sketch.points.clone();
+                points.push(cur);
+                let mut through = self.spline_pts.clone();
+                through.push(points.len() - 1);
+                let spans = inventia_math::spline_through(&through, false, 0);
+                spans.iter().rev().take(2).flat_map(|c| c.sample_polyline(&points, 0).windows(2).map(|w| (w[0], w[1])).collect::<Vec<_>>()).collect()
+            }
             SketchTool::Rectangle => self
                 .rect_start_uv
                 .map(|p| {
@@ -6213,6 +6320,7 @@ pub fn intersect_curve_with_sketch(curve_id: u32, points: &[DVec2], curves: &[Sk
     };
 
     match target {
+        SketchCurve::Spline { .. } => Vec::new(),
         SketchCurve::Line { start_idx: s, end_idx: e, .. } => {
             if s >= points.len() || e >= points.len() {
                 return Vec::new();
@@ -6230,6 +6338,18 @@ pub fn intersect_curve_with_sketch(curve_id: u32, points: &[DVec2], curves: &[Sk
                     continue;
                 }
                 match *other {
+                    SketchCurve::Spline { .. } => {
+                        for w in other.sample_polyline(points, 0).windows(2) {
+                            let (v, d0) = (w[1] - w[0], w[0] - p0);
+                            let cross = d.perp_dot(v);
+                            if cross.abs() > 1e-12 {
+                                let (t, u) = (d0.perp_dot(v) / cross, d0.perp_dot(d) / cross);
+                                if t > 1e-4 && t < 1.0 - 1e-4 && (-1e-4..=1.0 + 1e-4).contains(&u) {
+                                    intersections.push(t);
+                                }
+                            }
+                        }
+                    }
                     SketchCurve::Line { start_idx: os, end_idx: oe, .. } => {
                         if os >= points.len() || oe >= points.len() {
                             continue;
@@ -6317,6 +6437,21 @@ pub fn intersect_curve_with_sketch(curve_id: u32, points: &[DVec2], curves: &[Sk
                     continue;
                 }
                 match *other {
+                    SketchCurve::Spline { .. } => {
+                        for w in other.sample_polyline(points, 0).windows(2) {
+                            let (d, f) = (w[1] - w[0], w[0] - cp);
+                            let (a, b, k) = (d.dot(d), 2.0 * f.dot(d), f.dot(f) - r * r);
+                            let disc = b * b - 4.0 * a * k;
+                            if a > 1e-18 && disc >= 0.0 {
+                                for t in [(-b - disc.sqrt()) / (2.0 * a), (-b + disc.sqrt()) / (2.0 * a)] {
+                                    if (-1e-4..=1.0 + 1e-4).contains(&t) {
+                                        let q = f + d * t;
+                                        angles.push(normalize_angle(q.y.atan2(q.x)));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     SketchCurve::Line { start_idx: os, end_idx: oe, .. } => {
                         if os >= points.len() || oe >= points.len() {
                             continue;
@@ -6629,6 +6764,10 @@ pub(crate) fn curve_closest_point(curve: &SketchCurve, points: &[DVec2], uv: DVe
             } else {
                 p0
             }
+        }
+        SketchCurve::Spline { .. } => {
+            let b = curve.bezier(points)?;
+            inventia_math::bezier_at(&b, inventia_math::bezier_closest(&b, uv).0)
         }
         SketchCurve::Circle { center_idx: c, radius_mm: r, .. } => {
             let cp = *points.get(c)?;
@@ -7058,6 +7197,63 @@ mod tests {
         s.cancel_or_escape();
         assert_eq!(s.sketch.points.len(), 1);
         assert_eq!(s.sketch.user_points, vec![0]);
+    }
+
+    #[test]
+    fn a_spline_goes_through_its_points_and_closes() {
+        let draw = |pts: &[(f64, f64)]| {
+            let mut s = session();
+            s.snap_grid_mm = None;
+            s.set_tool(SketchTool::Spline);
+            for &(x, y) in pts {
+                click_at(&mut s, DVec2::new(x, y));
+            }
+            s
+        };
+        let open = [(0.0, 0.0), (20.0, 13.0), (41.0, -7.0), (63.0, 5.0)];
+        let s = draw(&open);
+        assert_eq!((s.sketch.points.len(), s.sketch.curves.len(), s.sketch.regions.len()), (4, 3, 0));
+        // Spans meet smoothly, and equal the ones made in one go.
+        let made: Vec<_> = s.sketch.curves.iter().map(|c| c.bezier(&s.sketch.points).unwrap()).collect();
+        for w in made.windows(2) {
+            assert!((w[0][3] - w[0][2]).normalize().dot((w[1][1] - w[1][0]).normalize()) > 1.0 - 1e-9);
+        }
+        assert_eq!(s.sketch.curves, inventia_math::spline_through(&[0, 1, 2, 3], false, s.sketch.curves[0].id()));
+
+        // Back on the first point: closed and smooth all round.
+        let ring = [(30.0, 0.0), (0.0, 33.0), (-29.0, 1.0), (2.0, -31.0), (30.0, 0.0)];
+        let mut s = draw(&ring);
+        assert!(s.spline_pts.is_empty(), "done");
+        assert_eq!((s.sketch.points.len(), s.sketch.regions.len()), (4, 1));
+        assert_eq!(s.sketch.curves, inventia_math::spline_through(&[0, 1, 2, 3], true, s.sketch.curves[0].id()));
+        // Without one span it is open, and the points it was shaped by are still there.
+        s.set_tool(SketchTool::Trim);
+        let on_it = inventia_math::bezier_at(&s.sketch.curves[0].bezier(&s.sketch.points).unwrap(), 0.5);
+        assert!(click_at(&mut s, on_it));
+        assert_eq!((s.sketch.points.len(), s.sketch.curves.len(), s.sketch.regions.len()), (4, 3, 0));
+    }
+
+    #[test]
+    fn a_spline_takes_tangents_at_its_ends_only() {
+        let mut s = session();
+        s.snap_grid_mm = None;
+        s.set_tool(SketchTool::Line);
+        click_at(&mut s, DVec2::new(-40.0, 0.0));
+        click_at(&mut s, DVec2::new(0.0, 0.0));
+        s.set_tool(SketchTool::Spline);
+        for (x, y) in [(0.0, 0.0), (22.0, 14.0), (45.0, 3.0)] {
+            click_at(&mut s, DVec2::new(x, y));
+        }
+        s.set_tool(SketchTool::Select);
+        let ids: Vec<u32> = s.sketch.curves.iter().map(SketchCurve::id).collect();
+        s.selected_curves = vec![ids[0], ids[2]];
+        assert!(s.apply_tangent().is_err(), "they do not touch");
+        assert!(s.apply_equal().is_err());
+        s.selected_curves = vec![ids[0], ids[1]];
+        s.apply_tangent().unwrap();
+        let k = &s.sketch;
+        let (line, span) = (k.curves[0].end_directions(&k.points).unwrap(), k.curves[1].end_directions(&k.points).unwrap());
+        assert!(line[1].1.dot(span[0].1) > 1.0 - 1e-6, "{line:?} {span:?}");
     }
 
     #[test]

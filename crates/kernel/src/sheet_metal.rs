@@ -25,11 +25,11 @@ pub(crate) fn check(p: &SheetParams) -> Result<(), KernelError> {
 }
 
 fn line(a: DVec2, b: DVec2) -> OcctWireSegC {
-    OcctWireSegC { kind: 0, p0: a.to_array(), pmid: [0.0; 2], p1: b.to_array() }
+    OcctWireSegC { kind: 0, p0: a.to_array(), pmid: [0.0; 2], p1: b.to_array(), c2: [0.0; 2] }
 }
 
 fn arc(a: DVec2, mid: DVec2, b: DVec2) -> OcctWireSegC {
-    OcctWireSegC { kind: 1, p0: a.to_array(), pmid: mid.to_array(), p1: b.to_array() }
+    OcctWireSegC { kind: 1, p0: a.to_array(), pmid: mid.to_array(), p1: b.to_array(), c2: [0.0; 2] }
 }
 
 fn prism(frame: PlaneFrame3, segs: Vec<(OcctWireSegC, u64)>, depth: f64, symmetric: bool, feature_id: u64) -> Result<OcctShape, KernelError> {

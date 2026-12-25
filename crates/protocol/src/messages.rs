@@ -14,7 +14,7 @@ pub const DEFAULT_SERVER_ADDR: &str = "127.0.0.1:7878";
 /// Version of the client <-> node wire contract (`ClientRequest` / `ServerResponse`). Sent in
 /// `ServerResponse::Pong`; a client must refuse a node with a different value (bincode enums
 /// are positional: a mismatched build silently mis-decodes). Bump on ANY wire change.
-pub const WIRE_PROTOCOL_VERSION: u32 = 24;
+pub const WIRE_PROTOCOL_VERSION: u32 = 25;
 /// Largest frame payload any reader accepts (1 GiB). Checked on write and on read.
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024 * 1024;
 /// Largest frame payload accepted from a peer that has not authenticated yet (hub connections
@@ -313,6 +313,10 @@ pub enum ClientRequest {
     DeleteAssemblyMate {
         mate_id: u64,
     },
+    /// Puts assembly tab `tab_id` into the active one, as one body that follows its changes.
+    InsertSubassembly { tab_id: StudioTabId, translation_mm: [f64; 3], rotation_deg: [f64; 3] },
+    /// The parts of a subassembly stay, each on its own from now on.
+    DetachSubassembly { folder_id: u64 },
     UpsertFolder {
         folder: crate::scene::TreeFolder,
     },

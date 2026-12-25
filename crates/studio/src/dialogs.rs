@@ -71,7 +71,9 @@ fn format_snap(snap: &SnapKind) -> &'static str {
 pub(crate) fn open_ends(sketch: &inventia_protocol::SketchData) -> usize {
     let mut uses = vec![0usize; sketch.points.len()];
     for c in sketch.curves.iter().filter(|c| !sketch.construction_curves.contains(&c.id())) {
-        if let inventia_math::SketchCurve::Line { start_idx, end_idx, .. } | inventia_math::SketchCurve::Arc { start_idx, end_idx, .. } = *c {
+        if let inventia_math::SketchCurve::Line { start_idx, end_idx, .. } | inventia_math::SketchCurve::Arc { start_idx, end_idx, .. }
+            | inventia_math::SketchCurve::Spline { start_idx, end_idx, .. } = *c
+        {
             for i in [start_idx, end_idx] {
                 if let Some(u) = uses.get_mut(i) {
                     *u += 1;
@@ -317,6 +319,9 @@ fn draw_active_sketch_dialog(
                     }
                     SketchTool::Line if session.chain_last_idx.is_some() => {
                         ui.weak("Go back to the start point for a tangent arc.");
+                    }
+                    SketchTool::Spline if session.spline_pts.len() > 1 => {
+                        ui.weak("Click the last point again (or Esc) to end it, the first one to close it. Shift: closes with a corner.");
                     }
                     SketchTool::TangentArc if session.chain_last_idx.is_none() => {
                         ui.weak("Click the end of a line or arc to start.");

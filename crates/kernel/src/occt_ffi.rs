@@ -32,6 +32,8 @@ pub struct OcctWireSegC {
     pub p0: [f64; 2],
     pub pmid: [f64; 2],
     pub p1: [f64; 2],
+    /// Second control point of a cubic Bezier curve (the first is `pmid`).
+    pub c2: [f64; 2],
 }
 
 pub type OcctWireSeg2DC = OcctWireSegC;
@@ -415,7 +417,7 @@ fn wire_key(k: Key, wire: &crate::sketch_loops::ExactClassifiedWire, naming: Pro
 }
 
 fn segs_key(k: Key, segs: &[OcctWireSegC]) -> Key {
-    segs.iter().fold(k.int(segs.len() as u64), |k, s| k.int(u64::from(s.kind)).nums(&s.p0).nums(&s.pmid).nums(&s.p1))
+    segs.iter().fold(k.int(segs.len() as u64), |k, s| k.int(u64::from(s.kind)).nums(&s.p0).nums(&s.pmid).nums(&s.p1).nums(&s.c2))
 }
 
 fn spine_key(k: Key, segs: &[OcctSpineSeg3DC]) -> Key {

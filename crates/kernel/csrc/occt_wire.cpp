@@ -13,6 +13,8 @@
 #include <gp_Circ.hxx>
 #include <gp_Trsf.hxx>
 #include <GC_MakeArcOfCircle.hxx>
+#include <Geom_BezierCurve.hxx>
+#include <TColgp_Array1OfPnt.hxx>
 #include <TopoDS.hxx>
 #include <TopoDS_Shape.hxx>
 #include <TopoDS_Wire.hxx>
@@ -36,6 +38,15 @@
 #include <algorithm>
 #include <cmath>
 #include <vector>
+
+static TopoDS_Edge bezier_edge(const gp_Pnt& org, const gp_Vec& u, const gp_Vec& v, const OcctWireSegC& s) {
+    TColgp_Array1OfPnt poles(1, 4);
+    poles(1) = org.Translated(s.p0[0] * u + s.p0[1] * v);
+    poles(2) = org.Translated(s.pmid[0] * u + s.pmid[1] * v);
+    poles(3) = org.Translated(s.c2[0] * u + s.c2[1] * v);
+    poles(4) = org.Translated(s.p1[0] * u + s.p1[1] * v);
+    return BRepBuilderAPI_MakeEdge(occ::handle<Geom_Curve>(new Geom_BezierCurve(poles))).Edge();
+}
 
 static TopoDS_Wire build_closed_wire(
     const gp_Pnt& org, const gp_Dir& n_dir, const gp_Dir& u_dir,
@@ -72,6 +83,8 @@ static TopoDS_Wire build_closed_wire(
             } else if (p0_3d.Distance(p1_3d) > 1e-6) {
                 wm.Add(BRepBuilderAPI_MakeEdge(p0_3d, p1_3d).Edge());
             }
+        } else if (seg.kind == 3) {
+            wm.Add(bezier_edge(org, u_vec, v_vec, seg));
         } else {
             gp_Pnt p0_3d = org.Translated(seg.p0[0] * u_vec + seg.p0[1] * v_vec);
             gp_Pnt p1_3d = org.Translated(seg.p1[0] * u_vec + seg.p1[1] * v_vec);
@@ -378,6 +391,8 @@ static TopoDS_Wire build_spine_from_2d_segs(
             } else if (p0_3d.Distance(p1_3d) > 1e-6) {
                 wm.Add(BRepBuilderAPI_MakeEdge(p0_3d, p1_3d).Edge());
             }
+        } else if (seg.kind == 3) {
+            wm.Add(bezier_edge(org, u_vec, v_vec, seg));
         } else {
             gp_Pnt p0_3d = org.Translated(seg.p0[0] * u_vec + seg.p0[1] * v_vec);
             gp_Pnt p1_3d = org.Translated(seg.p1[0] * u_vec + seg.p1[1] * v_vec);

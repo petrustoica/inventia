@@ -231,6 +231,7 @@ mod tests {
             config_overrides: Vec::new(),
             grounded: false,
             source_version_tag: None,
+            sub: None,
         }
     }
 

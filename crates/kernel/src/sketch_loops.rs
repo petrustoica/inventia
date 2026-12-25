@@ -157,18 +157,24 @@ pub fn build_exact_classified_wire(sketch: &SketchData, classified: &ClassifiedL
                     p0: [p0.x, p0.y],
                     pmid: [0.0, 0.0],
                     p1: [p1.x, p1.y],
+                    c2: [0.0; 2],
                 },
                 ExactWireSeg2D::Arc { p_start, p_mid, p_end } => OcctWireSegC {
                     kind: 1,
                     p0: [p_start.x, p_start.y],
                     pmid: [p_mid.x, p_mid.y],
                     p1: [p_end.x, p_end.y],
+                    c2: [0.0; 2],
                 },
+                ExactWireSeg2D::Spline { control: [a, b, c, d] } => {
+                    OcctWireSegC { kind: 3, p0: a.to_array(), pmid: b.to_array(), p1: d.to_array(), c2: c.to_array() }
+                }
                 ExactWireSeg2D::FullCircle { center, radius, cw } => OcctWireSegC {
                     kind: 2,
                     p0: [center.x, center.y],
                     pmid: [radius, if cw { 1.0 } else { 0.0 }],
                     p1: [0.0, 0.0],
+                    c2: [0.0; 2],
                 },
             };
             segs.push(c_seg);
@@ -276,6 +282,10 @@ pub(crate) fn segment_curves(sketch: &SketchData, wire: &ExactClassifiedWire) ->
                     }
                 }
                 SegmentCurve::Unknown
+            } else if s.kind == 3 {
+                let middle = inventia_math::bezier_at(&[s.p0, s.pmid, s.c2, s.p1].map(DVec2::from_array), 0.5);
+                let on = |c: &&&SketchCurve| c.bezier(pts).is_some_and(|b| inventia_math::bezier_closest(&b, middle).1 <= 1e-3);
+                curves.iter().find(on).map_or(SegmentCurve::Unknown, |c| SegmentCurve::Curve(c.id()))
             } else {
                 let Some((center, radius)) = seg_circle(s) else { return SegmentCurve::Unknown };
                 let probe = if s.kind == 2 { center + DVec2::new(radius, 0.0) } else { DVec2::from_array(s.pmid) };
@@ -293,7 +303,7 @@ pub(crate) fn segment_curves(sketch: &SketchData, wire: &ExactClassifiedWire) ->
                                 _ => false,
                             }
                         }
-                        SketchCurve::Line { .. } => false,
+                        SketchCurve::Line { .. } | SketchCurve::Spline { .. } => false,
                     };
                     if hit {
                         return SegmentCurve::Curve(c.id());
@@ -356,7 +366,8 @@ fn local_kind(sketch: &SketchData, b: &ExternalRefBinding) -> LocalKind {
         Some(SketchCurve::Line { .. }) => LocalKind::Line,
         Some(SketchCurve::Circle { .. }) => LocalKind::Circle,
         Some(SketchCurve::Arc { .. }) => LocalKind::Arc,
-        None => LocalKind::Point,
+        // Nothing projects to a spline.
+        Some(SketchCurve::Spline { .. }) | None => LocalKind::Point,
     }
 }
 
@@ -552,6 +563,7 @@ fn resolve_source(
                 SketchCurve::Arc { center_idx, start_idx, end_idx, .. } => {
                     ProjectedRef::Arc { center: proj(center_idx)?, start: proj(start_idx)?, end: proj(end_idx)? }
                 }
+                SketchCurve::Spline { .. } => return None,
             };
             Some((source.clone(), pr))
         }

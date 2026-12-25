@@ -111,6 +111,7 @@ fn curve_points(s: &SketchData, c: &SketchCurve) -> Vec<DVec2> {
     use std::f64::consts::TAU;
     match *c {
         SketchCurve::Line { start_idx, end_idx, .. } => vec![at(start_idx), at(end_idx)],
+        SketchCurve::Spline { .. } => c.sample_polyline(&s.points, 48),
         SketchCurve::Circle { center_idx, radius_mm, .. } => arc(at(center_idx), radius_mm, 0.0, TAU),
         SketchCurve::Arc { center_idx, start_idx, end_idx, ccw, .. } => {
             let (o, s, e) = (at(center_idx), at(start_idx), at(end_idx));

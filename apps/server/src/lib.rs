@@ -10,6 +10,7 @@ mod datum_display;
 mod drawing;
 mod inspect;
 mod simulation;
+mod subassembly;
 pub use simulation::{SimDensityField, SimulationNotify, TopologyStudy};
 pub mod gateway;
 pub mod geometry_cache;
@@ -468,6 +469,8 @@ impl StudioTab {
         let inst_id = if is_existing {
             // A rename onto another instance's name gets a unique `<n>` tag (no duplicates).
             let id = instance.instance_id;
+            // Only the node says what belongs to a subassembly.
+            instance.sub = self.assembly_instances.iter().find(|i| i.instance_id == id).and_then(|i| i.sub.clone());
             if self.assembly_instances.iter().any(|i| i.instance_id != id && i.name == instance.name) {
                 let others: Vec<AssemblyInstance> =
                     self.assembly_instances.iter().filter(|i| i.instance_id != id).cloned().collect();
@@ -478,6 +481,7 @@ impl StudioTab {
             // Ids are replica-unique (salted) so concurrent branches / nodes never collide.
             let id = if instance.instance_id != 0 { instance.instance_id } else { ids.next_id() };
             instance.instance_id = id;
+            instance.sub = None;
             ensure_unique_instance_tag(&mut instance.name, &self.assembly_instances);
             id
         };
@@ -1047,6 +1051,7 @@ impl ServerEngine {
         for i in 0..self.tabs.len() {
             self.refresh_and_solve_assembly(i, true);
         }
+        self.follow_subassemblies();
     }
 
     /// Initial state of a brand-new document (Part Studio 1 + Assembly 1).
@@ -1959,7 +1964,11 @@ impl ServerEngine {
         if let Err(message) = req.validate() {
             return (ServerResponse::Error { message }, false);
         }
+        let dragging = matches!(req, ClientRequest::DragAssemblyInstances { commit: false, .. });
         let mut out = self.dispatch_client_request(client_id, active_tab_id, req, connected_clients);
+        if out.1 && !dragging && self.follow_subassemblies() && matches!(out.0, ServerResponse::Snapshot(_) | ServerResponse::InstancePosesUpdated { .. }) {
+            out.0 = ServerResponse::Snapshot(Box::new(self.snapshot_for_tab(*active_tab_id, connected_clients)));
+        }
         // Instance drags, undo / redo and other edits outside `rebuild_tab` can outdate results
         // and meshes: the answer shows the refreshed state.
         if self.refresh_simulation_staleness()
@@ -2722,6 +2731,10 @@ impl ServerEngine {
             ClientRequest::DeleteAssemblyMate { mate_id } => {
                 self.handle_delete_assembly_mate(*active_tab_id, mate_id, connected_clients)
             }
+            ClientRequest::InsertSubassembly { tab_id, translation_mm, rotation_deg } => {
+                self.handle_insert_subassembly(*active_tab_id, tab_id, assembly::Iso::new(translation_mm, rotation_deg), connected_clients)
+            }
+            ClientRequest::DetachSubassembly { folder_id } => self.handle_detach_subassembly(*active_tab_id, folder_id, connected_clients),
             ClientRequest::UpsertFolder { mut folder } => {
                 if folder.id == 0 {
                     folder.id = self.ids.next_id();
@@ -2745,7 +2758,8 @@ impl ServerEngine {
             }
             ClientRequest::DeleteFolder { folder_id } => {
                 let idx = self.tab_index(*active_tab_id);
-                if self.tabs[idx].folders.iter().any(|f| f.id == folder_id && f.kind == assembly::REPLICATE_FOLDER_KIND) {
+                let owns = self.tabs[idx].folders.iter().any(|f| f.id == folder_id && f.kind == assembly::REPLICATE_FOLDER_KIND);
+                if owns || subassembly::groups(&self.tabs[idx].assembly_instances).contains_key(&folder_id) {
                     let items = DeleteItemsSet {
                         instance_ids: Vec::new(),
                         mate_ids: Vec::new(),
@@ -3236,6 +3250,7 @@ impl ServerEngine {
                 }
             }
         }
+        Self::whole_subassemblies(tab, &mut items);
         let features = feature_deletion_closure(&tab.features, &tab.kernel.part_ids.entries(), &items.feature_ids);
         let n_inst = tab.assembly_instances.iter().filter(|i| items.instance_ids.contains(&i.instance_id)).count();
         let n_mates = tab.assembly_mates.iter().filter(|m| items.mate_ids.contains(&m.id)).count();
@@ -3486,6 +3501,7 @@ mod tests {
             config_overrides: vec![],
             grounded: true,
             source_version_tag: None,
+            sub: None,
         };
         let inst2 = AssemblyInstance {
             instance_id: 1002,
@@ -3499,6 +3515,7 @@ mod tests {
             config_overrides: vec![],
             grounded: false,
             source_version_tag: None,
+            sub: None,
         };
         engine.tabs[1].assembly_instances = vec![inst1, inst2];
 

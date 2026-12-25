@@ -40,6 +40,7 @@ pub struct Curve3 {
     a: [f64; 3],
     b: [f64; 3],
     c: [f64; 3],
+    d: [f64; 3],
     radius: f64,
     tag: u64,
 }
@@ -51,7 +52,8 @@ impl Curve3 {
         match s.kind {
             0 => Self { kind: 0, a: at(s.p0), b: at(s.p1), tag, ..Default::default() },
             1 => Self { kind: 1, a: at(s.p0), b: at(s.pmid), c: at(s.p1), tag, ..Default::default() },
-            _ => Self { kind: 2, a: at(s.p0), b: frame.normal.to_array(), c: frame.u_axis.to_array(), radius: s.pmid[0], tag },
+            3 => Self { kind: 3, a: at(s.p0), b: at(s.pmid), c: at(s.c2), d: at(s.p1), tag, ..Default::default() },
+            _ => Self { kind: 2, a: at(s.p0), b: frame.normal.to_array(), c: frame.u_axis.to_array(), radius: s.pmid[0], tag, ..Default::default() },
         }
     }
 }

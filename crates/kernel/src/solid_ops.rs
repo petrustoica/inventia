@@ -460,6 +460,7 @@ pub fn extract_path_segments_from_sketch(
                     p0: [p0.x, p0.y],
                     pmid: [0.0, 0.0],
                     p1: [p1.x, p1.y],
+                    c2: [0.0; 2],
                 });
             }
             inventia_math::SketchCurve::Arc { center_idx, start_idx, end_idx, ccw, .. } => {
@@ -483,7 +484,13 @@ pub fn extract_path_segments_from_sketch(
                     p0: [p0.x, p0.y],
                     pmid: [pmid.x, pmid.y],
                     p1: [p1.x, p1.y],
+                    c2: [0.0; 2],
                 });
+            }
+            inventia_math::SketchCurve::Spline { .. } => {
+                if let Some([a, b, c, d]) = curve.bezier(&sketch.points) {
+                    segs.push(crate::occt_ffi::OcctWireSegC { kind: 3, p0: a.to_array(), pmid: b.to_array(), p1: d.to_array(), c2: c.to_array() });
+                }
             }
             inventia_math::SketchCurve::Circle { center_idx, radius_mm, .. } => {
                 let center = sketch.points.get(*center_idx).copied().unwrap_or(DVec2::ZERO);
@@ -492,6 +499,7 @@ pub fn extract_path_segments_from_sketch(
                     p0: [center.x, center.y],
                     pmid: [*radius_mm, 0.0],
                     p1: [center.x, center.y],
+                    c2: [0.0; 2],
                 });
             }
         }
@@ -903,6 +911,7 @@ pub fn build_wire_from_polygon_loops(loops: &[Vec<DVec2>]) -> crate::sketch_loop
                 p0: [p0.x, p0.y],
                 pmid: [0.0, 0.0],
                 p1: [p1.x, p1.y],
+                c2: [0.0; 2],
             });
         }
         wire_seg_offsets.push(segs.len() as u32);
@@ -930,6 +939,7 @@ pub fn build_wire_with_circle_hole(outer_poly: &[DVec2], hole_radius: f64) -> cr
             p0: [p0.x, p0.y],
             pmid: [0.0, 0.0],
             p1: [p1.x, p1.y],
+            c2: [0.0; 2],
         });
     }
     wire_seg_offsets.push(segs.len() as u32);
@@ -941,6 +951,7 @@ pub fn build_wire_with_circle_hole(outer_poly: &[DVec2], hole_radius: f64) -> cr
             p0: [0.0, 0.0],
             pmid: [hole_radius, 1.0], // cw for hole
             p1: [0.0, 0.0],
+            c2: [0.0; 2],
         });
         wire_seg_offsets.push(segs.len() as u32);
     }

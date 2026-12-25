@@ -34,6 +34,8 @@
 #include <BRepTools.hxx>
 #include <BRep_Builder.hxx>
 #include <GC_MakeArcOfCircle.hxx>
+#include <Geom_BezierCurve.hxx>
+#include <TColgp_Array1OfPnt.hxx>
 #include <Standard_Failure.hxx>
 #include <TopoDS_Compound.hxx>
 #include <TopoDS_Shell.hxx>
@@ -309,6 +311,15 @@ extern "C" OcctShapeHandle* occt_curves(const OcctCurve3C* curves, size_t n, cha
             const OcctCurve3C& c = curves[i];
             if (c.kind == 2) {
                 edges.push_back({BRepBuilderAPI_MakeEdge(gp_Circ(gp_Ax2(pnt(c.a), dir(c.b), dir(c.c)), c.radius)).Edge(), c.tag});
+                continue;
+            }
+            if (c.kind == 3) {
+                TColgp_Array1OfPnt poles(1, 4);
+                poles(1) = pnt(c.a);
+                poles(2) = pnt(c.b);
+                poles(3) = pnt(c.c);
+                poles(4) = pnt(c.d);
+                edges.push_back({BRepBuilderAPI_MakeEdge(occ::handle<Geom_Curve>(new Geom_BezierCurve(poles))).Edge(), c.tag});
                 continue;
             }
             const gp_Pnt a = pnt(c.a), b = c.kind == 1 ? pnt(c.c) : pnt(c.b);

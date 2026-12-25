@@ -7,7 +7,7 @@ use inventia_protocol::{SketchData, SketchPlaneRef};
 use serde_json::Value;
 
 /// Shape list for the tool's description.
-pub const SHAPES_HELP: &str = r##"Shapes (mm, in the sketch plane's own x / y): {"rect": {"x": 0, "y": 0, "width": 40, "height": 20}} (x, y = lower left corner; or "center": [cx, cy] instead: then it stays centred when resized), {"circle": {"center": [20, 10], "diameter": 10}}, {"hole_circle": {"center": [0, 0], "radius": 25, "count": 6, "diameter": 5, "start_deg": 0}} (equal holes around a point), {"hole_grid": {"center": [0, 0], "columns": 2, "rows": 2, "dx": 60, "dy": 30, "diameter": 5}} (dx, dy = distance between neighbours), {"slot": {"from": [0, 0], "to": [20, 0], "width": 6}}, {"polygon": {"center": [0, 0], "sides": 6, "diameter": 20}} (corner to corner), {"polyline": {"points": [[0,0],[10,0,2],[10,5]], "closed": true}} (a third number rounds that corner with this radius, tangent to both lines), {"arc": {"center": [0,0], "start": [5,0], "end": [0,5], "ccw": true, "tangent": true}} (tangent: stays smooth where it meets the lines and arcs at its ends). Any shape takes "construction": true. Every size and position may be a formula with variables, e.g. "center": ["#width / 2", 10], so it moves along when a variable changes. Round the edges of a solid with a Fillet."##;
+pub const SHAPES_HELP: &str = r##"Shapes (mm, in the sketch plane's own x / y): {"rect": {"x": 0, "y": 0, "width": 40, "height": 20}} (x, y = lower left corner; or "center": [cx, cy] instead: then it stays centred when resized), {"circle": {"center": [20, 10], "diameter": 10}}, {"hole_circle": {"center": [0, 0], "radius": 25, "count": 6, "diameter": 5, "start_deg": 0}} (equal holes around a point), {"hole_grid": {"center": [0, 0], "columns": 2, "rows": 2, "dx": 60, "dy": 30, "diameter": 5}} (dx, dy = distance between neighbours), {"slot": {"from": [0, 0], "to": [20, 0], "width": 6}}, {"polygon": {"center": [0, 0], "sides": 6, "diameter": 20}} (corner to corner), {"polyline": {"points": [[0,0],[10,0,2],[10,5]], "closed": true}} (a third number rounds that corner with this radius, tangent to both lines), {"arc": {"center": [0,0], "start": [5,0], "end": [0,5], "ccw": true, "tangent": true}} (tangent: stays smooth where it meets the lines and arcs at its ends), {"spline": {"points": [[0,0],[10,4],[20,0]], "closed": false}} (a smooth curve through all points; closed: smooth all round. Ending it on its first point makes a closed outline with a sharp corner there, such as a wing section). Any shape takes "construction": true. Every size and position may be a formula with variables, e.g. "center": ["#width / 2", 10], so it moves along when a variable changes. Round the edges of a solid with a Fillet."##;
 
 /// Fields each shape takes.
 const FIELDS: &[(&str, &[&str])] = &[
@@ -18,6 +18,7 @@ const FIELDS: &[(&str, &[&str])] = &[
     ("slot", &["from", "to", "width"]),
     ("polygon", &["center", "sides", "diameter"]),
     ("polyline", &["points", "closed"]),
+    ("spline", &["points", "closed"]),
     ("arc", &["center", "start", "end", "ccw", "tangent"]),
 ];
 
@@ -238,11 +239,44 @@ impl Builder<'_> {
         Ok(())
     }
 
+    fn spline(&mut self, a: &Value) -> Result<(), String> {
+        let raw = a.get("points").and_then(Value::as_array).filter(|p| p.len() >= 2).ok_or("points needs at least two [x, y]")?;
+        let mut through: Vec<[Size; 2]> = Vec::with_capacity(raw.len());
+        for p in raw {
+            let p = p.as_array().filter(|p| p.len() == 2).ok_or("points must be [x, y]")?;
+            through.push([self.value(p.first(), "points")?, self.value(p.get(1), "points")?]);
+        }
+        let closed = a.get("closed").and_then(Value::as_bool).unwrap_or(false);
+        let same = |a: &[Size; 2], b: &[Size; 2]| (uv(a) - uv(b)).length() < 1e-6;
+        if closed && through.len() > 2 && same(&through[0], &through[through.len() - 1]) {
+            through.pop();
+        }
+        if through.windows(2).any(|w| same(&w[0], &w[1])) {
+            return Err("two points in a row are the same".into());
+        }
+        if closed && through.len() < 3 {
+            return Err("a closed spline needs at least three points".into());
+        }
+        let pts: Vec<usize> = through.iter().map(|p| self.point(uv(p))).collect();
+        let first = self.id();
+        let spans = inventia_math::spline_through(&pts, closed, first);
+        for _ in 1..spans.len() {
+            self.id();
+        }
+        self.s.curves.extend(spans);
+        if through.iter().any(is_formula) {
+            for (i, at) in pts.into_iter().zip(&through) {
+                self.place(i, at)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Tangent constraints of the arcs that asked for them, with whatever meets their ends.
     fn smooth_arcs(&mut self) {
         let ends = |c: &SketchCurve| match *c {
             SketchCurve::Line { id, start_idx, end_idx } | SketchCurve::Arc { id, start_idx, end_idx, .. } => Some((id, [start_idx, end_idx])),
-            SketchCurve::Circle { .. } => None,
+            SketchCurve::Circle { .. } | SketchCurve::Spline { .. } => None,
         };
         let mut done: Vec<(u32, u32)> = Vec::new();
         for arc in std::mem::take(&mut self.smooth) {
@@ -355,6 +389,7 @@ impl Builder<'_> {
                     }
                 }
             }
+            "spline" => self.spline(a)?,
             "polyline" => {
                 self.polyline(a)?;
             }
@@ -377,7 +412,7 @@ impl Builder<'_> {
                     self.place(end_idx, &to)?;
                 }
             }
-            other => return Err(format!("unknown shape {other:?} (rect, circle, hole_circle, hole_grid, slot, polygon, polyline, arc)")),
+            other => return Err(format!("unknown shape {other:?} (rect, circle, hole_circle, hole_grid, slot, polygon, polyline, spline, arc)")),
         }
         Ok(())
     }

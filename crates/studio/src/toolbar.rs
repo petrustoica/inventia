@@ -100,6 +100,7 @@ const SKETCH: &[Tool] = &[
         }),
         |s| s.active_sketch.as_ref().is_some_and(|sk| sk.construction_mode),
     ),
+    draw_tool!("More shapes", "Spline", "B", Spline, "A smooth curve through the points you click; click the last point again to end it, the first one to close it"),
     draw_tool!("More shapes", "Slot", "", Slot, "Click both ends of the slot, then its width"),
     draw_tool!("More shapes", "Polygon", "", Polygon, "Click the center, then a corner"),
     draw_tool!("More shapes", "Center arc", "A A", CenterPointArc, "Click the center, the start, then the end"),

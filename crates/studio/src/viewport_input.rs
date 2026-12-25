@@ -2710,6 +2710,9 @@ pub fn handle_shortcut(
             KeyCode::KeyO => {
                 if let Some(sk) = &mut ui_state.active_sketch { sk.set_tool(SketchTool::Offset); }
             }
+            KeyCode::KeyB => {
+                if let Some(sk) = &mut ui_state.active_sketch { sk.set_tool(SketchTool::Spline); }
+            }
             KeyCode::KeyL => {
                 if let Some(sk) = &mut ui_state.active_sketch { sk.set_tool(SketchTool::Line); }
             }

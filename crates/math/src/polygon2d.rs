@@ -221,7 +221,7 @@ pub fn extract_sketch_regions_full(
                     }
                 }
             }
-            SketchCurve::Arc { .. } => {
+            SketchCurve::Arc { .. } | SketchCurve::Spline { .. } => {
                 let poly = curve.sample_polyline(&pts_snapped, 64);
                 for w in poly.windows(2) { raw_segs.push((w[0], w[1])); }
             }
