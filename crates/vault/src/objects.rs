@@ -53,7 +53,15 @@ pub(crate) fn to_json<T: Serialize>(v: &T) -> VaultResult<Vec<u8>> {
 }
 
 pub(crate) fn from_json<'a, T: Deserialize<'a>>(bytes: &'a [u8], what: &str) -> VaultResult<T> {
-    serde_json::from_slice(bytes).map_err(|e| VaultError::Serde(format!("malformed {what} object: {e}")))
+    serde_json::from_slice(bytes).map_err(|e| {
+        // A kind of feature, tab or value this version does not know.
+        let newer = e.is_data() && e.to_string().starts_with("unknown variant");
+        VaultError::Serde(if newer {
+            format!("This document was made with a newer Inventia. Update Inventia to open it ({what}: {e})")
+        } else {
+            format!("malformed {what} object: {e}")
+        })
+    })
 }
 
 pub(crate) fn parse_feature(bytes: &[u8]) -> VaultResult<FeatureNode> {

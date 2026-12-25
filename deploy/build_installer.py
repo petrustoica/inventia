@@ -42,6 +42,7 @@ from _common import (  # noqa: E402
     occt_bin_dir,
     occt_root,
     run,
+    sha256_of,
     size_mb,
     stage_documents,
     target_dir,
@@ -82,6 +83,7 @@ FunctionEnd
 
 NSI_TEMPLATE = r"""Unicode true
 !include "MUI2.nsh"
+!include "FileFunc.nsh"
 
 !define APP_NAME "Inventia CAD"
 !define APP_VERSION "@VERSION@"
@@ -115,6 +117,15 @@ ShowInstDetails nevershow
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
+
+; "/S /RESTART": how Inventia updates itself.
+Function .onInstSuccess
+  ${GetParameters} $R0
+  ClearErrors
+  ${GetOptions} $R0 "/RESTART" $R1
+  IfErrors +2 0
+  Exec '"$INSTDIR\inventia-client.exe"'
+FunctionEnd
 
 Section "Inventia CAD (required)" SecMain
   SectionIn RO
@@ -192,6 +203,13 @@ def write_manifest(dist: Path, version: str) -> None:
     log("Wrote version.json")
 
 
+def write_checksums(dist: Path, names: list[str]) -> None:
+    """`<file>.sha256` next to each file that Inventia downloads to update itself."""
+    for name in names:
+        (dist / f"{name}.sha256").write_text(f"{sha256_of(dist / name)}  {name}\n", encoding="ascii")
+        log(f"Wrote {name}.sha256")
+
+
 def resolve_version(cli: str | None) -> str:
     if cli:
         return cli
@@ -246,6 +264,7 @@ def main() -> None:
         dist.mkdir(parents=True, exist_ok=True)
         package_linux.package(dist, cargo_build_release(), args.download_appimagetool)
         write_manifest(dist, version)
+        write_checksums(dist, [n for n in (package_linux.APPIMAGE_NAME, package_linux.TARBALL_NAME) if (dist / n).is_file()])
         for f in sorted(p for p in dist.iterdir() if p.is_file()):
             log(f"  - {f.name} ({size_mb(f)})")
         return
@@ -298,6 +317,7 @@ def main() -> None:
         run([str(makensis), "/V2", str(nsi)])
         if not installer.is_file():
             fail(f"NSIS finished but {installer} was not created")
+        write_checksums(dist, [installer.name])
         nsi.unlink()
         log(f"Created {installer.name} ({size_mb(installer)})")
     else:

@@ -33,6 +33,19 @@ class RenderNsi(unittest.TestCase):
         self.assertLess(install, text.index("File /r"))
         self.assertLess(uninstall, text.index('RMDir /r "$INSTDIR"'))
 
+    def test_an_update_starts_inventia_again(self):
+        text = self.render(True)
+        self.assertIn('"/RESTART"', text)
+        self.assertIn("Function .onInstSuccess", text)
+
+    def test_checksums_are_written_next_to_the_files(self):
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as t:
+            (Path(t) / "a.exe").write_bytes(b"abc")
+            bi.write_checksums(Path(t), ["a.exe"])
+            self.assertEqual((Path(t) / "a.exe.sha256").read_text().split(), [hashlib.sha256(b"abc").hexdigest(), "a.exe"])
+
     def test_server_shortcut_only_when_staged(self):
         self.assertIn("Inventia Server.lnk", self.render(True))
         self.assertNotIn("Inventia Server.lnk", self.render(False))

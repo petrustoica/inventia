@@ -136,10 +136,7 @@ fn gateway_sign_in(stream: &mut NetStream, auth: &GatewayAuth) -> Result<(String
     loop {
         match read_frame::<_, ServerResponse>(stream).map_err(link)? {
             ServerResponse::Pong { protocol_version, .. } if protocol_version != inventia_protocol::WIRE_PROTOCOL_VERSION => {
-                return Err(SignInError::Refused(format!(
-                    "Node build mismatch (node protocol {protocol_version}, client {})",
-                    inventia_protocol::WIRE_PROTOCOL_VERSION
-                )));
+                return Err(SignInError::Refused(inventia_protocol::other_version(protocol_version, inventia_protocol::WIRE_PROTOCOL_VERSION)));
             }
             ServerResponse::Pong { .. } => break,
             ServerResponse::Error { message } => return Err(SignInError::Refused(message)),

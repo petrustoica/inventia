@@ -59,10 +59,8 @@ pub fn default_window_height() -> u32 {
     860
 }
 
-/// The `version.json` of the latest GitHub release (`.github/workflows/release.yml` uploads it;
-/// repository as `deploy/build_installer.py` `DEFAULT_REPOSITORY`).
 pub fn default_update_url() -> String {
-    "https://github.com/petrustoica/inventia/releases/latest/download/version.json".to_string()
+    crate::updater::DEFAULT_MANIFEST_URL.to_string()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -247,14 +245,10 @@ pub struct LauncherState {
     pub live_tab_count: usize,
     pub live_clients: u32,
     pub last_autosave: Instant,
-    /// Last update-check answer shown in Settings.
-    pub update_status: Option<UpdateCheck>,
-    /// Update check running on its worker thread.
-    pub update_pending: Option<std::sync::mpsc::Receiver<UpdateCheck>>,
     /// The performance window was asked for.
     pub open_profiler: bool,
-    /// Startup update check running on its worker thread; `None` once answered.
-    pub startup_update_pending: Option<std::sync::mpsc::Receiver<Option<UpdateNotice>>>,
+    /// Newer releases: found, downloaded and installed.
+    pub updates: crate::updater::Updater,
 }
 
 impl LauncherState {
@@ -281,10 +275,8 @@ impl LauncherState {
             live_tab_count: 0,
             live_clients: 0,
             last_autosave: Instant::now(),
-            update_status: None,
-            update_pending: None,
+            updates: crate::updater::Updater::new(env!("CARGO_PKG_VERSION"), crate::updater::InstallKind::of_this_program(), cache_dir().map(|d| d.join("updates"))),
             open_profiler: false,
-            startup_update_pending: None,
         }
     }
 
@@ -295,38 +287,6 @@ impl LauncherState {
         };
         if let Ok(json) = serde_json::to_string_pretty(&cfg) {
             platform::store_settings(&json);
-        }
-    }
-
-    /// Starts the once-per-start update check on a worker thread. Nothing starts when
-    /// the manifest URL is unset; a failed check (offline) is silent.
-    pub fn start_startup_update_check(&mut self, current: &str) {
-        let url = self.settings.update_manifest_url.trim().to_string();
-        if url.is_empty() || platform::IS_WEB {
-            self.startup_update_pending = None;
-            return;
-        }
-        let (tx, rx) = std::sync::mpsc::channel();
-        let current = current.to_string();
-        let spawned = std::thread::Builder::new().name("startup-update-check".into()).spawn(move || {
-            let _ = tx.send(startup_update_notice(&url, &current, fetch_release));
-        });
-        self.startup_update_pending = spawned.is_ok().then_some(rx);
-    }
-
-    /// The startup check's notice, once, when it found a newer release (poll every frame).
-    pub fn poll_startup_update(&mut self) -> Option<UpdateNotice> {
-        let rx = self.startup_update_pending.as_ref()?;
-        match rx.try_recv() {
-            Ok(notice) => {
-                self.startup_update_pending = None;
-                notice
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => None,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.startup_update_pending = None;
-                None
-            }
         }
     }
 
@@ -523,41 +483,9 @@ impl LauncherState {
                         ui.text_edit_singleline(&mut self.settings.update_manifest_url);
                     });
 
-                    ui.horizontal(|ui| {
-                        let checking = self.update_pending.is_some();
-                        if ui.add_enabled(!checking, egui::Button::new("Check for Updates")).clicked() {
-                            self.update_status = None;
-                            self.update_pending =
-                                Some(spawn_update_check(self.settings.update_manifest_url.trim().to_string(), env!("CARGO_PKG_VERSION").to_string()));
-                        }
-                        if let Some(c_dir) = cache_dir() {
-                            ui.label(RichText::new(format!("Cache: {}", c_dir.display())).font(FontId::monospace(10.0)).color(Color32::GRAY));
-                        }
-                    });
-
-                    if let Some(rx) = &self.update_pending {
-                        match rx.try_recv() {
-                            Ok(result) => {
-                                self.update_status = Some(result);
-                                self.update_pending = None;
-                            }
-                            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                                ui.label(RichText::new("Checking for updates...").color(Color32::GRAY));
-                                ctx.request_repaint_after(std::time::Duration::from_millis(100));
-                            }
-                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                                self.update_status = Some(UpdateCheck::Failed("the check stopped".into()));
-                                self.update_pending = None;
-                            }
-                        }
-                    }
-                    if let Some(result) = &self.update_status {
-                        let color = match result {
-                            UpdateCheck::UpToDate { .. } => Color32::from_rgb(140, 220, 160),
-                            UpdateCheck::Available { .. } => Color32::from_rgb(100, 180, 255),
-                            UpdateCheck::Failed(_) => Color32::from_rgb(255, 180, 80),
-                        };
-                        ui.label(RichText::new(result.message()).color(color));
+                    self.updates.draw_settings(ui, &self.settings.update_manifest_url);
+                    if let Some(c_dir) = cache_dir() {
+                        ui.label(RichText::new(format!("Cache: {}", c_dir.display())).font(FontId::monospace(10.0)).color(Color32::GRAY));
                     }
 
                     ui.add_space(8.0);
@@ -719,152 +647,6 @@ pub fn pick_save_drawing_dialog(default_name: &str, format: inventia_protocol::D
     platform::save_dialog(&FileKind { title: "Export Drawing", name: filter, extensions: &[ext] }, &format!("{base}.{ext}"))
 }
 
-/// Outcome of an update check.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum UpdateCheck {
-    UpToDate { current: String },
-    Available { latest: String },
-    Failed(String),
-}
-
-impl UpdateCheck {
-    pub fn message(&self) -> String {
-        match self {
-            UpdateCheck::UpToDate { current } => format!("Inventia v{current} is up to date"),
-            UpdateCheck::Available { latest } => format!("Update available {latest}"),
-            UpdateCheck::Failed(why) => format!("Could not check for updates ({why})"),
-        }
-    }
-}
-
-/// Release manifest (`version.json`, written by `deploy/build_installer.py`): `version` and
-/// the download links are read.
-#[derive(Deserialize)]
-struct ReleaseManifest {
-    version: String,
-    #[serde(default)]
-    installer_url: Option<String>,
-    #[serde(default)]
-    portable_url: Option<String>,
-}
-
-/// Where a release can be downloaded when the manifest names no file.
-pub const RELEASES_PAGE_URL: &str = "https://github.com/petrustoica/inventia/releases/latest";
-
-/// The latest release as the manifest describes it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReleaseInfo {
-    pub version: String,
-    /// `installer_url`, else `portable_url`.
-    pub download_url: Option<String>,
-}
-
-/// A newer release found by the startup check, shown as a toast.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UpdateNotice {
-    pub latest: String,
-    pub current: String,
-    pub download_url: String,
-}
-
-impl UpdateNotice {
-    pub fn text(&self) -> String {
-        format!("Inventia {} is available (you have {}).", self.latest, self.current)
-    }
-}
-
-/// Startup decision: `None` when the URL is unset (`fetch` is not called), the
-/// fetch fails (offline: silent) or the release is not newer than `current`.
-pub fn startup_update_notice(
-    url: &str,
-    current: &str,
-    fetch: impl FnOnce(&str) -> Result<ReleaseInfo, String>,
-) -> Option<UpdateNotice> {
-    let url = url.trim();
-    if url.is_empty() {
-        return None;
-    }
-    let release = match fetch(url) {
-        Ok(r) => r,
-        Err(e) => {
-            log::info!("startup update check skipped: {e}");
-            return None;
-        }
-    };
-    let (latest, installed) = (parse_version(&release.version)?, parse_version(current)?);
-    (latest > installed).then(|| UpdateNotice {
-        latest: release.version.trim().trim_start_matches('v').to_string(),
-        current: current.to_string(),
-        download_url: release.download_url.unwrap_or_else(|| RELEASES_PAGE_URL.to_string()),
-    })
-}
-
-/// `"1.2.3"`, `"v1.2.3"`, `"1.2.3-rc1"` -> `[1, 2, 3]` (pre-release / build suffixes are ignored).
-fn parse_version(v: &str) -> Option<Vec<u64>> {
-    let core = v.trim().trim_start_matches('v').split(['-', '+']).next()?;
-    let parts: Option<Vec<u64>> = core.split('.').map(|p| p.parse().ok()).collect();
-    parts.filter(|p| !p.is_empty())
-}
-
-/// Fetches the release manifest at `url` and compares its version with `current`.
-/// Blocking (network): call it off the UI thread ([`spawn_update_check`]).
-pub fn check_for_updates(url: &str, current: &str) -> UpdateCheck {
-    let release = match fetch_release(url) {
-        Ok(r) => r,
-        Err(e) => return UpdateCheck::Failed(e),
-    };
-    let (Some(latest), Some(installed)) = (parse_version(&release.version), parse_version(current)) else {
-        return UpdateCheck::Failed(format!("invalid manifest: version {:?}", release.version));
-    };
-    if latest > installed {
-        UpdateCheck::Available { latest: release.version.trim().trim_start_matches('v').to_string() }
-    } else {
-        UpdateCheck::UpToDate { current: current.to_string() }
-    }
-}
-
-/// A browser always loads the version its server has.
-#[cfg(target_arch = "wasm32")]
-pub fn fetch_release(_url: &str) -> Result<ReleaseInfo, String> {
-    Err("the web app updates with its server".into())
-}
-
-/// Fetches and parses the release manifest at `url`. Blocking (network).
-#[cfg(not(target_arch = "wasm32"))]
-pub fn fetch_release(url: &str) -> Result<ReleaseInfo, String> {
-    let config = ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(15)))
-        .http_status_as_error(false)
-        .build();
-    let agent = ureq::Agent::new_with_config(config);
-    let mut resp = agent.get(url).call().map_err(|e| e.to_string())?;
-    let status = resp.status().as_u16();
-    if !(200..300).contains(&status) {
-        return Err(format!("HTTP {status}"));
-    }
-    let body = resp.body_mut().with_config().limit(64 * 1024).read_to_string().map_err(|e| e.to_string())?;
-    let manifest: ReleaseManifest = serde_json::from_str(&body).map_err(|e| format!("invalid manifest: {e}"))?;
-    let non_empty = |u: Option<String>| u.map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
-    Ok(ReleaseInfo {
-        version: manifest.version,
-        download_url: non_empty(manifest.installer_url).or_else(|| non_empty(manifest.portable_url)),
-    })
-}
-
-/// Runs [`check_for_updates`] on a worker thread; the Settings window polls the receiver.
-pub fn spawn_update_check(url: String, current: String) -> std::sync::mpsc::Receiver<UpdateCheck> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let spawned = std::thread::Builder::new().name("update-check".into()).spawn(move || {
-        let _ = tx.send(check_for_updates(&url, &current));
-    });
-    if let Err(e) = spawned {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let _ = tx.send(UpdateCheck::Failed(e.to_string()));
-        return rx;
-    }
-    rx
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -892,84 +674,6 @@ mod tests {
             assert_eq!(user_dir(UserDirKind::Cache), xdg("XDG_CACHE_HOME", ".cache"));
             assert_eq!(user_dir(UserDirKind::Data), xdg("XDG_DATA_HOME", ".local/share"));
         }
-    }
-
-    /// A local HTTP server answering every request with `status` and `body`; returns its URL.
-    fn serve(status: &'static str, body: &'static str) -> String {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { return };
-                let mut buf = [0u8; 4096];
-                let mut req = Vec::new();
-                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
-                    match stream.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => req.extend_from_slice(&buf[..n]),
-                    }
-                }
-                let resp = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(resp.as_bytes());
-            }
-        });
-        format!("http://{addr}/version.json")
-    }
-
-    /// The check reports what the endpoint really says.
-    #[test]
-    fn update_check_reports_the_endpoint_answer() {
-        let missing = serve("404 Not Found", "Not Found");
-        assert_eq!(check_for_updates(&missing, "1.0.0").message(), "Could not check for updates (HTTP 404)");
-
-        let newer = serve("200 OK", r#"{"version": "1.2.0", "release_date": "2026-11-30T10:00:00Z"}"#);
-        assert_eq!(check_for_updates(&newer, "1.0.0"), UpdateCheck::Available { latest: "1.2.0".into() });
-        assert_eq!(check_for_updates(&newer, "1.0.0").message(), "Update available 1.2.0");
-
-        let same = serve("200 OK", r#"{"version": "1.0.0"}"#);
-        assert_eq!(check_for_updates(&same, "1.0.0"), UpdateCheck::UpToDate { current: "1.0.0".into() });
-        assert_eq!(check_for_updates(&same, "1.0.0").message(), "Inventia v1.0.0 is up to date");
-        assert_eq!(check_for_updates(&same, "1.10.0"), UpdateCheck::UpToDate { current: "1.10.0".into() }, "an older release is no update");
-
-        let bad = serve("200 OK", "<html>not json</html>");
-        let r = check_for_updates(&bad, "1.0.0");
-        assert!(matches!(r, UpdateCheck::Failed(_)), "{r:?}");
-        assert!(r.message().starts_with("Could not check for updates (invalid manifest"), "{}", r.message());
-
-        let no_version = serve("200 OK", r#"{"version": "latest"}"#);
-        assert!(matches!(check_for_updates(&no_version, "1.0.0"), UpdateCheck::Failed(_)));
-
-        // Nothing listening.
-        let closed = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            format!("http://{}/version.json", l.local_addr().unwrap())
-        };
-        assert!(matches!(check_for_updates(&closed, "1.0.0"), UpdateCheck::Failed(_)));
-    }
-
-    /// The Settings button runs the check on a worker thread and shows its answer.
-    #[test]
-    fn settings_check_for_updates_shows_the_answer() {
-        let mut l = LauncherState::load();
-        l.settings_open = true;
-        l.settings.update_manifest_url = serve("404 Not Found", "");
-        let mut h = UiHarness::with_size(1600.0, 1400.0);
-        let mut draw = |ctx: &egui::Context| {
-            l.draw_settings_modal(ctx);
-        };
-        h.settle(&mut draw);
-        h.click_exact_text("Check for Updates", &mut draw);
-        let t0 = Instant::now();
-        while !h.has_text("Could not check for updates (HTTP 404)") && t0.elapsed() < std::time::Duration::from_secs(10) {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            h.frame(Vec::new(), &mut draw);
-        }
-        assert!(h.has_text("Could not check for updates (HTTP 404)"), "{:?}", h.texts_with_rects());
-        assert!(!h.has_text("is up to date"));
     }
 
     fn launcher_with_gpus() -> LauncherState {
@@ -1015,82 +719,5 @@ mod tests {
             l.draw_settings_modal(ctx);
         });
         assert!(h.has_text("was not found"));
-    }
-
-    fn release(version: &str, url: Option<&str>) -> Result<ReleaseInfo, String> {
-        Ok(ReleaseInfo { version: version.into(), download_url: url.map(str::to_string) })
-    }
-
-    /// The startup decision. No URL: nothing is fetched; offline / a bad answer: silent;
-    /// a newer release: its version and download link.
-    #[test]
-    fn startup_update_notice_decides_silently_unless_newer() {
-        let mut fetched = false;
-        assert_eq!(startup_update_notice("  ", "1.0.0", |_| { fetched = true; release("9.0.0", None) }), None);
-        assert!(!fetched, "an unset URL is never fetched");
-        assert_eq!(startup_update_notice("http://x/version.json", "1.0.0", |_| Err("offline".into())), None);
-        assert_eq!(startup_update_notice("http://x/version.json", "1.2.0", |_| release("1.2.0", None)), None);
-        assert_eq!(startup_update_notice("http://x/version.json", "1.10.0", |_| release("1.9.0", None)), None);
-        assert_eq!(startup_update_notice("http://x/version.json", "1.0.0", |_| release("latest", None)), None);
-        let n = startup_update_notice("http://x/version.json", "1.0.0", |u| {
-            assert_eq!(u, "http://x/version.json");
-            release("v1.2.0", Some("https://example.invalid/Inventia-Setup-x64.exe"))
-        })
-        .expect("a newer release is announced");
-        assert_eq!(n.latest, "1.2.0");
-        assert_eq!(n.download_url, "https://example.invalid/Inventia-Setup-x64.exe");
-        assert!(n.text().contains("1.2.0") && n.text().contains("1.0.0"), "{}", n.text());
-        let n = startup_update_notice("http://x/version.json", "1.0.0", |_| release("1.2.0", None)).unwrap();
-        assert_eq!(n.download_url, RELEASES_PAGE_URL, "no link in the manifest: the releases page");
-    }
-
-    /// The startup check runs on a worker thread, once, and reads the manifest's
-    /// installer link; an unset URL starts nothing.
-    #[test]
-    fn startup_update_check_runs_off_the_ui_thread_and_reports_a_newer_release() {
-        let mut l = LauncherState::load();
-        l.settings.update_manifest_url = String::new();
-        l.start_startup_update_check(env!("CARGO_PKG_VERSION"));
-        assert!(l.startup_update_pending.is_none(), "unset URL: no check");
-
-        l.settings.update_manifest_url =
-            serve("200 OK", r#"{"version": "999.0.0", "installer_url": "https://example.invalid/setup.exe"}"#);
-        l.start_startup_update_check("1.0.0");
-        assert!(l.startup_update_pending.is_some());
-        let t0 = Instant::now();
-        let mut notice = None;
-        while notice.is_none() && t0.elapsed() < std::time::Duration::from_secs(10) {
-            notice = l.poll_startup_update();
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        let n = notice.expect("notice from the worker");
-        assert_eq!((n.latest.as_str(), n.download_url.as_str()), ("999.0.0", "https://example.invalid/setup.exe"));
-        assert!(l.startup_update_pending.is_none() && l.poll_startup_update().is_none(), "reported once");
-
-        // Offline: nothing is reported.
-        l.settings.update_manifest_url = {
-            let c = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            format!("http://{}/version.json", c.local_addr().unwrap())
-        };
-        l.start_startup_update_check("1.0.0");
-        let t0 = Instant::now();
-        while l.startup_update_pending.is_some() && t0.elapsed() < std::time::Duration::from_secs(10) {
-            assert!(l.poll_startup_update().is_none());
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(l.startup_update_pending.is_none());
-    }
-
-    /// The notice is a toast with the version and a download link that stays until
-    /// dismissed.
-    #[test]
-    fn startup_update_toast_shows_version_and_download_link() {
-        let mut cloud = crate::collab::state::CloudState::new();
-        let n = UpdateNotice { latest: "1.2.0".into(), current: "1.0.0".into(), download_url: "https://example.invalid/setup.exe".into() };
-        cloud.toast_link(crate::collab::state::ToastKind::Info, n.text(), n.download_url.clone());
-        let mut h = UiHarness::new();
-        h.settle(|ctx| crate::collab::toasts::draw_toasts(ctx, &mut cloud));
-        assert!(h.has_text("1.2.0") && h.has_text("Download"), "{:?}", h.texts_with_rects());
-        assert_eq!(cloud.toasts[0].link.as_deref(), Some("https://example.invalid/setup.exe"));
     }
 }

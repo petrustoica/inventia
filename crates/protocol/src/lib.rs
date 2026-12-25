@@ -23,6 +23,15 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Start of the error for a server whose TLS certificate changed since it was first trusted.
 pub const PIN_MISMATCH_PREFIX: &str = "TLS CERTIFICATE MISMATCH";
 pub const APP_VERSION_LABEL: &str = concat!("v", env!("CARGO_PKG_VERSION"), " alpha");
+/// What to do when a server speaks another protocol version than this program.
+pub fn other_version(server: u32, mine: u32) -> String {
+    if server > mine {
+        format!("The server runs a newer Inventia: update this one (Settings, Check for Updates). Protocol {server}, here {mine}")
+    } else {
+        format!("The server runs an older Inventia: update the server, then connect again. Protocol {server}, here {mine}")
+    }
+}
+
 /// Where the source code is: the AGPL asks to offer it to users of a network service.
 pub const SOURCE_URL: &str = "https://github.com/petrustoica/inventia";
 

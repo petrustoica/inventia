@@ -120,9 +120,7 @@ impl StudioApp {
         pump: Option<Box<dyn FnMut()>>,
         #[cfg(target_arch = "wasm32")] web: WebStart,
     ) -> Self {
-        let mut launcher = LauncherState::load();
-        // Once per start, off the UI thread; silent when offline or the URL is unset.
-        launcher.start_startup_update_check(env!("CARGO_PKG_VERSION"));
+        let launcher = LauncherState::load();
         let mut ui_state = ClientUiState::new(server_addr);
         ui_state.cloud.in_browser = crate::platform::IS_WEB;
         let camera = OrbitCamera {
@@ -231,10 +229,8 @@ impl StudioApp {
                     match resp {
                         ServerResponse::Pong { kernel_version, protocol_version } => {
                             if protocol_version != inventia_protocol::WIRE_PROTOCOL_VERSION {
-                                self.ui_state.status_banner = format!(
-                                    "Node build mismatch (node protocol {protocol_version}, client {}): restart / upgrade inventia-server",
-                                    inventia_protocol::WIRE_PROTOCOL_VERSION
-                                );
+                                self.ui_state.status_banner = inventia_protocol::other_version(protocol_version, inventia_protocol::WIRE_PROTOCOL_VERSION);
+                                self.launcher.updates.check(&self.launcher.settings.update_manifest_url, true);
                                 self.ui_state.connected = false;
                             }
                             self.ui_state.snapshot.kernel_version = kernel_version;
@@ -841,10 +837,8 @@ impl ApplicationHandler<()> for StudioApp {
         let watch = self.watch.clone();
         let _busy = watch.busy("answers of the server");
         self.drain_network();
-        if let Some(notice) = self.launcher.poll_startup_update() {
-            self.ui_state.cloud.toast_link(collab::state::ToastKind::Info, notice.text(), notice.download_url);
-            self.needs_redraw = true;
-        }
+        let LauncherState { updates, settings, .. } = &mut self.launcher;
+        self.needs_redraw |= updates.poll(&settings.update_manifest_url);
         self.fire_long_press();
         let active_drag = self.lmb_down || self.rmb_down || self.mmb_down || self.ui_state.gizmo_drag.is_some() || self.ui_state.active_direct_instance_drag.is_some();
         let egui_delay = self.gpu.as_ref().map(|g| g.last_egui_repaint_delay).unwrap_or(std::time::Duration::from_secs(5));
@@ -1230,6 +1224,7 @@ impl ApplicationHandler<()> for StudioApp {
                         }
                     }
                     collab::draw_global(ctx, &mut self.ui_state.cloud, &self.ui_state.snapshot, &self.rpc);
+                    self.launcher.updates.draw_window(ctx);
                     if let Some(s) = self.launcher.draw_settings_modal(ctx) {
                         self.camera.orthographic = s.default_orthographic;
                         next_vsync = Some(s.vsync);

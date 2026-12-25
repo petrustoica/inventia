@@ -59,6 +59,7 @@ jobs:
           generate_release_notes: true
           files: |
             dist/Inventia-Setup-x64.exe
+            dist/Inventia-Setup-x64.exe.sha256
             dist/Inventia-Portable-win64.zip
             dist/version.json
         env:
@@ -116,6 +117,7 @@ jobs:
           prerelease: false
           files: |
             dist/Inventia-x86_64.AppImage
+            dist/Inventia-x86_64.AppImage.sha256
             dist/Inventia-Portable-linux-x64.tar.gz
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

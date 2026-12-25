@@ -310,9 +310,7 @@ impl AccountHost {
             match conn.request(hello, REQUEST_TIMEOUT).map_err(VerifyError::Unavailable)? {
                 SyncReplyBody::Welcome { protocol_version, .. } if protocol_version == CLOUD_PROTOCOL_VERSION => {}
                 SyncReplyBody::Welcome { protocol_version, .. } => {
-                    return Err(VerifyError::Unavailable(format!(
-                        "protocol mismatch (hub v{protocol_version}, this server v{CLOUD_PROTOCOL_VERSION})"
-                    )));
+                    return Err(VerifyError::Unavailable(inventia_protocol::other_version(protocol_version, CLOUD_PROTOCOL_VERSION)));
                 }
                 other => return Err(VerifyError::Unavailable(reply_message(&other))),
             }

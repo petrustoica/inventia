@@ -27,6 +27,7 @@ mod gpu_host;
 mod hover_list;
 mod inspector_panels;
 mod launcher;
+mod updater;
 mod logo;
 mod frame_log;
 mod profiler_window;

@@ -850,9 +850,7 @@ fn handle_connection(hub: &Arc<Hub>, tcp: TcpStream) {
                         sync_req.req_id,
                         SyncReplyBody::Error {
                             code: SyncErrorCode::ProtocolMismatch,
-                            message: format!(
-                                "hub speaks cloud protocol {CLOUD_PROTOCOL_VERSION}, node speaks {protocol_version}"
-                            ),
+                            message: inventia_protocol::other_version(CLOUD_PROTOCOL_VERSION, *protocol_version),
                         },
                     );
                     break;

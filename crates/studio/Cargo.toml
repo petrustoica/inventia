@@ -33,10 +33,11 @@ inventia-assistant = { workspace = true, features = ["chat"] }
 egui-winit.workspace = true
 pollster.workspace = true
 rfd = { workspace = true }
-# Settings "Check for Updates": blocking HTTPS GET of the release version.json, run on a
-# worker thread. ureq 3.5.2 (+ ureq-proto 0.7.1, base64 0.23.1, utf8-zero 0.8.1): MIT OR
+# Updates (`updater.rs`): blocking HTTPS GETs on worker threads. ureq 3.5.2 (+ ureq-proto 0.7.1, base64 0.23.1, utf8-zero 0.8.1): MIT OR
 # Apache-2.0; TLS through the workspace's rustls 0.23 (ring) + webpki-roots 1.
 ureq = { version = "3.5", default-features = false, features = ["rustls"] }
+# Checksum of a downloaded update. MIT OR Apache-2.0, already in the tree.
+sha2 = "0.10"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # Without `net` (rustls / ring / sockets): does not build for wasm32-unknown-unknown.

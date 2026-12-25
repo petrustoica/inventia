@@ -2056,7 +2056,7 @@ fn run_remote(mgr: Arc<SyncManager>, remote: Arc<Remote>) {
                     mgr.set_state(
                         &remote,
                         RemoteConnState::Unreachable {
-                            message: format!("protocol mismatch (server v{protocol_version}, node v{CLOUD_PROTOCOL_VERSION})"),
+                            message: inventia_protocol::other_version(protocol_version, CLOUD_PROTOCOL_VERSION),
                         },
                     );
                     conn.close();
