@@ -156,8 +156,8 @@ impl Memo {
         Self { cache: crate::cache::shared(), ..Self::default() }
     }
 
-    /// Runs one rebuild with this memo.
-    pub(crate) fn during<T>(&mut self, rebuild: impl FnOnce() -> T) -> T {
+    /// Runs one rebuild (or other work) with this memo.
+    pub fn during<T>(&mut self, rebuild: impl FnOnce() -> T) -> T {
         self.rebuild += 1;
         let mine = std::mem::take(self);
         let outer = ACTIVE.with(|a| a.borrow_mut().replace(mine));

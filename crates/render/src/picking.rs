@@ -10,6 +10,7 @@ use inventia_protocol::{
 };
 
 use crate::camera::OrbitCamera;
+use crate::scene_pick::ScreenProjector;
 
 pub type PartSummary = PartBody;
 
@@ -161,6 +162,31 @@ pub fn pick_assembly_face(
     best
 }
 
+/// Something near the cursor: `at` in the world, lowest `score` is best.
+struct Near<T> {
+    item: T,
+    at: DVec3,
+    score: f64,
+}
+
+/// The best candidate no face hides. Only the best few are tested: far out, a whole machine lies
+/// within the tolerance, and each test goes through every triangle.
+fn nearest_visible<T>(mut near: Vec<Near<T>>, ro: DVec3, depth_tol: f64, face_distance: impl Fn(DVec3) -> Option<f64>) -> Option<T> {
+    near.sort_by(|a, b| a.score.total_cmp(&b.score));
+    near.into_iter()
+        .take(crate::scene_pick::MAX_OCCLUSION_TESTS)
+        .find(|n| {
+            let d = n.at - ro;
+            face_distance(d.normalize_or_zero()).is_none_or(|t| t + depth_tol >= d.length())
+        })
+        .map(|n| n.item)
+}
+
+/// Distance to the first face of visible `parts` along a ray.
+fn parts_distance(parts: &[PartBody], ro: DVec3, rd: DVec3) -> Option<f64> {
+    parts.iter().filter(|p| p.visible).filter_map(|p| pick_brep_face(&p.mesh, ro, rd)).map(|h| h.distance_mm).min_by(f64::total_cmp)
+}
+
 /// Picks the closest visible 3D B-Rep edge within `pixel_tol` screen pixels,
 /// rejecting edges occluded behind solid faces.
 pub fn pick_brep_edge(
@@ -183,11 +209,8 @@ pub fn pick_brep_edge(
 
     let depth_tol = (camera.distance_mm as f64 * 0.002).clamp(0.12, 0.65);
 
-    struct BestEdge {
-        hit: EdgePickHit,
-        score: f64,
-    }
-    let mut best: Option<BestEdge> = None;
+    let proj = ScreenProjector::new(camera, viewport_size);
+    let mut near: Vec<Near<EdgePickHit>> = Vec::new();
 
     for part in parts {
         if !part.visible {
@@ -219,8 +242,8 @@ pub fn pick_brep_edge(
                 let w1 = DVec3::new(pair[1][0] as f64, pair[1][1] as f64, pair[1][2] as f64);
 
                 let (Some((s0, _d0)), Some((s1, _d1))) = (
-                    camera.project_world_to_screen(w0, viewport_size),
-                    camera.project_world_to_screen(w1, viewport_size),
+                    proj.project(w0),
+                    proj.project(w1),
                 ) else {
                     continue;
                 };
@@ -236,7 +259,7 @@ pub fn pick_brep_edge(
                 }
 
                 let w_pt = w0 + (w1 - w0) * (t as f64);
-                let Some((_, seg_depth)) = camera.project_world_to_screen(w_pt, viewport_size) else {
+                let Some((_, seg_depth)) = proj.project(w_pt) else {
                     continue;
                 };
 
@@ -244,27 +267,16 @@ pub fn pick_brep_edge(
                     continue;
                 }
 
-                let dir_to_pt = (w_pt - ro).normalize_or_zero();
-                let dist_to_pt = (w_pt - ro).length();
-                let is_occluded = parts.iter().any(|p| {
-                    p.visible && pick_brep_face(&p.mesh, ro, dir_to_pt).is_some_and(|hit| hit.distance_mm + depth_tol < dist_to_pt)
+                near.push(Near {
+                    item: EdgePickHit { edge_ref, distance_mm: seg_depth, screen_dist_px: dist_px },
+                    at: w_pt,
+                    score: (dist_px as f64) + (seg_depth * 1e-5),
                 });
-                if is_occluded {
-                    continue;
-                }
-
-                let score = (dist_px as f64) + (seg_depth * 1e-5);
-                if best.as_ref().is_none_or(|b| score < b.score) {
-                    best = Some(BestEdge {
-                        hit: EdgePickHit { edge_ref, distance_mm: seg_depth, screen_dist_px: dist_px },
-                        score,
-                    });
-                }
             }
         }
     }
 
-    best.map(|b| b.hit)
+    nearest_visible(near, ro, depth_tol, |rd| parts_distance(parts, ro, rd))
 }
 
 /// Picks the closest visible 3D B-Rep edge in an assembly within `pixel_tol` screen pixels,
@@ -282,12 +294,8 @@ pub fn pick_assembly_edge(
     let min_face_depth = pick_assembly_face(instances, ro_f, rd_f).map(|(_, _, _, t, _)| t as f64);
     let depth_tol = (camera.distance_mm as f64 * 0.002).clamp(0.12, 0.65);
 
-    struct BestEdge {
-        inst_id: u64,
-        edge_ref: EdgeRef,
-        score: f64,
-    }
-    let mut best: Option<BestEdge> = None;
+    let proj = ScreenProjector::new(camera, viewport_px);
+    let mut near: Vec<Near<(u64, EdgeRef)>> = Vec::new();
 
     for (inst, part) in instances {
         if !inst.visible {
@@ -322,8 +330,8 @@ pub fn pick_assembly_edge(
 
             for pair in pts_world.windows(2) {
                 let (Some((s0, _d0)), Some((s1, _d1))) = (
-                    camera.project_world_to_screen(pair[0], viewport_px),
-                    camera.project_world_to_screen(pair[1], viewport_px),
+                    proj.project(pair[0]),
+                    proj.project(pair[1]),
                 ) else {
                     continue;
                 };
@@ -339,7 +347,7 @@ pub fn pick_assembly_edge(
                 }
 
                 let w_pt = pair[0] + (pair[1] - pair[0]) * (t as f64);
-                let Some((_, seg_depth)) = camera.project_world_to_screen(w_pt, viewport_px) else {
+                let Some((_, seg_depth)) = proj.project(w_pt) else {
                     continue;
                 };
 
@@ -347,27 +355,12 @@ pub fn pick_assembly_edge(
                     continue;
                 }
 
-                let dir_to_pt = (w_pt - ro).normalize_or_zero();
-                let dist_to_pt = (w_pt - ro).length();
-                if let Some((_, _, _, t_face, _)) = pick_assembly_face(instances, ro_f, dir_to_pt.as_vec3())
-                    && (t_face as f64) + depth_tol < dist_to_pt
-                {
-                    continue;
-                }
-
-                let score = (dist_px as f64) + (seg_depth * 1e-5);
-                if best.as_ref().is_none_or(|b| score < b.score) {
-                    best = Some(BestEdge {
-                        inst_id: inst.instance_id,
-                        edge_ref,
-                        score,
-                    });
-                }
+                near.push(Near { item: (inst.instance_id, edge_ref), at: w_pt, score: (dist_px as f64) + (seg_depth * 1e-5) });
             }
         }
     }
 
-    best.map(|b| (b.inst_id, b.edge_ref))
+    nearest_visible(near, ro, depth_tol, |rd| pick_assembly_face(instances, ro_f, rd.as_vec3()).map(|(_, _, _, t, _)| t as f64))
 }
 
 /// Picks the closest visible 3D B-Rep vertex in an assembly within `pixel_tol` screen pixels,
@@ -385,7 +378,8 @@ pub fn pick_assembly_vertex(
     let min_face_depth = pick_assembly_face(instances, ro_f, rd_f).map(|(_, _, _, t, _)| t as f64);
     let depth_tol = (camera.distance_mm as f64 * 0.0025).clamp(0.15, 0.75);
 
-    let mut best: Option<((u64, [f64; 3]), f64)> = None;
+    let proj = ScreenProjector::new(camera, viewport_px);
+    let mut near: Vec<Near<(u64, [f64; 3])>> = Vec::new();
 
     for (inst, part) in instances {
         if !inst.visible {
@@ -399,25 +393,14 @@ pub fn pick_assembly_vertex(
             if min_face_depth.is_some_and(|fd| v_depth > fd + depth_tol) {
                 return;
             }
-            let Some((s_px, _)) = camera.project_world_to_screen(p_world, viewport_px) else {
+            let Some((s_px, _)) = proj.project(p_world) else {
                 return;
             };
             let dist = (cursor_px - s_px).length();
             if dist > pixel_tol {
                 return;
             }
-            let score = (dist as f64) + (v_depth * 1e-5);
-            if best.as_ref().is_some_and(|(_, bs)| score >= *bs) {
-                return;
-            }
-            let dir_to_pt = (p_world - ro).normalize_or_zero();
-            let dist_to_pt = (p_world - ro).length();
-            if let Some((_, _, _, t_face, _)) = pick_assembly_face(instances, ro_f, dir_to_pt.as_vec3())
-                && (t_face as f64) + depth_tol < dist_to_pt
-            {
-                return;
-            }
-            best = Some(((inst.instance_id, p_world.to_array()), score));
+            near.push(Near { item: (inst.instance_id, p_world.to_array()), at: p_world, score: (dist as f64) + (v_depth * 1e-5) });
         };
 
         for edge in &part.mesh.edges {
@@ -435,7 +418,7 @@ pub fn pick_assembly_vertex(
         }
     }
 
-    best.map(|((id, pt), _)| (id, pt))
+    nearest_visible(near, ro, depth_tol, |rd| pick_assembly_face(instances, ro_f, rd.as_vec3()).map(|(_, _, _, t, _)| t as f64))
 }
 
 /// Projects visible sketch curves into 2D screen space to pick sketch lines, arcs, or circles
@@ -1239,7 +1222,8 @@ pub fn pick_brep_vertex(
     let min_face_depth = pick_brep_face_from_parts(parts, ro_f, rd_f).map(|(_, _, t, _)| t as f64);
     let depth_tol = (camera.distance_mm as f64 * 0.0025).clamp(0.15, 0.75);
 
-    let mut best: Option<([f64; 3], f64)> = None;
+    let proj = ScreenProjector::new(camera, viewport_size);
+    let mut near: Vec<Near<[f64; 3]>> = Vec::new();
 
     let mut check_candidate = |candidate: [f64; 3]| {
         let v_world = DVec3::new(candidate[0], candidate[1], candidate[2]);
@@ -1247,26 +1231,14 @@ pub fn pick_brep_vertex(
         if min_face_depth.is_some_and(|fd| v_depth > fd + depth_tol) {
             return;
         }
-        // Pixel test first: the occlusion raycast is only paid for candidates near the cursor.
-        let Some((s_px, _)) = camera.project_world_to_screen(v_world, viewport_size) else {
+        let Some((s_px, _)) = proj.project(v_world) else {
             return;
         };
         let dist = (cursor_px - s_px).length();
         if dist > pixel_tol {
             return;
         }
-        let score = (dist as f64) + (v_depth * 1e-5);
-        if best.as_ref().is_some_and(|(_, bs)| score >= *bs) {
-            return;
-        }
-        let dir_to_pt = (v_world - ro).normalize_or_zero();
-        let dist_to_pt = (v_world - ro).length();
-        let is_occluded = parts.iter().any(|p| {
-            p.visible && pick_brep_face(&p.mesh, ro, dir_to_pt).is_some_and(|hit| hit.distance_mm + depth_tol < dist_to_pt)
-        });
-        if !is_occluded {
-            best = Some((candidate, score));
-        }
+        near.push(Near { item: candidate, at: v_world, score: (dist as f64) + (v_depth * 1e-5) });
     };
 
     // 1. Part edges start & end vertices, and cylinder axes origins
@@ -1301,7 +1273,7 @@ pub fn pick_brep_vertex(
         }
     }
 
-    best.map(|(pt, _)| pt)
+    nearest_visible(near, ro, depth_tol, |rd| parts_distance(parts, ro, rd))
 }
 
 pub fn collect_part_mate_references(part: &PartBody) -> Vec<MateFrame> {
@@ -4170,5 +4142,54 @@ mod tests {
             let d = DVec3::from_array(mc.origin_local_mm).distance(DVec3::new(10.0, 10.0, 0.0));
             assert!((d - 3.0).abs() > 0.1, "candidate on the hole rim: {mc:?}");
         }
+    }
+
+    /// Far out a whole machine lies under the cursor: each picker still answers at once.
+    #[test]
+    fn a_dense_far_model_is_picked_quickly() {
+        let n = 150;
+        let at = |i: usize| [(i % n) as f32, (i / n) as f32, 0.0];
+        let cell = |i: usize| [i, i + 1, i + n + 1, i, i + n + 1, i + n].map(|k| k as u32);
+        let cells = (0..n * (n - 1)).filter(|i| i % n + 1 < n);
+        let mut mesh = planar_face_mesh((0..n * n).map(at).collect(), Vec::new());
+        mesh.indices = cells.clone().flat_map(cell).collect();
+        mesh.edges = cells.enumerate().map(|(k, i)| EdgePolyline { part_id: 1, edge_id: k as u32 + 1, local_edge_index: k as u32, points_mm: vec![at(i), at(i + 1)] }).collect();
+        let part = PartBody {
+            part_id: 1,
+            name: "Grid".into(),
+            color_rgba: [1.0; 4],
+            visible: true,
+            transparent: false,
+            mesh: mesh.into(),
+            material: None,
+            mass_props: Default::default(),
+            mate_references: Vec::new(),
+            info: Default::default(),
+        };
+        let inst = AssemblyInstance {
+            instance_id: 7,
+            name: "Grid <1>".into(),
+            source_tab_id: 1,
+            source_part_id: 1,
+            translation_mm: [0.0; 3],
+            rotation_deg: [0.0; 3],
+            visible: true,
+            config_overrides: Vec::new(),
+            external_doc_path: None,
+            grounded: false,
+            source_version_tag: None,
+            sub: None,
+        };
+        let mut cam = OrbitCamera { target: Vec3::new(75.0, 75.0, 0.0), distance_mm: 40_000.0, ..Default::default() };
+        cam.view_normal_to(PlaneFrame3::from_origin_normal(DVec3::new(75.0, 75.0, 0.0), DVec3::Z));
+        let vp = Vec2::new(800.0, 600.0);
+        let (px, _) = cam.project_world_to_screen(DVec3::new(75.0, 75.0, 0.0), vp).unwrap();
+        let t0 = std::time::Instant::now();
+        let placed = [(inst, &part)];
+        assert!(pick_brep_edge(std::slice::from_ref(&part), &cam, px, vp, 8.0).is_some());
+        assert!(pick_brep_vertex(std::slice::from_ref(&part), &[], &cam, px, vp, 8.0).is_some());
+        assert!(pick_assembly_edge(&placed, &cam, px, vp, 8.0).is_some());
+        assert!(pick_assembly_vertex(&placed, &cam, px, vp, 8.0).is_some());
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2), "{:?}", t0.elapsed());
     }
 }

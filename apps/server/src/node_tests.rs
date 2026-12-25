@@ -1813,6 +1813,67 @@ fn a_long_computation_blocks_nobody_and_can_be_stopped() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Bodies are compared beside everything else: others go on editing, and it can be stopped.
+#[test]
+fn comparing_bodies_does_not_hold_up_edits() {
+    let dir = temp_dir("beside");
+    let node = start(&dir);
+    let mut a = Client::connect(node.local_addr);
+    let doc = new_local_doc(&mut a, "Pins");
+    let (before, _) = pins_on_a_plate(&mut a, 84);
+    let (studio, assembly) = (before.active_tab_id, before.tabs[1].id);
+    let shown = a.request_snapshot(ClientRequest::SelectTab { tab_id: assembly });
+    assert!(shown.is_assembly);
+    for i in 0..8 {
+        let instance = inventia_protocol::AssemblyInstance {
+            instance_id: 0,
+            name: format!("Pins <{i}>"),
+            source_tab_id: studio,
+            source_part_id: before.parts[0].part_id,
+            translation_mm: [f64::from(i) * 1.3, f64::from(i) * 0.7, f64::from(i) * 0.9],
+            rotation_deg: [0.0, 0.0, f64::from(i)],
+            visible: true,
+            config_overrides: vec![],
+            external_doc_path: None,
+            grounded: true,
+            source_version_tag: None,
+            sub: None,
+        };
+        a.request_snapshot(ClientRequest::UpsertAssemblyInstance { instance });
+    }
+    let mut b = Client::connect(node.local_addr);
+    b.call(ClientRequest::Cloud(CloudRequest::OpenDocument { doc_id: doc.doc_id, target: OpenTarget::Branch("main".into()) }));
+    let last = b.request_snapshot(ClientRequest::SelectTab { tab_id: assembly }).assembly_instances[7].instance_id;
+
+    write_frame(&mut a.s, &ClientRequest::InspectBodies { ids: vec![], clearance_mm: 0.0 }).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let t0 = Instant::now();
+    let edited = b.request_snapshot(ClientRequest::DeleteAssemblyInstance { instance_id: last });
+    assert_eq!(edited.assembly_instances.len(), 7);
+    assert!(!edited.computing && t0.elapsed() < Duration::from_millis(1500), "{:?}", t0.elapsed());
+
+    write_frame(&mut b.s, &ClientRequest::CancelWork).unwrap();
+    let stopped = |a: &mut Client| loop {
+        match read_frame(&mut a.s).unwrap() {
+            ServerResponse::Error { message } => break assert!(message.contains("Stopped"), "{message}"),
+            ServerResponse::BodiesInspected { .. } => panic!("it was over before the edit"),
+            _ => {}
+        }
+    };
+    stopped(&mut a);
+    // At any moment, also right after it began.
+    for wait in [0, 5, 20, 60, 150] {
+        write_frame(&mut a.s, &ClientRequest::InspectBodies { ids: vec![], clearance_mm: 0.0 }).unwrap();
+        std::thread::sleep(Duration::from_millis(20 + wait));
+        write_frame(&mut b.s, &ClientRequest::CancelWork).unwrap();
+        stopped(&mut a);
+    }
+    assert_eq!(a.snapshot().assembly_instances.len(), 7);
+    drop((a, b));
+    node.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A document that opens slowly shows its features first and its parts when they are done; two
 /// clients that open it at once wait for the same computation.
 #[test]

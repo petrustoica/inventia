@@ -601,6 +601,7 @@ impl Tools {
         Ok(match unfinished {
             Some((tool, Some(before))) if before.active_tab_id == after.active_tab_id => json!({ "done": tool, "changes": self.changed(&before, &after) }),
             Some((tool, _)) => json!({ "done": tool, "snapshot": tab_summary(&after, self.detail, &Rows::default()) }),
+            None if args.get("cancel") == Some(&json!(true)) => json!({ "done": "stopped; nothing is being computed now" }),
             None => json!({ "done": "nothing is being computed" }),
         })
     }

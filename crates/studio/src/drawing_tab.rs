@@ -112,6 +112,7 @@ pub struct DrawingTabState {
     /// A view being moved on the sheet: id and the sheet-mm offset so far.
     pub drag: Option<(u64, [f64; 2])>,
     pub pick_export_path: ExportPathPicker,
+    ink: crate::drawing_ink::Ink,
 }
 
 impl Default for DrawingTabState {
@@ -130,6 +131,7 @@ impl Default for DrawingTabState {
             pan: egui::Vec2::ZERO,
             drag: None,
             pick_export_path: crate::launcher::pick_save_drawing_dialog,
+            ink: Default::default(),
         }
     }
 }
@@ -798,7 +800,8 @@ pub fn draw_sheet(ctx: &egui::Context, ui_state: &mut ClientUiState, rpc: &RpcCl
         let selecting = st.tool == DrawingTool::Select;
 
         // Pointer: select / move views and annotations, pan.
-        if resp.drag_started()
+        // Other buttons move the sheet, also from on top of a view.
+        if resp.drag_started_by(egui::PointerButton::Primary)
             && selecting
             && let Some(p) = ui.input(|i| i.pointer.press_origin())
         {
@@ -881,7 +884,7 @@ pub fn draw_sheet(ctx: &egui::Context, ui_state: &mut ClientUiState, rpc: &RpcCl
         }
 
         let painter = ui.painter_at(rect);
-        paint_sheet(painter.clone(), &xf, &ui_state.snapshot, &ui_state.drawing_tab);
+        paint_sheet(painter.clone(), &xf, &ui_state.snapshot, &mut ui_state.drawing_tab);
         paint_annotations(&painter, &xf, &ui_state.snapshot, &ui_state.drawing_tab);
         if !selecting {
             paint_tool(&painter, &xf, &ui_state.snapshot, &ui_state.drawing_tab, resp.hover_pos());
@@ -1030,10 +1033,11 @@ fn paint_arrow(painter: &egui::Painter, tip: egui::Pos2, from: egui::Pos2, font_
     painter.add(egui::Shape::convex_polygon(vec![tip, back + n * len * 0.3, back - n * len * 0.3], color, egui::Stroke::NONE));
 }
 
-fn paint_sheet(painter: egui::Painter, xf: &SheetTransform, snapshot: &DocumentSnapshot, st: &DrawingTabState) {
+fn paint_sheet(painter: egui::Painter, xf: &SheetTransform, snapshot: &DocumentSnapshot, st: &mut DrawingTabState) {
     let Some(drawing) = &snapshot.drawing else {
         return;
     };
+    st.ink.keep(|id| drawing.views.iter().any(|v| v.id == id));
     let [w, h] = drawing.sheet.dimensions_mm();
     let ink = egui::Color32::from_gray(20);
     let paper = egui::Rect::from_two_pos(xf.to_screen([0.0, 0.0]), xf.to_screen([w, h]));
@@ -1058,20 +1062,19 @@ fn paint_sheet(painter: egui::Painter, xf: &SheetTransform, snapshot: &DocumentS
         }
         let geom = geometry_of(snapshot, i, &view);
         let to_screen = |p: [f64; 2]| xf.to_screen(view_to_sheet(view.position_mm, view.scale, p));
+        let mut bounds = None;
         if let Some(g) = geom {
-            for c in &g.visible {
-                let pts: Vec<egui::Pos2> = curve_points(c).into_iter().map(to_screen).collect();
-                painter.add(egui::Shape::line(pts, visible_stroke));
+            let ppp = painter.ctx().pixels_per_point();
+            let (shape, b) = st.ink.view(snapshot.epoch, g, to_screen([0.0; 2]), xf.px_per_mm * view.scale as f32, ppp, (visible_stroke, hidden_stroke));
+            painter.add(shape);
+            if st.ink.unsettled() {
+                painter.ctx().request_repaint();
             }
-            for c in &g.hidden {
-                let pts: Vec<egui::Pos2> = curve_points(c).into_iter().map(to_screen).collect();
-                painter.extend(egui::Shape::dashed_line(&pts, hidden_stroke, 5.0, 3.0));
-            }
+            bounds = b.map(|(a, b)| (view_to_sheet(view.position_mm, view.scale, a), view_to_sheet(view.position_mm, view.scale, b)));
             for d in &g.dimensions {
                 paint_dimension(&painter, d, &to_screen, dim_stroke, font_px);
             }
         }
-        let bounds = view_bounds(&view, geom);
         let (min, max) = bounds.unwrap_or((view.position_mm, view.position_mm));
         if st.selected_view == Some(view.id) {
             let r = egui::Rect::from_two_pos(xf.to_screen([min[0] - 3.0, min[1] - 3.0]), xf.to_screen([max[0] + 3.0, max[1] + 3.0]));
@@ -1413,6 +1416,26 @@ mod tests {
         assert_eq!(s.ui.drawing_tab.selected_annotation, Some(30));
         s.key(egui::Key::Delete, Default::default());
         assert!(matches!(sent(&s.rpc).as_slice(), [ClientRequest::DeleteDrawingAnnotation { annotation_id: 30 }]));
+    }
+
+    #[test]
+    fn only_the_left_button_moves_a_view() {
+        let mut s = Sheet::new();
+        sent(&s.rpc);
+        let at = s.ui.snapshot.drawing.as_ref().unwrap().views[0].position_mm;
+        let mut drag = |button, by: egui::Vec2| {
+            let from = s.at([1.0, 1.0]);
+            let press = |pos, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
+            s.frame(vec![egui::Event::PointerMoved(from)]);
+            s.frame(vec![press(from, true)]);
+            s.frame(vec![egui::Event::PointerMoved(from + by * 0.5)]);
+            s.frame(vec![egui::Event::PointerMoved(from + by)]);
+            s.frame(vec![press(from + by, false)]);
+            (sent(&s.rpc).len(), s.ui.drawing_tab.pan)
+        };
+        assert_eq!(drag(egui::PointerButton::Secondary, egui::vec2(40.0, 20.0)), (0, egui::vec2(40.0, 20.0)), "the sheet moves");
+        assert_eq!(drag(egui::PointerButton::Primary, egui::vec2(30.0, 0.0)), (1, egui::vec2(40.0, 20.0)), "the view moves");
+        assert!(s.ui.snapshot.drawing.as_ref().unwrap().views[0].position_mm[0] > at[0]);
     }
 
     struct Env {

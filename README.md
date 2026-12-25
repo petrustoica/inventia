@@ -6,9 +6,9 @@ Inventia is a parametric CAD program for parts, assemblies and drawings, with bu
 
 ## What it does
 
-- **Part design**: constrained 2D sketches, extrude, revolve, sweep, loft, holes for metric screws, fillet, chamfer, mirror, booleans, reference planes, variables and expressions, configurations. STEP import and export, DXF export of planar faces.
+- **Part design**: constrained 2D sketches with lines, arcs and splines, extrude, revolve, sweep, loft, holes for metric screws, fillet, chamfer, shell, patterns, mirror, booleans, reference planes, variables and expressions, configurations. STEP import and export, DXF export of planar faces.
 - **Surfaces, sheet metal, frames**: surfaces from lines and edges, cut, sewn and thickened; folded parts with flat patterns and bend lines in DXF; welded frames from sketch lines with mitred corners and a cut list.
-- **Assemblies**: insert parts from the same or another document and position them with mates, using mate references on edges, faces or the part's origin.
+- **Assemblies**: insert parts from the same or another document, or whole assemblies that keep following their own tab, and position them with mates, using mate references on edges, faces or the part's origin.
 - **Drawings**: projected views with hidden lines, dimensions, center marks, centerlines and labels, exported to PDF and DXF.
 - **Simulation (FEA)**: linear static stress analysis with fixtures, loads and contacts, and an early topology optimization. It is a design aid, not a validated solver; check results that matter with another tool.
 - **Version control**: every edit is a commit. Undo, history, named versions, branches and merges are part of the document.

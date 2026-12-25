@@ -9,10 +9,10 @@ use inventia_kernel::KernelError;
 use inventia_kernel::work::Work;
 use inventia_kernel::occt_ffi::OcctShape;
 use inventia_math::DVec3;
-use inventia_protocol::{BRepSceneMesh, BodyPair, BooleanOp, ServerResponse, StudioTabId};
+use inventia_protocol::{BRepSceneMesh, BodyPair, BooleanOp, ServerResponse, SharedMesh, StudioTabId};
 
 use crate::ServerEngine;
-use crate::drawing::instance_placement;
+use crate::drawing::{instance_placement, instance_rotation_rad};
 
 /// A common volume below this (mm3) is contact, not an overlap.
 const MIN_OVERLAP_MM3: f64 = 1e-3;
@@ -123,35 +123,82 @@ fn distance_to_triangle(p: DVec3, t: &[DVec3; 3]) -> f64 {
 }
 
 impl ServerEngine {
-    pub(crate) fn inspect_bodies(&self, tab_id: StudioTabId, ids: &[u64], clearance_mm: f64) -> ServerResponse {
+    /// The bodies an `InspectBodies` is about. Comparing them needs the engine no more: they are
+    /// copies, one of each part, kept for the next time.
+    pub(crate) fn inspection(&mut self, tab_id: StudioTabId, ids: &[u64], clearance_mm: f64) -> Inspection {
+        let mut copies = std::mem::take(&mut self.inspected);
+        let bodies = copies.during(|| self.bodies_to_compare(tab_id, ids));
+        self.inspected = copies;
+        Inspection { bodies, clearance_mm }
+    }
+
+    fn bodies_to_compare(&self, tab_id: StudioTabId, ids: &[u64]) -> Vec<Candidate> {
         let tab = &self.tabs[self.tab_index(tab_id)];
         let wanted = |id: u64, visible: bool| if ids.is_empty() { visible } else { ids.contains(&id) };
-        let (mut bodies, mut skipped) = (Vec::new(), Vec::new());
-        let mut add = |id: u64, name: &str, shape: Option<OcctShape>, mesh: Option<&BRepSceneMesh>, placed| {
-            match shape.zip(mesh).and_then(|(s, m)| Body::new(id, s, m, placed)) {
-                Some(b) => bodies.push(b),
-                None => skipped.push(name.to_string()),
-            }
-        };
+        let copy = |s: &OcctShape| s.transform(DVec3::ZERO, DVec3::ZERO).ok();
         if tab.is_assembly {
-            for i in tab.assembly_instances.iter().filter(|i| wanted(i.instance_id, i.visible)) {
-                let parts = self.evaluate_source_parts_cached(i.external_doc_path.as_deref(), i.source_tab_id, &i.config_overrides);
-                let mesh = parts.iter().find(|p| p.part_id == i.source_part_id).map(|p| &*p.mesh);
-                add(i.instance_id, &i.name, self.placed_shape(i), mesh, instance_placement(i));
-            }
+            let shown = tab.assembly_instances.iter().filter(|i| wanted(i.instance_id, i.visible));
+            shown
+                .map(|i| {
+                    let parts = self.evaluate_source_parts_cached(i.external_doc_path.as_deref(), i.source_tab_id, &i.config_overrides);
+                    let mesh = parts.iter().find(|p| p.part_id == i.source_part_id).map(|p| p.mesh.clone());
+                    Candidate {
+                        id: i.instance_id,
+                        name: i.name.clone(),
+                        body: self.source_shape(i).and_then(copy).zip(mesh),
+                        at: Some((DVec3::from_array(i.translation_mm), instance_rotation_rad(i.rotation_deg))),
+                        placed: instance_placement(i),
+                    }
+                })
+                .collect()
         } else {
-            for p in tab.parts.iter().filter(|p| wanted(u64::from(p.part_id), p.visible)) {
-                let shape = tab.kernel.cached_bodies.iter().find(|b| b.0 == p.part_id).map(|b| b.3.clone());
-                add(u64::from(p.part_id), &p.name, shape, Some(&p.mesh), glam::DAffine3::IDENTITY);
+            let shown = tab.parts.iter().filter(|p| wanted(u64::from(p.part_id), p.visible));
+            shown
+                .map(|p| {
+                    let shape = tab.kernel.cached_bodies.iter().find(|b| b.0 == p.part_id).and_then(|b| copy(&b.3));
+                    Candidate { id: u64::from(p.part_id), name: p.name.clone(), body: shape.map(|s| (s, p.mesh.clone())), at: None, placed: glam::DAffine3::IDENTITY }
+                })
+                .collect()
+        }
+    }
+}
+
+/// A body to compare, still in its own coordinates.
+struct Candidate {
+    id: u64,
+    name: String,
+    body: Option<(OcctShape, SharedMesh)>,
+    /// Where an instance stands: translation and rotation (rad).
+    at: Option<(DVec3, DVec3)>,
+    /// The same for the mesh.
+    placed: glam::DAffine3,
+}
+
+pub(crate) struct Inspection {
+    bodies: Vec<Candidate>,
+    clearance_mm: f64,
+}
+
+impl Inspection {
+    pub(crate) fn run(self) -> ServerResponse {
+        let (mut bodies, mut skipped) = (Vec::new(), Vec::new());
+        for c in self.bodies {
+            let body = c.body.and_then(|(shape, mesh)| {
+                let shape = if let Some((t, r)) = c.at { shape.located(t, r).ok()? } else { shape };
+                Body::new(c.id, shape, &mesh, c.placed)
+            });
+            match body {
+                Some(b) => bodies.push(b),
+                None => skipped.push(c.name),
             }
         }
         let near: Vec<(&Body, &Body)> = bodies
             .iter()
             .enumerate()
             .flat_map(|(i, a)| bodies[i + 1..].iter().map(move |b| (a, b)))
-            .filter(|(a, b)| a.gap(b) <= clearance_mm.max(0.0))
+            .filter(|(a, b)| a.gap(b) <= self.clearance_mm.max(0.0))
             .collect();
-        match compare(&near, clearance_mm) {
+        match compare(&near, self.clearance_mm) {
             Ok(pairs) => ServerResponse::BodiesInspected { pairs, skipped },
             Err(e) => ServerResponse::Error { message: e.to_string() },
         }

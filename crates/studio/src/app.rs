@@ -43,6 +43,8 @@ struct RemoteView {
 }
 
 struct StudioApp {
+    #[cfg(not(target_arch = "wasm32"))]
+    tour: Option<crate::tour::Tour>,
     gpu: Option<GpuWindowContext>,
     rpc: RpcClientHandle,
     ui_state: ClientUiState,
@@ -128,6 +130,8 @@ impl StudioApp {
             ..Default::default()
         };
         Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            tour: None,
             gpu: None,
             rpc,
             ui_state,
@@ -530,6 +534,11 @@ impl StudioApp {
         if self.lmb_down || self.rmb_down || self.mmb_down || self.launcher.in_launcher {
             return;
         }
+        // A new snapshot dropped the fast pick scene: make the new one first. Without it every
+        // triangle of the assembly is tested.
+        if scene_sync::current_pick_scene().is_none() && self.sync_retained_scene() {
+            self.ui_state.overlay_dirty = true;
+        }
         let vp_size = self.viewport_size();
         let t0 = web_time::Instant::now();
         frame3d::update_viewport_hover(&mut self.ui_state, self.hover_over_viewport, &self.camera, self.cursor_px, vp_size);
@@ -845,6 +854,17 @@ impl ApplicationHandler<()> for StudioApp {
         let egui_delay = self.gpu.as_ref().map(|g| g.last_egui_repaint_delay).unwrap_or(std::time::Duration::from_secs(5));
         let animating = egui_delay < std::time::Duration::from_millis(100)
             || self.last_interaction_time.elapsed() < std::time::Duration::from_millis(350);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if let (Some(mut tour), Some(gpu)) = (self.tour.take(), &self.gpu) {
+            let (id, c) = (gpu.window.id(), &gpu.surface_config);
+            let size = (f64::from(c.width), f64::from(c.height));
+            for e in tour.next(web_time::Instant::now(), crate::tour::View { ui: &mut self.ui_state, rpc: &self.rpc, size }) {
+                self.window_event(event_loop, id, e);
+            }
+            self.needs_redraw = true;
+            self.tour = Some(tour);
+        }
 
         // Keep frames coming while meshes stream in from the ingestion workers.
         let streaming = self.viewport_scene.scene.is_busy();
@@ -1371,13 +1391,14 @@ fn overlay_preview_mesh(ui: &ClientUiState) -> Option<&inventia_protocol::BRepSc
 }
 
 /// Runs the app in a desktop window until it is closed. `addr`: the node to use; `autospawn`:
-/// start one there when none answers.
+/// start one there when none answers; `tour`: a document to go round ([`crate::tour`]).
 #[cfg(not(target_arch = "wasm32"))]
-pub fn run_desktop(addr: String, autospawn: bool) {
+pub fn run_desktop(addr: String, autospawn: bool, tour: Option<String>) {
     let event_loop = EventLoop::<()>::with_user_event().build().expect("create event loop");
     let proxy = event_loop.create_proxy();
     let rpc = RpcClientHandle::connect_or_spawn(addr.clone(), autospawn);
     let mut app = StudioApp::new(rpc, &addr, None);
+    app.tour = tour.map(crate::tour::Tour::new);
     app.rpc.set_waker(std::sync::Arc::new(move || {
         let _ = proxy.send_event(());
     }));

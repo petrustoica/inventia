@@ -1874,7 +1874,7 @@ impl Node {
         let hub = Arc::clone(&sess.hub);
         let count = hub.client_count();
         let mut tab = conn.active_tab_id;
-        let _busy = Busy(&hub);
+        let busy = Busy(&hub);
         if s.unfinished && !matches!(kind, WorkKind::Other) {
             // An edit of half a model would be saved with ids that change later.
             hub.begin(WorkKind::Other, "Finish opening", conn.id).run(|| s.build(tab));
@@ -1883,6 +1883,19 @@ impl Node {
                 hub.finish(&s.engine);
                 return;
             }
+        }
+        if let ClientRequest::InspectBodies { ids, clearance_mm } = &req {
+            let work = hub.begin(kind, what.as_str(), conn.id);
+            let bodies = work.run(|| s.engine.inspection(tab, ids, *clearance_mm));
+            // Before the engine is free: a Cancel finds it at any moment.
+            let beside = hub.begin_beside(what, conn.id, work);
+            hub.finish(&s.engine);
+            drop(busy);
+            drop(s);
+            // Compared beside everything else: others go on editing.
+            let resp = beside.work().run(|| bodies.run());
+            conn.send(if beside.work().is_cancelled() { ServerResponse::Error { message: "Stopped: nothing was changed".into() } } else { resp });
+            return;
         }
         let undo_steps: Vec<(StudioTabId, usize)> = s.engine.tabs.iter().map(|t| (t.id, t.undo_stack.len())).collect();
         let rollback = s.engine.tabs.iter().find(|t| t.id == tab).and_then(|t| t.rollback_before);

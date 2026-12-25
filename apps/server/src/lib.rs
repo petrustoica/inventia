@@ -877,6 +877,8 @@ pub struct ServerEngine {
     /// [catalog] Linked / configured instance evaluations keyed by everything they depend on
     /// (see [`Self::evaluate_source_parts_cached`]): snapshots never re-run a Part Studio.
     pub eval_cache: std::sync::Mutex<HashMap<String, Arc<Vec<PartBody>>>>,
+    /// Copies of the shapes that were compared last (`inspect.rs`).
+    pub(crate) inspected: inventia_kernel::Memo,
     /// [drawing] Evaluated drawing views by view id, with the key they were evaluated for
     /// (`drawing.rs`): snapshots re-project only views whose source geometry changed.
     drawing_cache: std::sync::Mutex<HashMap<u64, (u64, Arc<drawing::EvaluatedView>)>>,
@@ -955,6 +957,7 @@ impl ServerEngine {
             xref_pending: AtomicBool::new(false),
             drag_undo_bases: HashMap::new(),
             eval_cache: std::sync::Mutex::new(HashMap::new()),
+            inspected: Default::default(),
             drawing_cache: std::sync::Mutex::new(HashMap::new()),
             sim_jobs: HashMap::new(),
             sim_result_stamps: HashMap::new(),
@@ -2116,7 +2119,7 @@ impl ServerEngine {
                 let snap = self.snapshot_for_tab(*active_tab_id, connected_clients);
                 (ServerResponse::Snapshot(Box::new(snap)), true)
             }
-            ClientRequest::InspectBodies { ids, clearance_mm } => (self.inspect_bodies(*active_tab_id, &ids, clearance_mm), false),
+            ClientRequest::InspectBodies { ids, clearance_mm } => (self.inspection(*active_tab_id, &ids, clearance_mm).run(), false),
             ClientRequest::Undo => {
                 let idx = self.tab_index(*active_tab_id);
                 if self.tabs[idx].undo() {

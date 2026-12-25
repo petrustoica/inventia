@@ -18,6 +18,7 @@ mod measure;
 mod modelling_dialog;
 mod view_nav;
 mod dialogs;
+mod drawing_ink;
 mod drawing_tab;
 mod simulation_tab;
 mod feature_dialogs;
@@ -45,6 +46,8 @@ mod selection_actions;
 use inventia_client_core::sketch_refs;
 mod sketch_session;
 mod toolbar;
+#[cfg(not(target_arch = "wasm32"))]
+mod tour;
 mod tree_panel;
 mod ui_panels;
 mod ui_state;

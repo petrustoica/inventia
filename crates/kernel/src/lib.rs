@@ -35,7 +35,7 @@ pub use sketch_loops::{
     build_exact_classified_wire, build_exact_wire_for_regions, refresh_sketch_loops,
     triangulate_ccw_polygon,
 };
-pub use memo::PartIds;
+pub use memo::{Memo, PartIds};
 pub use solid_ops::PART_COLORS;
 
 struct CachedStepSolid {

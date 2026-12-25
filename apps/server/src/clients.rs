@@ -69,10 +69,49 @@ struct State {
     tabs: Vec<StudioTabSummary>,
     default_tab: Option<StudioTabId>,
     opened: Option<Opened>,
+    /// What the engine computes.
     running: Option<Running>,
+    /// Computed without the engine, oldest first.
+    beside: Vec<Running>,
     /// Shown an older state because the engine was busy.
     outdated: HashSet<u64>,
     reported: bool,
+}
+
+impl State {
+    /// What clients are told about, and what Cancel stops.
+    fn shown(&self) -> Option<&Running> {
+        self.running.iter().filter(|r| r.work.since.elapsed() >= REPORT_AFTER).chain(&self.beside).chain(&self.running).next()
+    }
+
+    /// Nothing worth telling is computed any more.
+    fn tell_done(&mut self) {
+        if self.shown().is_none_or(|r| r.work.since.elapsed() < REPORT_AFTER) && std::mem::take(&mut self.reported) {
+            for c in self.clients.values() {
+                let _ = c.sender.send(ServerResponse::Progress(None));
+            }
+        }
+    }
+}
+
+/// Something computed without the engine, until this is dropped.
+pub struct Beside<'a> {
+    hub: &'a CollabHub,
+    work: Arc<Work>,
+}
+
+impl Beside<'_> {
+    pub fn work(&self) -> &Arc<Work> {
+        &self.work
+    }
+}
+
+impl Drop for Beside<'_> {
+    fn drop(&mut self) {
+        let mut s = self.hub.lock();
+        s.beside.retain(|r| !Arc::ptr_eq(&r.work, &self.work));
+        s.tell_done();
+    }
 }
 
 #[derive(Default)]
@@ -118,6 +157,9 @@ impl CollabHub {
         if let Some(r) = &s.running
             && (r.kind == WorkKind::Preview && r.client_id == client_id || r.kind == WorkKind::Loading && s.clients.is_empty())
         {
+            r.work.cancel();
+        }
+        for r in s.beside.iter().filter(|r| r.client_id == client_id) {
             r.work.cancel();
         }
     }
@@ -307,6 +349,12 @@ impl CollabHub {
         work
     }
 
+    /// `work` of `client_id` goes on without the engine.
+    pub fn begin_beside(&self, what: impl Into<String>, client_id: u64, work: Arc<Work>) -> Beside<'_> {
+        self.lock().beside.push(Running { work: Arc::clone(&work), kind: WorkKind::Other, what: what.into(), client_id, by_user: false });
+        Beside { hub: self, work }
+    }
+
     /// The engine is done (its lock is still held): whoever saw an older state meanwhile gets
     /// the current one.
     pub fn finish(&self, engine: &ServerEngine) {
@@ -336,11 +384,7 @@ impl CollabHub {
 
     fn idle(&self, s: &mut State) {
         s.running = None;
-        if std::mem::take(&mut s.reported) {
-            for c in s.clients.values() {
-                let _ = c.sender.send(ServerResponse::Progress(None));
-            }
-        }
+        s.tell_done();
         self.idle.notify_all();
     }
 
@@ -396,7 +440,9 @@ impl CollabHub {
     pub fn cancel(&self, client_id: u64) -> Result<(), String> {
         let mut s = self.lock();
         let only_looks = s.opened.as_ref().is_some_and(|o| o.read_only);
-        let Some(r) = &mut s.running else { return Ok(()) };
+        let Some(work) = s.shown().map(|r| Arc::clone(&r.work)) else { return Ok(()) };
+        let State { running, beside, .. } = &mut *s;
+        let Some(r) = running.iter_mut().chain(beside).find(|r| Arc::ptr_eq(&r.work, &work)) else { return Ok(()) };
         if r.client_id != client_id && r.kind != WorkKind::Loading && only_looks {
             return Err("You may only look at this document: what others compute goes on".into());
         }
@@ -419,7 +465,7 @@ impl CollabHub {
     /// Tells everybody how far a long computation is. Called regularly.
     pub fn report(&self) {
         let mut s = self.lock();
-        let Some(r) = s.running.as_ref().filter(|r| r.work.since.elapsed() >= REPORT_AFTER) else { return };
+        let Some(r) = s.shown().filter(|r| r.work.since.elapsed() >= REPORT_AFTER) else { return };
         let (step, done, total) = r.work.progress();
         let progress = WorkProgress {
             what: r.what.clone(),

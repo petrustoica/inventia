@@ -2,7 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 //! `inventia-client`: the desktop app. Reads the command line and opens the shared interface
-//! (`inventia-studio`) in a window: `inventia-client [--no-autospawn] [<node host:port>]`.
+//! (`inventia-studio`) in a window: `inventia-client [--no-autospawn] [--tour <document>] [<node host:port>]`.
 
 fn main() {
     let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into());
@@ -16,12 +16,16 @@ fn main() {
     });
     let mut addr = inventia_protocol::DEFAULT_SERVER_ADDR.to_string();
     let mut autospawn = true;
-    for arg in std::env::args().skip(1) {
+    let mut tour = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
         if arg == "--no-autospawn" {
             autospawn = false;
+        } else if arg == "--tour" {
+            tour = args.next();
         } else {
             addr = arg;
         }
     }
-    inventia_studio::run_desktop(addr, autospawn);
+    inventia_studio::run_desktop(addr, autospawn, tour);
 }

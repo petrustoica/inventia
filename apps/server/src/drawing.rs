@@ -744,7 +744,7 @@ fn view_dimensions(tab: &StudioTab, bounds: Option<(DVec3, DVec3)>, direction: D
 
 /// Rotation of an assembly instance (`XYZ` Euler degrees, as `assembly.rs` `Iso::of_instance`)
 /// as the kernel's `OcctShape::transform` angles (`Rz * Ry * Rx`, radians).
-fn instance_rotation_rad(rotation_deg: [f64; 3]) -> DVec3 {
+pub(crate) fn instance_rotation_rad(rotation_deg: [f64; 3]) -> DVec3 {
     let [rx, ry, rz] = rotation_deg.map(f64::to_radians);
     let m = glam::DMat3::from_euler(glam::EulerRot::XYZ, rx, ry, rz);
     // Decompose m = Rz(c) Ry(b) Rx(a); entry (row, col) = m.col(col)[row].
@@ -796,12 +796,16 @@ impl ServerEngine {
     /// The exact shape of an instance where it stands. `None` for linked, configured or derived
     /// parts: only their meshes are known.
     pub(crate) fn placed_shape(&self, inst: &AssemblyInstance) -> Option<inventia_kernel::occt_ffi::OcctShape> {
+        self.source_shape(inst)?.transform(DVec3::from_array(inst.translation_mm), instance_rotation_rad(inst.rotation_deg)).ok()
+    }
+
+    /// The exact shape an instance shows, as its Part Studio has it.
+    pub(crate) fn source_shape(&self, inst: &AssemblyInstance) -> Option<&inventia_kernel::occt_ffi::OcctShape> {
         if inst.external_doc_path.is_some() || !inst.config_overrides.is_empty() {
             return None;
         }
         let tab = self.tabs.iter().find(|t| t.id == inst.source_tab_id && t.is_part_studio())?;
-        let body = tab.kernel.cached_bodies.iter().find(|b| b.0 == inst.source_part_id)?;
-        body.3.transform(DVec3::from_array(inst.translation_mm), instance_rotation_rad(inst.rotation_deg)).ok()
+        tab.kernel.cached_bodies.iter().find(|b| b.0 == inst.source_part_id).map(|b| &b.3)
     }
 
     fn evaluate_drawing_view(&self, view: &DrawingView) -> EvaluatedView {
