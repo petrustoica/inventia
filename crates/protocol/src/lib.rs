@@ -270,13 +270,15 @@ mod tests {
                 email: "engineer@inventia.cad".to_string(),
                 active_tab_id: 1,
                 active_tab_name: "Part Studio 1".to_string(),
+                agent: true,
             }],
+            your_client_id: 42,
             spectator_count_for_you: 3,
         };
         let ser_resp = bincode::serialize(&resp_peers).unwrap();
         let de_resp: ServerResponse = bincode::deserialize(&ser_resp).unwrap();
         match de_resp {
-            ServerResponse::PeersListUpdated { peers, spectator_count_for_you } => {
+            ServerResponse::PeersListUpdated { peers, your_client_id: 42, spectator_count_for_you } => {
                 assert_eq!(peers.len(), 1);
                 assert_eq!(peers[0].email, "engineer@inventia.cad");
                 assert_eq!(spectator_count_for_you, 3);

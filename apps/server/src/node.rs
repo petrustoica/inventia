@@ -422,6 +422,8 @@ pub struct Conn {
     shared: Arc<ConnShared>,
     active_tab_id: u64,
     last_presence: Instant,
+    /// See `ClientRequest::Introduce`.
+    agent: Arc<AtomicBool>,
     /// Mesh hashes already written to this client (shared with the writer thread).
     ledger: Arc<Mutex<MeshLedger>>,
     /// Web gateway connection (see `ServeOptions::web`).
@@ -478,6 +480,7 @@ fn is_mutating(req: &ClientRequest) -> bool {
             | ClientRequest::ExportDrawing { .. }
             | ClientRequest::InspectBodies { .. }
             | ClientRequest::RequestPeersList
+            | ClientRequest::Introduce { .. }
             | ClientRequest::SpectatePeer { .. }
             | ClientRequest::SendViewportState { .. }
             | ClientRequest::SetRollback { .. }
@@ -1004,6 +1007,7 @@ pub(crate) fn serve_client(node: &Arc<Node>, link: &mut dyn ClientLink, opts: Se
             info!("Client {id} connected{}: {:?}", if opts.remote { " (remote, signed in)" } else { "" }, link.peer());
             lock(&node.conns).insert(id, ConnEntry { tx: tx.clone(), key: None });
             let remote = opts.remote;
+            let agent = Arc::<AtomicBool>::default();
             let new_conn = Box::new(move || Conn {
                 id,
                 tx: tx.clone(),
@@ -1012,6 +1016,7 @@ pub(crate) fn serve_client(node: &Arc<Node>, link: &mut dyn ClientLink, opts: Se
                 shared: Arc::default(),
                 active_tab_id: 0,
                 last_presence: Instant::now() - PRESENCE_INTERVAL,
+                agent: Arc::clone(&agent),
                 ledger: Arc::clone(&ledger),
                 remote,
             });
@@ -1305,6 +1310,7 @@ impl Node {
                 conn.active_tab_id = sess.hub.first_tab();
             }
             sess.hub.register_with_id(conn.id, conn.active_tab_id, conn.tx.clone(), email.clone());
+            sess.hub.set_agent(conn.id, conn.agent.load(Ordering::SeqCst));
             let current = lock(&self.sessions).entry(key.clone()).or_insert_with(|| Arc::clone(&sess)).clone();
             if Arc::ptr_eq(&current, &sess) {
                 break;
@@ -1658,6 +1664,13 @@ impl Node {
                 if remote_id != LOCAL_REMOTE_ID && conn.last_presence.elapsed() >= PRESENCE_INTERVAL {
                     conn.last_presence = Instant::now();
                     self.sync.send_presence(&remote_id, &doc_id, presence);
+                }
+            }
+            ClientRequest::Introduce { agent } => {
+                conn.agent.store(agent, Ordering::SeqCst);
+                if let Some(sess) = &conn.session {
+                    sess.hub.set_agent(conn.id, agent);
+                    sess.hub.broadcast_peers_list();
                 }
             }
             ClientRequest::SpectatePeer { target_client_id } => {

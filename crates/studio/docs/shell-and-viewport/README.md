@@ -20,7 +20,7 @@ resize, assembly drags, measure, view-only overrides and frame pacing.
 - `selection` (in `inventia-client-core`, `crates/client/src/selection.rs`): `GeomOwner`, `FaceKey`, `EdgeKey`, `ClickMode`, `click`, `dedup_in_order`, `drag_instance_set`. `box_select.rs`: `BoxSelectState`, `SelectCombine`, `query`, `update`, `apply`, `draw_overlay`.
 - `hover_list.rs`: `HoverListState`, `HoverItem`, `collect`, `open`, `open_from_long_press`, `set_hover`, `click`, `draw`, `LongPress`, `SelectionSnapshot`, `LONG_PRESS`.
 - `view_fit.rs`: `ViewportRegion`, `fit_bounds`, `fit_view`, `fit_to_viewport`, `centre_in_viewport`.
-- `view_nav.rs`: `OrbitNavState`, `choose_pivot`, `orbit_camera`, `zoom_camera`, `draw_pivot_marker`. `view_cube.rs`: `draw_view_cube`, `project_cube`, `cube_shapes`. `view_fit.rs`: `ViewportRegion`, `fit_bounds`, `fit_view`, `fit_to_viewport`.
+- `view_nav.rs`: `OrbitNavState` (one pivot from pressing the button to letting it go), `choose_pivot`, `orbit_camera`, `zoom_camera`, `draw_pivot_marker`. `view_cube.rs`: `draw_view_cube`, `project_cube`, `cube_shapes`. `view_fit.rs`: `ViewportRegion`, `fit_bounds`, `fit_view`, `fit_to_viewport`.
 - `plane_resize.rs`: `PlaneResizeState`, `PlaneTarget`, `update_hover`, `begin_drag`, `update_drag`, `finish_drag`, `reset_size_request`, `effective_datum_display`, `apply_user_override`, `draw_overlay`.
 - `assembly_drag.rs`: `AssemblyDragSync`, `InstancePose`, `solve_preview`, `flush_drag_frame`, `finish_drag`, `cancel_drag`, `on_server_error`, `abandon_settle`, `reconcile_after_server_update`.
 - `measure.rs`: `resolve_measure_entity`, `face_entity`, `edge_entity`, `min_distance`, `push_measure_item`.

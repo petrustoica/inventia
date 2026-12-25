@@ -293,7 +293,7 @@ fn draw_instance_header(
 
         let is_sel = ui_state.selected_instance_set().contains(&inst.instance_id);
 
-        let resp = ui.selectable_label(is_sel, format!("[Inst] {}", inst.name));
+        let resp = crate::widgets::row_label(ui, is_sel, format!("[Inst] {}", inst.name), 48.0);
         if resp.clicked() {
             click_instance_row(ui_state, inst.instance_id);
         }
@@ -415,7 +415,7 @@ fn draw_assembly_folder(
     let id = ui.make_persistent_id(("assembly_folder_node", folder.id));
     let state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, !folder.collapsed);
     let header = state.show_header(ui, |ui| {
-        ui.label(format!("{badge} {}", folder.name));
+        crate::widgets::row_label(ui, false, format!("{badge} {}", folder.name), 28.0);
         if ui.add_enabled(!ui_state.is_read_only(), egui::Button::new("[x]").small()).on_hover_text(delete_hint).clicked() {
             if is_replicate {
                 rpc.send(crate::mate_tree::replicate_delete_request(ui_state, folder));
@@ -463,7 +463,7 @@ fn draw_assembly_tree_panel(
         .show(ui, |ui| {
             // Variables & Folder Buttons
             let var_count = ui_state.snapshot.variables.len();
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui
                     .button(format!("[#x Variables ({var_count})]"))
                     .on_hover_text("Open Variables & Configurations table")
@@ -589,7 +589,7 @@ fn draw_assembly_tree_panel(
             let top_level_mates: Vec<_> =
                 ui_state.snapshot.assembly_mates.iter().filter(|m| !in_folder.contains(&m.id)).cloned().collect();
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     egui::RichText::new(format!("Assembly Mates ({})", ui_state.snapshot.assembly_mates.len()))
                         .strong(),
@@ -647,7 +647,7 @@ fn draw_part_studio_tree_panel(
                 && matches!(fd.kind, FaceSurfaceKind::Plane { .. })
             {
                 ui.separator();
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.add_enabled(!read_only, egui::Button::new(format!("[Sk] Sketch on Face #{fid}"))).clicked() {
                         ui_state.start_new_sketch_on_selection(camera);
                     }
@@ -835,13 +835,22 @@ fn draw_part_studio_tree_panel(
                         format!("{tag} {} ({detail})", node.name())
                     };
 
+                    // Room for the Show / Hide button.
+                    let reserve = if matches!(node, FeatureNode::Plane(_) | FeatureNode::Sketch(_)) { 44.0 } else { 0.0 };
+                    let name = |ui: &mut egui::Ui, label: egui::Label| {
+                        ui.scope(|ui| {
+                            ui.set_max_width((ui.available_width() - reserve).max(30.0));
+                            ui.add(label.truncate())
+                        })
+                        .inner
+                    };
                     if is_rolled_back {
-                        ui.add(egui::Label::new(RichText::new(&label_text).color(Color32::from_rgb(130, 130, 140))).selectable(false));
+                        name(ui, egui::Label::new(RichText::new(&label_text).color(Color32::from_rgb(130, 130, 140))).selectable(false));
                     } else if let Some(why) = feature_problem(ui_state.snapshot.last_error.as_deref(), node.name()) {
-                        ui.add(egui::Label::new(RichText::new(format!("[!] {label_text}")).strong().color(crate::widgets::ERROR_RED)).selectable(false))
+                        name(ui, egui::Label::new(RichText::new(format!("[!] {label_text}")).strong().color(crate::widgets::ERROR_RED)).selectable(false))
                             .on_hover_text(why);
                     } else {
-                        ui.add(egui::Label::new(RichText::new(&label_text).strong()).selectable(false));
+                        name(ui, egui::Label::new(RichText::new(&label_text).strong()).selectable(false));
                     }
 
                     // Right-aligned hover-only Show/Hide button for Plane / Sketch
@@ -1110,7 +1119,7 @@ fn draw_part_studio_tree_panel(
                     let is_sel = ui_state.selected_part_id == Some(part.part_id)
                         || ui_state.selected_part_ids.contains(&part.part_id);
 
-                    let resp = ui.selectable_label(is_sel, format!("[{}] {}", if part.info.surface { "Surface" } else { "Part" }, part.name));
+                    let resp = crate::widgets::row_label(ui, is_sel, format!("[{}] {}", if part.info.surface { "Surface" } else { "Part" }, part.name), 48.0);
                     if resp.clicked() {
                         let pick = crate::modelling_dialog::Pick { part: Some(part.part_id), ..Default::default() };
                         if let Some(d) = ui_state.modelling_dialog.as_mut().filter(|d| d.wants().part) {
@@ -1475,7 +1484,7 @@ fn draw_feature_folder_row(ui: &mut egui::Ui, ui_state: &mut ClientUiState, rpc:
             rpc.send(ClientRequest::UpsertFolder { folder: f_clone });
         }
         let is_sel = ui_state.selected_folder_ids.contains(&folder.id);
-        let resp = ui.selectable_label(is_sel, format!("[Folder] {} ({})", folder.name, folder.item_ids.len()));
+        let resp = crate::widgets::row_label(ui, is_sel, format!("[Folder] {} ({})", folder.name, folder.item_ids.len()), 0.0);
         if resp.clicked() || (resp.secondary_clicked() && !is_sel) {
             click_folder_row(ui_state, folder.id, resp.clicked() && ui_state.ctrl_held);
         }
@@ -2124,8 +2133,8 @@ mod tests {
                 ..Default::default()
             };
             let _ = ctx.run(raw, |ctx| {
-                let r = egui::SidePanel::left("inventia_feature_tree").default_width(245.0).resizable(true).show(ctx, |ui_| {
-                    draw_assembly_tree_panel(ui_, ui, &rpc);
+                let r = egui::SidePanel::left("inventia_feature_tree").default_width(245.0).width_range(150.0..=900.0).resizable(true).show(ctx, |ui_| {
+                    crate::widgets::keep_width(ui_, |ui_| draw_assembly_tree_panel(ui_, ui, &rpc));
                 });
                 widths.push(r.response.rect.width());
             });
@@ -2148,6 +2157,22 @@ mod tests {
             assert!((w - first).abs() < 0.5, "panel width changed at frame {i}: {widths:?}");
         }
         assert!(first < 400.0, "panel grew to {first}");
+    }
+
+    /// The panel is as wide as it was made, however long the names are.
+    #[test]
+    fn long_names_do_not_widen_the_tree() {
+        let mut ui = ClientUiState::new("127.0.0.1:9099");
+        ui.snapshot.is_assembly = true;
+        ui.snapshot.assembly_instances = (1..=4)
+            .map(|i| AssemblyInstance { name: format!("A part with a name that nobody would want to read in full {i}"), ..test_instance(i) })
+            .collect();
+        ui.snapshot.assembly_mates =
+            vec![inventia_math::AssemblyMateSpec { id: 20, name: "Another very long name for one mate".into(), instance_a: 3, instance_b: 1, ..Default::default() }];
+        ui.snapshot.folders =
+            vec![TreeFolder { id: 100, name: "A folder that is named at great length too".into(), kind: "instance".into(), item_ids: vec![1, 2], collapsed: false }];
+        let widths = assembly_panel_widths(&mut ui, 8);
+        assert!(widths.iter().skip(2).all(|w| *w < 265.0), "{widths:?}");
     }
 
     #[test]

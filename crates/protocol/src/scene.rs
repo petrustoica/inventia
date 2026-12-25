@@ -189,6 +189,8 @@ pub struct ConnectedPeerInfo {
     pub email: String,
     pub active_tab_id: StudioTabId,
     pub active_tab_name: String,
+    /// An AI agent, not a person in front of a screen.
+    pub agent: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

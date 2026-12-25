@@ -3016,13 +3016,15 @@ impl ServerEngine {
                             email: self.active_user_email.clone(),
                             active_tab_id: *active_tab_id,
                             active_tab_name: tab_name,
+                            agent: false,
                         }],
+                        your_client_id: _client_id,
                         spectator_count_for_you: 0,
                     },
                     false,
                 )
             }
-            ClientRequest::SpectatePeer { target_client_id: _ } => {
+            ClientRequest::Introduce { .. } | ClientRequest::SpectatePeer { target_client_id: _ } => {
                 let tab_name = self.tabs.iter().find(|t| t.id == *active_tab_id).map(|t| t.name.clone()).unwrap_or_default();
                 (
                     ServerResponse::PeersListUpdated {
@@ -3031,7 +3033,9 @@ impl ServerEngine {
                             email: self.active_user_email.clone(),
                             active_tab_id: *active_tab_id,
                             active_tab_name: tab_name,
+                            agent: false,
                         }],
+                        your_client_id: _client_id,
                         spectator_count_for_you: 0,
                     },
                     false,

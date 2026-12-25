@@ -189,7 +189,7 @@ pub fn draw_connector_row(
         } else if !mc.visible {
             text = text.color(Color32::from_rgb(120, 124, 132)).italics();
         }
-        let resp = ui.selectable_label(selected, text);
+        let resp = crate::widgets::row_label(ui, selected, text, 48.0);
         if resp.clicked()
             && let Some(instance) = instance.filter(|_| ui_state.assembly_mate_dialog.is_some())
         {

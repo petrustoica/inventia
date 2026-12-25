@@ -125,7 +125,7 @@ pub fn draw_mate_row(ui: &mut egui::Ui, ui_state: &mut ClientUiState, rpc: &RpcC
         // Click selects (Ctrl toggles, Shift extends; Delete removes all selected mates) and
         // fills the focused slot of an open movement relation / replicate dialog.
         let is_sel = ui_state.selected_mate_ids.contains(&mate.id);
-        let mut resp = ui.selectable_label(is_sel, text);
+        let mut resp = crate::widgets::row_label(ui, is_sel, text, 0.0);
         if let Some(status) = mate.status.as_deref().filter(|s| !s.trim().is_empty()) {
             resp = resp.on_hover_text(status);
         }

@@ -357,6 +357,10 @@ pub enum ClientRequest {
         manifest: crate::features::CustomScriptManifest,
     },
     RequestPeersList,
+    /// What kind of program this connection is, shown to the others in the document.
+    Introduce {
+        agent: bool,
+    },
     SpectatePeer {
         target_client_id: Option<u64>,
     },
@@ -534,6 +538,8 @@ pub enum ServerResponse {
     },
     PeersListUpdated {
         peers: Vec<ConnectedPeerInfo>,
+        /// The receiver's own entry in `peers`.
+        your_client_id: u64,
         spectator_count_for_you: u32,
     },
     SpectateFrame {

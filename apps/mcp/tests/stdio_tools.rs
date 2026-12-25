@@ -978,3 +978,31 @@ fn mistakes_in_short_forms_are_explained() {
         assert!(is_error(&r) && text(&r).contains(says), "{f}: {}", text(&r));
     }
 }
+
+/// Long lists are cut and say so; the rest comes by page or by name. A cut that eats a whole
+/// part is reported.
+#[test]
+fn long_lists_come_in_pages_and_a_part_cut_away_is_reported() {
+    let (node, mut mcp, _dir) = session("pages");
+    let steps: Vec<Value> = (0..46)
+        .map(|i| json!({ "tool": "add_sketch", "args": { "name": format!("Row {i}"), "plane": "Top", "shapes": [{ "rect": { "center": [i * 20, 0], "width": 10, "height": 10 } }] } }))
+        .collect();
+    ok(&mut mcp, "batch", json!({ "steps": steps }));
+    let all = short(&mut mcp, "get_snapshot", json!({}));
+    assert_eq!(all["features"].as_array().unwrap().len(), 40, "{all}");
+    assert_eq!(all["more"]["features"], "1-40 of 46");
+    let rest = short(&mut mcp, "get_snapshot", json!({ "offset": 40 }));
+    assert_eq!((rest["features"].as_array().unwrap().len(), &rest["more"]["features"]), (6, &json!("41-46 of 46")));
+    let one = short(&mut mcp, "get_snapshot", json!({ "search": "row 45" }));
+    assert!(one["features"].as_array().unwrap().len() == 1 && one["more"].is_null(), "{one}");
+    let id: u64 = one["features"][0].as_str().unwrap().split_whitespace().next().unwrap().parse().unwrap();
+
+    short(&mut mcp, "upsert_feature", json!({ "feature": { "Extrude": { "sketch_id": id, "depth_mm": 5 } } }));
+    let other = short(&mut mcp, "get_snapshot", json!({ "search": "row 44" }))["features"][0].as_str().unwrap().split_whitespace().next().unwrap().parse::<u64>().unwrap();
+    short(&mut mcp, "upsert_feature", json!({ "feature": { "Extrude": { "sketch_id": other, "depth_mm": 5 } } }));
+    let cut = short(&mut mcp, "add_sketch", json!({ "plane": "Top", "shapes": [{ "rect": { "center": [900, 0], "width": 30, "height": 30 } }] }));
+    let r = short(&mut mcp, "upsert_feature", json!({ "feature": { "Extrude": { "sketch_id": cut["feature_id"], "depth_mm": 5, "mode": "Remove" } } }));
+    assert!(r["changes"]["warning"].as_str().unwrap_or_default().contains("The cut left nothing of"), "{r}");
+    drop(mcp);
+    node.shutdown();
+}

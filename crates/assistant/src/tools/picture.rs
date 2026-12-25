@@ -16,7 +16,7 @@ const SUPER: usize = 2;
 /// One part in the picture; `place` maps part space to the scene (assembly instances).
 pub struct Item<'a> {
     pub part: &'a PartBody,
-    pub place: Box<dyn Fn(DVec3) -> DVec3 + 'a>,
+    pub place: Box<dyn Fn(DVec3) -> DVec3 + Sync + 'a>,
     pub faces: Vec<u32>,
     pub edges: Vec<(u32, u32)>,
 }
@@ -32,6 +32,9 @@ pub struct Picture {
     pub png: Vec<u8>,
     /// Scene width covered by the picture, mm.
     pub width_mm: f64,
+    /// Middle and radius of what it shows, in the model.
+    pub middle: DVec3,
+    pub radius_mm: f64,
 }
 
 /// Direction from the model to the viewer and the picture's up vector.
@@ -51,19 +54,21 @@ pub fn direction(name: &str) -> Option<(DVec3, DVec3)> {
     })
 }
 
+/// Rows `from..to` of the picture.
 struct Canvas {
     w: usize,
-    h: usize,
+    from: usize,
+    to: usize,
     color: Vec<[f64; 3]>,
     depth: Vec<f64>,
 }
 
 impl Canvas {
     fn put(&mut self, x: i64, y: i64, depth: f64, c: [f64; 3]) {
-        if x < 0 || y < 0 || x >= self.w as i64 || y >= self.h as i64 {
+        if x < 0 || x >= self.w as i64 || y < self.from as i64 || y >= self.to as i64 {
             return;
         }
-        let i = y as usize * self.w + x as usize;
+        let i = (y as usize - self.from) * self.w + x as usize;
         if depth >= self.depth[i] {
             self.depth[i] = depth;
             self.color[i] = c;
@@ -72,6 +77,10 @@ impl Canvas {
 
     /// Square brush of `half` samples around each step; `bias` lifts the line off its faces.
     fn line(&mut self, a: DVec3, b: DVec3, c: [f64; 3], half: i64, bias: f64, keep: &dyn Fn(f64) -> bool) {
+        let (lo, hi) = (a.y.min(b.y) - half as f64 - 1.0, a.y.max(b.y) + half as f64 + 1.0);
+        if hi < self.from as f64 || lo > self.to as f64 {
+            return;
+        }
         let d = b - a;
         let steps = d.x.abs().max(d.y.abs()).ceil().clamp(1.0, 20_000.0) as usize;
         for i in 0..=steps {
@@ -162,64 +171,123 @@ pub fn draw(
         })
     };
     let light = (z + 0.35 * y - 0.25 * x).normalize();
-    let mut c = Canvas { w, h, color: vec![BACKGROUND; w * h], depth: vec![f64::NEG_INFINITY; w * h] };
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().clamp(1, 8));
 
-    for item in items {
+    // Every corner once: on the screen, its distance to the cut and its light.
+    struct Corner {
+        world: DVec3,
+        screen: DVec3,
+        cut: f64,
+        shade: Option<f64>,
+    }
+    let prepare = |item: &Item| -> Vec<Corner> {
         let m = &item.part.mesh;
-        let base = item.part.color_rgba;
-        for t in m.indices.chunks_exact(3) {
-            let world = [t[0], t[1], t[2]].map(|i| (item.place)(v3(m.positions_mm[i as usize])));
-            let n = (world[1] - world[0]).cross(world[2] - world[0]).normalize_or_zero();
-            let face = m.vertex_face_ids.get(t[0] as usize).copied().unwrap_or(0);
-            let rgb = if item.faces.contains(&face) { HIGHLIGHT_FACE } else { [base[0] as f64, base[1] as f64, base[2] as f64] };
-            // Insides show only through a cut: darker, so the cut reads as a hollow.
-            let front = n.dot(z) >= 0.0;
+        let o = (item.place)(DVec3::ZERO);
+        let corner = |(i, p): (usize, &[f32; 3])| {
+            let world = (item.place)(v3(*p));
             // Surface normals at the corners, so curved faces look smooth.
-            let o = (item.place)(DVec3::ZERO);
-            let shade = [t[0], t[1], t[2]].map(|i| m.normals.get(i as usize).map_or(n, |v| (item.place)(v3(*v)) - o).dot(light));
-            let s = world.map(screen);
-            let d = world.map(cut);
-            let area = (s[1] - s[0]).truncate().perp_dot((s[2] - s[0]).truncate());
-            if area.abs() < 1e-9 {
-                continue;
+            let shade = m.normals.get(i).map(|v| ((item.place)(v3(*v)) - o).dot(light));
+            Corner { world, screen: screen(world), cut: cut(world), shade }
+        };
+        m.positions_mm.iter().enumerate().map(corner).collect()
+    };
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut prepared: Vec<(usize, Vec<Corner>)> = std::thread::scope(|s| {
+        let take = || {
+            let mut mine = Vec::new();
+            while let Some((i, item)) = Some(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).and_then(|i| Some((i, items.get(i)?))) {
+                mine.push((i, prepare(item)));
             }
-            let min = s[0].min(s[1]).min(s[2]);
-            let max = s[0].max(s[1]).max(s[2]);
-            for py in (min.y.floor().max(0.0) as usize)..=(max.y.ceil().min(h as f64 - 1.0).max(0.0) as usize) {
-                for px in (min.x.floor().max(0.0) as usize)..=(max.x.ceil().min(w as f64 - 1.0).max(0.0) as usize) {
-                    let p = DVec2::new(px as f64, py as f64);
-                    let b0 = (s[1].truncate() - p).perp_dot(s[2].truncate() - p) / area;
-                    let b1 = (s[2].truncate() - p).perp_dot(s[0].truncate() - p) / area;
-                    let b2 = 1.0 - b0 - b1;
-                    if b0 < -1e-9 || b1 < -1e-9 || b2 < -1e-9 || b0 * d[0] + b1 * d[1] + b2 * d[2] > 0.0 {
-                        continue;
+            mine
+        };
+        let workers: Vec<_> = (0..threads.min(items.len())).map(|_| s.spawn(take)).collect();
+        workers.into_iter().flat_map(|w| w.join().unwrap_or_default()).collect()
+    });
+    prepared.sort_by_key(|p| p.0);
+    if prepared.len() != items.len() {
+        return Err("the picture could not be drawn".into());
+    }
+
+    let band = |from: usize, to: usize| {
+        let mut c = Canvas { w, from, to, color: vec![BACKGROUND; w * (to - from)], depth: vec![f64::NEG_INFINITY; w * (to - from)] };
+        for (item, (_, corners)) in items.iter().zip(&prepared) {
+            let m = &item.part.mesh;
+            let base = item.part.color_rgba;
+            for t in m.indices.chunks_exact(3) {
+                let v = [t[0], t[1], t[2]].map(|i| &corners[i as usize]);
+                let s = v.map(|v| v.screen);
+                let min = s[0].min(s[1]).min(s[2]);
+                let max = s[0].max(s[1]).max(s[2]);
+                if max.y < from as f64 || min.y > to as f64 {
+                    continue;
+                }
+                let area = (s[1] - s[0]).truncate().perp_dot((s[2] - s[0]).truncate());
+                if area.abs() < 1e-9 {
+                    continue;
+                }
+                let n = (v[1].world - v[0].world).cross(v[2].world - v[0].world).normalize_or_zero();
+                let face = m.vertex_face_ids.get(t[0] as usize).copied().unwrap_or(0);
+                let rgb = if item.faces.contains(&face) { HIGHLIGHT_FACE } else { [base[0] as f64, base[1] as f64, base[2] as f64] };
+                // Insides show only through a cut: darker, so the cut reads as a hollow.
+                let front = n.dot(z) >= 0.0;
+                let shade = v.map(|v| v.shade.unwrap_or_else(|| n.dot(light)));
+                let d = v.map(|v| v.cut);
+                for py in (min.y.floor().max(from as f64) as usize)..=(max.y.ceil().min(to as f64 - 1.0).max(0.0) as usize) {
+                    for px in (min.x.floor().max(0.0) as usize)..=(max.x.ceil().min(w as f64 - 1.0).max(0.0) as usize) {
+                        let p = DVec2::new(px as f64, py as f64);
+                        let b0 = (s[1].truncate() - p).perp_dot(s[2].truncate() - p) / area;
+                        let b1 = (s[2].truncate() - p).perp_dot(s[0].truncate() - p) / area;
+                        let b2 = 1.0 - b0 - b1;
+                        if b0 < -1e-9 || b1 < -1e-9 || b2 < -1e-9 || b0 * d[0] + b1 * d[1] + b2 * d[2] > 0.0 {
+                            continue;
+                        }
+                        let lit = if front { 0.40 + 0.60 * (b0 * shade[0] + b1 * shade[1] + b2 * shade[2]).clamp(0.0, 1.0) } else { 0.35 };
+                        c.put(px as i64, py as i64, b0 * s[0].z + b1 * s[1].z + b2 * s[2].z, rgb.map(|v| v * lit));
                     }
-                    let lit = if front { 0.40 + 0.60 * (b0 * shade[0] + b1 * shade[1] + b2 * shade[2]).clamp(0.0, 1.0) } else { 0.35 };
-                    c.put(px as i64, py as i64, b0 * s[0].z + b1 * s[1].z + b2 * s[2].z, rgb.map(|v| v * lit));
+                }
+            }
+            for e in &m.edges {
+                let marked = item.edges.contains(&(e.edge_id, e.local_edge_index));
+                let (color, half, bias) = if marked { (HIGHLIGHT_EDGE, 3, 6.0) } else { (EDGE, 1, 2.5) };
+                for p in e.points_mm.windows(2) {
+                    let (a, b) = ((item.place)(v3(p[0])), (item.place)(v3(p[1])));
+                    let (da, db) = (cut(a), cut(b));
+                    c.line(screen(a), screen(b), color, half, bias, &|t| da + (db - da) * t <= 0.0);
                 }
             }
         }
-        for e in &m.edges {
-            let marked = item.edges.contains(&(e.edge_id, e.local_edge_index));
-            let (color, half, bias) = if marked { (HIGHLIGHT_EDGE, 3, 6.0) } else { (EDGE, 1, 2.5) };
-            for p in e.points_mm.windows(2) {
-                let (a, b) = ((item.place)(v3(p[0])), (item.place)(v3(p[1])));
-                let (da, db) = (cut(a), cut(b));
-                c.line(screen(a), screen(b), color, half, bias, &|t| da + (db - da) * t <= 0.0);
+        for l in &lines {
+            for p in l.windows(2) {
+                c.line(screen(p[0]), screen(p[1]), SKETCH, 1, 3.0, &|_| true);
             }
         }
-    }
-    for l in &lines {
-        for p in l.windows(2) {
-            c.line(screen(p[0]), screen(p[1]), SKETCH, 1, 3.0, &|_| true);
-        }
+        c.color
+    };
+    // Thin bands, taken in turn: most of a model is often in the middle.
+    let bands: Vec<(usize, usize)> = (0..h).step_by(64).map(|y| (y, (y + 64).min(h))).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut drawn: Vec<(usize, Vec<[f64; 3]>)> = std::thread::scope(|s| {
+        let take = || {
+            let mut mine = Vec::new();
+            while let Some((from, to)) = bands.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                mine.push((*from, band(*from, *to)));
+            }
+            mine
+        };
+        let workers: Vec<_> = (0..threads).map(|_| s.spawn(take)).collect();
+        workers.into_iter().flat_map(|w| w.join().unwrap_or_default()).collect()
+    });
+    drawn.sort_by_key(|d| d.0);
+    let color = drawn.into_iter().map(|d| d.1).collect::<Vec<_>>().concat();
+    if color.len() != w * h {
+        return Err("the picture could not be drawn".into());
     }
 
     let mut rgb = Vec::with_capacity(width * height * 3);
     for py in 0..height {
         for px in 0..width {
             for ch in 0..3 {
-                let sum: f64 = (0..SUPER * SUPER).map(|k| c.color[(py * SUPER + k / SUPER) * w + px * SUPER + k % SUPER][ch]).sum();
+                let sum: f64 = (0..SUPER * SUPER).map(|k| color[(py * SUPER + k / SUPER) * w + px * SUPER + k % SUPER][ch]).sum();
                 rgb.push((sum / (SUPER * SUPER) as f64 * 255.0).round().clamp(0.0, 255.0) as u8);
             }
         }
@@ -231,5 +299,5 @@ pub fn draw(
     let mut writer = enc.write_header().map_err(|e| format!("PNG: {e}"))?;
     writer.write_image_data(&rgb).map_err(|e| format!("PNG: {e}"))?;
     writer.finish().map_err(|e| format!("PNG: {e}"))?;
-    Ok(Picture { png, width_mm: w as f64 / scale })
+    Ok(Picture { png, width_mm: w as f64 / scale, middle: x * mid.x + y * mid.y + z * mid.z, radius_mm: size.length() / 2.0 })
 }

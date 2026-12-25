@@ -12,7 +12,7 @@ use crate::launcher::{AppTheme, ControlSchema, LauncherAction, LauncherState};
 use inventia_math::{PlaneFrame3, Vec2, Vec3};
 use inventia_protocol::{
     ClientRequest, FeatureNode, PlaneCreationMode, PlaneData, RegionRef, ServerResponse,
-    SketchData,
+    SketchData, StudioTabId,
 };
 use inventia_render::{OrbitCamera, SketchOverlayInput, build_dynamic_overlay};
 use crate::profiler_window::ProfilerTelemetry;
@@ -32,6 +32,16 @@ use winit::window::WindowId;
 
 const HOME_TITLE: &str = concat!("Inventia v", env!("CARGO_PKG_VERSION"), " alpha - Home");
 
+/// A viewport of somebody else.
+struct RemoteView {
+    tab_id: StudioTabId,
+    eye_mm: [f64; 3],
+    target_mm: [f64; 3],
+    ortho_scale: f64,
+    is_ortho: bool,
+    cursor_world_mm: Option<[f64; 3]>,
+}
+
 struct StudioApp {
     gpu: Option<GpuWindowContext>,
     rpc: RpcClientHandle,
@@ -49,7 +59,9 @@ struct StudioApp {
     needs_redraw: bool,
     last_interaction_time: web_time::Instant,
     last_spectate_broadcast: web_time::Instant,
-    last_broadcast_camera: Option<OrbitCamera>,
+    last_broadcast_camera: Option<(StudioTabId, OrbitCamera)>,
+    /// What the person followed looks at, until it is shown here.
+    remote_view: Option<RemoteView>,
     /// Theme currently applied to egui (re-applied only when the setting changes).
     applied_theme: Option<AppTheme>,
     window_title: String,
@@ -135,6 +147,7 @@ impl StudioApp {
             last_interaction_time: web_time::Instant::now(),
             last_spectate_broadcast: web_time::Instant::now(),
             last_broadcast_camera: None,
+            remote_view: None,
             applied_theme: None,
             window_title: String::new(),
             viewport_scene: scene_sync::ViewportScene::new(),
@@ -348,8 +361,21 @@ impl StudioApp {
                         }
                         ServerResponse::PeersListUpdated {
                             peers,
+                            your_client_id,
                             spectator_count_for_you,
                         } => {
+                            if let Some(id) = self.ui_state.spectating_client_id
+                                && !peers.iter().any(|p| p.client_id == id)
+                            {
+                                self.ui_state.spectating_client_id = None;
+                                self.remote_view = None;
+                                self.ui_state.status_message = "Who you were following left the document".into();
+                            }
+                            if spectator_count_for_you > self.ui_state.spectator_count_for_you {
+                                // Somebody new watches: tell them where we are now.
+                                self.last_broadcast_camera = None;
+                            }
+                            self.ui_state.my_client_id = your_client_id;
                             self.ui_state.connected_peers = peers;
                             self.ui_state.spectator_count_for_you = spectator_count_for_you;
                         }
@@ -364,7 +390,7 @@ impl StudioApp {
                             ..
                         } => {
                             if self.ui_state.spectating_client_id == Some(source_client_id) {
-                                self.apply_remote_view(tab_id, eye_mm, target_mm, ortho_scale, is_ortho, cursor_world_mm);
+                                self.follow(RemoteView { tab_id, eye_mm, target_mm, ortho_scale, is_ortho, cursor_world_mm });
                             }
                         }
                     }
@@ -372,6 +398,7 @@ impl StudioApp {
             }
         }
         self.process_cloud_effects();
+        self.show_remote_view();
         if had_event {
             self.last_interaction_time = web_time::Instant::now();
         }
@@ -381,19 +408,19 @@ impl StudioApp {
         self.telemetry.record_span("network_drain", t0.elapsed().as_secs_f64() * 1000.0);
     }
 
-    /// Moves the camera to a remote viewport (spectating a peer / following a collaborator).
-    fn apply_remote_view(
-        &mut self,
-        tab_id: inventia_protocol::StudioTabId,
-        eye_mm: [f64; 3],
-        target_mm: [f64; 3],
-        ortho_scale: f64,
-        is_ortho: bool,
-        cursor_world_mm: Option<[f64; 3]>,
-    ) {
-        if self.ui_state.snapshot.active_tab_id != tab_id {
-            self.rpc.send(ClientRequest::SelectTab { tab_id });
+    /// Takes over a remote viewport (spectating a peer / following a collaborator): asks for its
+    /// tab once; the camera follows when the tab is here.
+    fn follow(&mut self, view: RemoteView) {
+        let asked = self.remote_view.as_ref().is_some_and(|v| v.tab_id == view.tab_id);
+        if !asked && self.ui_state.snapshot.active_tab_id != view.tab_id {
+            self.rpc.send(ClientRequest::SelectTab { tab_id: view.tab_id });
         }
+        self.remote_view = Some(view);
+    }
+
+    fn show_remote_view(&mut self) {
+        let here = self.ui_state.snapshot.active_tab_id;
+        let Some(RemoteView { eye_mm, target_mm, ortho_scale, is_ortho, cursor_world_mm, .. }) = self.remote_view.take_if(|v| v.tab_id == here) else { return };
         let eye = Vec3::new(eye_mm[0] as f32, eye_mm[1] as f32, eye_mm[2] as f32);
         let target = Vec3::new(target_mm[0] as f32, target_mm[1] as f32, target_mm[2] as f32);
         let dist = (eye - target).length();
@@ -442,7 +469,14 @@ impl StudioApp {
                     self.launcher.in_launcher = true;
                 }
                 CloudEffect::FollowCamera(p) => {
-                    self.apply_remote_view(p.tab_id, p.eye_mm, p.target_mm, p.ortho_scale, p.is_ortho, p.cursor_world_mm);
+                    self.follow(RemoteView {
+                        tab_id: p.tab_id,
+                        eye_mm: p.eye_mm,
+                        target_mm: p.target_mm,
+                        ortho_scale: p.ortho_scale,
+                        is_ortho: p.is_ortho,
+                        cursor_world_mm: p.cursor_world_mm,
+                    });
                 }
             }
         }
@@ -463,8 +497,9 @@ impl StudioApp {
         if (self.ui_state.spectator_count_for_you > 0 || shared_doc)
             && self.last_spectate_broadcast.elapsed() >= std::time::Duration::from_millis(interval_ms)
         {
-            let cam_changed = self.last_broadcast_camera.as_ref().is_none_or(|c| {
-                (c.target - self.camera.target).length() > 0.01
+            let cam_changed = self.last_broadcast_camera.as_ref().is_none_or(|(tab, c)| {
+                *tab != self.ui_state.snapshot.active_tab_id
+                    || (c.target - self.camera.target).length() > 0.01
                     || (c.distance_mm - self.camera.distance_mm).abs() > 0.01
                     || (c.yaw_rad - self.camera.yaw_rad).abs() > 0.005
                     || (c.pitch_rad - self.camera.pitch_rad).abs() > 0.005
@@ -482,7 +517,7 @@ impl StudioApp {
                     is_ortho: self.camera.orthographic,
                     cursor_world_mm: None,
                 });
-                self.last_broadcast_camera = Some(self.camera.clone());
+                self.last_broadcast_camera = Some((self.ui_state.snapshot.active_tab_id, self.camera.clone()));
                 self.last_spectate_broadcast = web_time::Instant::now();
             }
         }
@@ -912,6 +947,7 @@ impl ApplicationHandler<()> for StudioApp {
                 self.lmb_down = false;
                 self.rmb_down = false;
                 self.mmb_down = false;
+                self.ui_state.orbit_nav.end_gesture();
                 self.ui_state.right_mouse_down_pos = None;
                 self.ui_state.box_select = None;
                 self.ui_state.viewport_left_pressed = false;
@@ -1004,6 +1040,9 @@ impl ApplicationHandler<()> for StudioApp {
                 self.needs_redraw = true;
                 self.last_interaction_time = web_time::Instant::now();
                 let down = state == ElementState::Pressed;
+                if button != MouseButton::Left {
+                    self.ui_state.orbit_nav.end_gesture();
+                }
                 match button {
                     MouseButton::Right => {
                         self.rmb_down = down;

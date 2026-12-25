@@ -26,6 +26,9 @@ struct Client {
     sender: mpsc::Sender<ServerResponse>,
     email: String,
     spectating_target: Option<u64>,
+    agent: bool,
+    /// What it last said it looks at (a `SpectateFrame`), for who starts to follow it.
+    last_view: Option<ServerResponse>,
 }
 
 /// What a client that opens the document is told first.
@@ -99,7 +102,7 @@ impl CollabHub {
     pub fn register_with_id(&self, id: u64, active_tab_id: StudioTabId, sender: mpsc::Sender<ServerResponse>, email: String) {
         let mut s = self.lock();
         s.next_client_id = s.next_client_id.max(id + 1);
-        s.clients.insert(id, Client { active_tab_id, sender, email, spectating_target: None });
+        s.clients.insert(id, Client { active_tab_id, sender, email, spectating_target: None, agent: false, last_view: None });
     }
 
     /// The client left. What only it waited for is stopped.
@@ -147,9 +150,21 @@ impl CollabHub {
         }
     }
 
-    pub fn set_spectating(&self, client_id: u64, target: Option<u64>) {
+    pub fn set_agent(&self, client_id: u64, agent: bool) {
         if let Some(c) = self.lock().clients.get_mut(&client_id) {
+            c.agent = agent;
+        }
+    }
+
+    /// Follows what `target` looks at, beginning with what it looks at now.
+    pub fn set_spectating(&self, client_id: u64, target: Option<u64>) {
+        let mut s = self.lock();
+        let now = target.and_then(|t| s.clients.get(&t)).and_then(|t| t.last_view.clone());
+        if let Some(c) = s.clients.get_mut(&client_id) {
             c.spectating_target = target;
+            if let Some(view) = now {
+                let _ = c.sender.send(view);
+            }
         }
     }
 
@@ -184,15 +199,17 @@ impl CollabHub {
         let peers = peers(&s);
         for (id, c) in &s.clients {
             let spectator_count_for_you = s.clients.values().filter(|o| o.spectating_target == Some(*id)).count() as u32;
-            let _ = c.sender.send(ServerResponse::PeersListUpdated { peers: peers.clone(), spectator_count_for_you });
+            let _ = c.sender.send(ServerResponse::PeersListUpdated { peers: peers.clone(), your_client_id: *id, spectator_count_for_you });
         }
     }
 
     pub fn forward_spectate_frame(&self, source_client_id: u64, frame: ServerResponse) {
-        for c in self.lock().clients.values() {
-            if c.spectating_target == Some(source_client_id) {
-                let _ = c.sender.send(frame.clone());
-            }
+        let mut s = self.lock();
+        for c in s.clients.values().filter(|c| c.spectating_target == Some(source_client_id)) {
+            let _ = c.sender.send(frame.clone());
+        }
+        if let Some(c) = s.clients.get_mut(&source_client_id) {
+            c.last_view = Some(frame);
         }
     }
 
@@ -430,6 +447,7 @@ fn peers(s: &State) -> Vec<ConnectedPeerInfo> {
             email: c.email.clone(),
             active_tab_id: c.active_tab_id,
             active_tab_name: s.tabs.iter().find(|t| t.id == c.active_tab_id).map_or_else(|| "Unknown Tab".into(), |t| t.name.clone()),
+            agent: c.agent,
         })
         .collect();
     list.sort_by_key(|p| p.client_id);

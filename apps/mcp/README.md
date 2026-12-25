@@ -23,7 +23,7 @@ Reading: node permission VIEW. Editing: `--allow-edits`, not view-only, then the
 | `get_geometry` | search faces and edges by kind, type, direction, size, place, part, `made_by` feature (`find.rs`); answers with reference strings | read |
 | `measure`, `check_overlaps` | distances and angles between faces, edges, points and bodies; bodies that go into each other or are closer than a clearance (`measure.rs`, node request `InspectBodies` on the exact shapes) | read |
 | `batch` | many edits in one call and one undo step (`batch.rs`) | edit |
-| `view` | PNG picture (`picture.rs`): direction, section, highlighted faces / edges, sketches | read |
+| `view` | PNG picture (`picture.rs`, drawn in bands on several threads; who follows the agent in the app sees the same place): direction, section, highlighted faces / edges, sketches | read |
 | `create_document`, `create_tab` | a local document (`LOCAL_REMOTE_ID`); a Part Studio or Assembly tab | edit |
 | `add_sketch` | sketch from simple shapes (`sketch.rs`), with real constraints, dimensions and `#var` sizes; answers with the regions | edit |
 | `upsert_feature` | create, or change some fields of, one feature (solids, holes, lofts, surfaces, sheet metal, frames); references as strings, screws and profiles by name, defaults for left-out fields | edit |
@@ -38,7 +38,7 @@ Reading: node permission VIEW. Editing: `--allow-edits`, not view-only, then the
 | `export` | a file with a plain name inside `--export-dir`: `.step`, `.dxf` (flat faces or a drawing), `.pdf` (a drawing); node: EXPORT | export |
 
 - **References**: face `"<part>/<face>"`, edge `"<part>/<edge>/<local index>"` (`geometry.rs`). They follow the kernel's ids and can change with the model; an unknown one is an error, never a guess.
-- **Answers are short**: only what is needed to go on (ids, regions, changed parts, problems). `detail: true` gives everything. Long lists say how much was left out. The answer is sent once, as text.
+- **Answers are short**: only what is needed to go on (ids, regions, changed parts, problems). `detail: true` gives everything. Lists stop at 40 rows (12 in what an edit changed) and `more` says how many there are; `get_snapshot` takes `search`, `offset` and `limit`. Instances that moved less than 0.001 mm / degree are not reported, and mates that were already bad are only counted. The answer is sent once, as text.
 - **Searches instead of references**: any argument that takes a face or edge also takes `{"find": {...}}` with the filters of `get_geometry`; a list takes every match, a single place must match exactly one.
 - **`batch`** runs its steps in order; `"as": "name"` lets later steps write `$name` (feature id) or `$name.part` (part id). When a step fails, all steps before it are undone, unless `keep_on_error`. `JoinUndoSteps` makes the rest one undo step. `add_script` is not allowed in it: a person reads scripts one at a time.
 - **Every edit answers with `changes`**: parts added / removed / resized (volume, bounds), moved instances, mate problems, `ok`, the rebuild `error`, and a `warning` when a feature changed no part, an "Add" touched nothing, or the number of parts changed unexpectedly. `ok` is false for a failing feature, a sketch whose sizes contradict each other and mates that cannot hold. This is how an agent notices that something went wrong.

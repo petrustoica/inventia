@@ -90,7 +90,10 @@ impl NodeLink {
         write_frame(&mut link.stream, &ClientRequest::Ping).map_err(|e| e.to_string())?;
         let first = link.frames.recv_timeout(HELLO_TIMEOUT).map_err(|_| format!("the node at {addr} does not answer"))?;
         match first? {
-            ServerResponse::Pong { protocol_version, .. } if protocol_version == WIRE_PROTOCOL_VERSION => Ok(link),
+            ServerResponse::Pong { protocol_version, .. } if protocol_version == WIRE_PROTOCOL_VERSION => {
+                link.tell(&ClientRequest::Introduce { agent: true }).map_err(String::from)?;
+                Ok(link)
+            }
             ServerResponse::Pong { protocol_version, .. } => Err(format!(
                 "the node at {addr} speaks wire protocol {protocol_version}, this program speaks {WIRE_PROTOCOL_VERSION}; use matching builds"
             )),
@@ -138,6 +141,11 @@ impl NodeLink {
         }
         self.meshes = now;
         Ok(())
+    }
+
+    /// Sends something that has no answer.
+    pub fn tell(&mut self, req: &ClientRequest) -> Result<(), LinkError> {
+        write_frame(&mut self.stream, req).map_err(|e| LinkError::Broken(format!("lost the node connection: {e}")))
     }
 
     /// Send `req` and return every frame the node sent until it answered the barrier `Ping`.

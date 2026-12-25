@@ -429,13 +429,18 @@ pub fn draw_ui(
                     }
                 });
                 ui.separator();
-                if ui_state.connected_peers.is_empty() {
+                if ui_state.connected_peers.iter().all(|p| p.client_id == ui_state.my_client_id) {
                     ui.weak("No other collaborators currently connected.");
                 } else {
                     for peer in &ui_state.connected_peers {
                         ui.horizontal(|ui| {
                             let is_spectating = ui_state.spectating_client_id == Some(peer.client_id);
-                            ui.label(format!("{} ({})", peer.email, peer.active_tab_name));
+                            let who = if peer.agent { format!("AI agent of {}", peer.email) } else { peer.email.clone() };
+                            let you = if peer.client_id == ui_state.my_client_id { ", you" } else { "" };
+                            ui.label(format!("{who} ({}{you})", peer.active_tab_name));
+                            if !you.is_empty() {
+                                return;
+                            }
                             if is_spectating {
                                 if ui.button(egui::RichText::new("Stop").color(egui::Color32::from_rgb(231, 76, 60))).clicked() {
                                     rpc.send(ClientRequest::SpectatePeer { target_client_id: None });
@@ -664,7 +669,7 @@ pub fn draw_ui(
 
     // Each kind of tab keeps its own width: an assembly's rows are longer.
     let panel = if ui_state.snapshot.is_assembly { "inventia_assembly_tree" } else { "inventia_feature_tree" };
-    egui::SidePanel::left(panel).default_width(245.0).resizable(true).show(ctx, |ui| {
+    egui::SidePanel::left(panel).default_width(245.0).width_range(150.0..=900.0).resizable(true).show(ctx, |ui| {
         // Read-only workspaces (view only): selection, hide / show and transparency stay
         // enabled (client-local, see `view_only.rs`); every editing control is disabled inside.
         if drawing_tab {
@@ -672,7 +677,7 @@ pub fn draw_ui(
         } else if simulation_tab {
             crate::simulation_tab::draw_simulation_panel(ui, ui_state, rpc);
         } else {
-            draw_tree_panel(ui, ui_state, camera, rpc);
+            crate::widgets::keep_width(ui, |ui| draw_tree_panel(ui, ui_state, camera, rpc));
         }
     });
     // What the panels leave of the window is the visible 3D viewport.

@@ -691,6 +691,39 @@ pub fn fill_resized(ui: &mut Ui) {
     }
 }
 
+/// Name of a row in a tree: cut off with "..." where the panel ends (all of it on hover), so that
+/// long names never set how wide the panel is. `reserve` = room for buttons behind it.
+pub fn row_label(ui: &mut egui::Ui, selected: bool, text: impl Into<egui::RichText>, reserve: f32) -> egui::Response {
+    let text: egui::RichText = text.into();
+    let full = text.text().to_string();
+    let pad = ui.spacing().button_padding;
+    let width = (ui.available_width() - reserve - 2.0 * pad.x).max(20.0);
+    let galley = egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Truncate), width, egui::TextStyle::Button);
+    let mut size = galley.size() + 2.0 * pad;
+    size.y = size.y.max(ui.spacing().interact_size.y);
+    let (rect, response) = ui.allocate_at_least(size, egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, ui.is_enabled(), selected, &full));
+    let elided = galley.elided;
+    if ui.is_rect_visible(rect) {
+        let look = ui.style().interact_selectable(&response, selected);
+        if selected || response.hovered() || response.highlighted() || response.has_focus() {
+            ui.painter().rect(rect.expand(look.expansion), look.corner_radius, look.weak_bg_fill, look.bg_stroke, egui::StrokeKind::Inside);
+        }
+        let at = ui.layout().align_size_within_rect(galley.size(), rect.shrink2(pad)).min;
+        ui.painter().galley(at, galley, look.text_color());
+    }
+    if elided { response.on_hover_text(full) } else { response }
+}
+
+/// Draws into what is left of a side panel; what is wider is cut off instead of widening the panel.
+pub fn keep_width(ui: &mut egui::Ui, draw: impl FnOnce(&mut egui::Ui)) {
+    let rect = ui.available_rect_before_wrap();
+    let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    inside.set_clip_rect(rect.expand2(egui::vec2(4.0, 0.0)).intersect(ui.clip_rect()));
+    draw(&mut inside);
+    ui.advance_cursor_after_rect(rect);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

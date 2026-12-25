@@ -1753,7 +1753,7 @@ pub fn draw_assembly_instance_panel(
     };
 
     ui.separator();
-    ui.label(RichText::new(format!("Selected: {}", inst.name)).strong());
+    ui.add(egui::Label::new(RichText::new(format!("Selected: {}", inst.name)).strong()).truncate());
 
     let mut changed = false;
 

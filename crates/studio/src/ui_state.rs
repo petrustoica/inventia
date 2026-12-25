@@ -511,6 +511,8 @@ pub struct ClientUiState {
     /// A long computation on the open document, as the server last reported it.
     pub work: Option<inventia_protocol::WorkProgress>,
     pub spectating_client_id: Option<u64>,
+    /// Our own entry in `connected_peers`.
+    pub my_client_id: u64,
     pub spectated_cursor_world_mm: Option<[f64; 3]>,
     pub live_peers_popup_open: bool,
     pub status_message: String,
@@ -766,6 +768,7 @@ impl ClientUiState {
             spectator_count_for_you: 0,
             work: None,
             spectating_client_id: None,
+            my_client_id: 0,
             spectated_cursor_world_mm: None,
             live_peers_popup_open: false,
             status_message: String::new(),

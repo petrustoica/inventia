@@ -8,8 +8,8 @@
 //!   target depth. The camera math
 //!   (`OrbitCamera::orbit_about`) keeps the pivot fixed on screen, and choosing a pivot
 //!   never moves the camera, so the view does not jump when the orbit starts.
-//! * A gesture is "new" when the orbit callback was not invoked for the previous cursor
-//!   position or after a pause; no extra mouse-button hooks are needed.
+//! * A gesture lasts from pressing the button to letting it go ([`OrbitNavState::end_gesture`]):
+//!   resting the mouse in between never moves the pivot.
 //! * Zoom anchors on the model point under the cursor when there is one.
 
 use web_time::{Duration, Instant};
@@ -21,8 +21,6 @@ use crate::ui_state::ClientUiState;
 
 /// Pixel radius searched for geometry when the cursor is not over a face.
 pub const PIVOT_SEARCH_PX: f32 = 40.0;
-/// A pause longer than this starts a new orbit gesture.
-const GESTURE_GAP: Duration = Duration::from_millis(250);
 /// How long the pivot marker stays visible after the last orbit step.
 pub const MARKER_LINGER: Duration = Duration::from_millis(350);
 
@@ -30,20 +28,20 @@ pub const MARKER_LINGER: Duration = Duration::from_millis(350);
 pub struct OrbitNavState {
     /// Pivot of the current / last orbit gesture (world mm).
     pub pivot: Option<DVec3>,
-    last_cursor: Option<Vec2>,
+    /// The button is still down since the pivot was chosen.
+    held: bool,
     last_step: Option<Instant>,
 }
 
 impl OrbitNavState {
     /// Pivot to draw as a marker (only while orbiting).
     pub fn marker(&self) -> Option<DVec3> {
-        self.pivot.filter(|_| self.last_step.is_some_and(|t| t.elapsed() < MARKER_LINGER))
+        self.pivot.filter(|_| self.held || self.last_step.is_some_and(|t| t.elapsed() < MARKER_LINGER))
     }
 
-    fn is_new_gesture(&self, cursor_px: Vec2, delta: Vec2) -> bool {
-        let continuous = self.last_cursor.is_some_and(|c| (c - (cursor_px - delta)).length() < 0.5);
-        let recent = self.last_step.is_some_and(|t| t.elapsed() < GESTURE_GAP);
-        !(continuous && recent)
+    /// A mouse button was pressed or let go: the next orbit chooses its pivot afresh.
+    pub fn end_gesture(&mut self) {
+        self.held = false;
     }
 }
 
@@ -90,7 +88,7 @@ pub fn orbit_camera(ui_state: &mut ClientUiState, camera: &mut OrbitCamera, curs
         return;
     }
     let nav = &ui_state.orbit_nav;
-    let pivot = if nav.is_new_gesture(cursor_px, delta) || nav.pivot.is_none() {
+    let pivot = if !nav.held || nav.pivot.is_none() {
         // The pick uses the position where the gesture started.
         let p = choose_pivot(ui_state, camera, cursor_px - delta, vp, ui_state.orbit_nav.pivot);
         ui_state.orbit_nav.pivot = Some(p);
@@ -100,7 +98,7 @@ pub fn orbit_camera(ui_state: &mut ClientUiState, camera: &mut OrbitCamera, curs
     };
     camera.orbit_about(delta, pivot);
     let nav = &mut ui_state.orbit_nav;
-    nav.last_cursor = Some(cursor_px);
+    nav.held = true;
     nav.last_step = Some(Instant::now());
 }
 

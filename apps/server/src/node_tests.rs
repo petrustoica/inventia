@@ -1764,14 +1764,14 @@ fn a_long_computation_blocks_nobody_and_can_be_stopped() {
     let node = start(&dir);
     let mut a = Client::connect(node.local_addr);
     let doc = new_local_doc(&mut a, "Pins");
-    let (before, body) = pins_on_a_plate(&mut a, 60);
+    let (before, body) = pins_on_a_plate(&mut a, 84);
     let FeatureNode::Extrude(mut plate) = before.features.iter().find(|f| f.id() == body).unwrap().clone() else { panic!() };
     let old_depth = plate.depth_mm;
     plate.depth_mm = 6.5;
 
     // Not waited for.
     write_frame(&mut a.s, &ClientRequest::UpsertFeature { feature: FeatureNode::Extrude(plate) }).unwrap();
-    std::thread::sleep(Duration::from_millis(400));
+    std::thread::sleep(Duration::from_millis(100));
 
     let quick = |what: &str, f: &mut dyn FnMut()| {
         let t0 = Instant::now();
@@ -1848,4 +1848,54 @@ fn opening_shows_the_outline_first() {
     assert!(node.node.session_count() <= 1);
     node.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Who starts to follow somebody sees at once where they are, also when they do not move; an
+/// AI agent is told apart from the person it works for.
+#[test]
+fn following_somebody_starts_with_what_they_look_at() {
+    let dir = temp_dir("follow");
+    std::fs::create_dir_all(&dir).unwrap();
+    let node = start(&dir);
+    let mut agent = Client::connect(node.local_addr);
+    agent.call(ClientRequest::Introduce { agent: true });
+    let doc = new_local_doc(&mut agent, "Follow");
+    let tab_id = agent.snapshot().active_tab_id;
+    let look = |x: f64| ClientRequest::SendViewportState {
+        tab_id,
+        eye_mm: [x, -100.0, 50.0],
+        target_mm: [0.0; 3],
+        up: [0.0, 0.0, 1.0],
+        ortho_scale: 100.0,
+        is_ortho: false,
+        cursor_world_mm: None,
+    };
+    agent.call(look(10.0));
+
+    let mut person = Client::connect(node.local_addr);
+    person.call(ClientRequest::Cloud(CloudRequest::OpenDocument { doc_id: doc.doc_id.clone(), target: OpenTarget::Branch("main".into()) }));
+    let frames = person.call(ClientRequest::RequestPeersList);
+    let (peers, me) = frames
+        .iter()
+        .rev()
+        .find_map(|f| match f {
+            ServerResponse::PeersListUpdated { peers, your_client_id, .. } => Some((peers.clone(), *your_client_id)),
+            _ => None,
+        })
+        .expect("peers");
+    assert_eq!(peers.len(), 2);
+    let other = peers.iter().find(|p| p.client_id != me).expect("the agent");
+    assert!(other.agent && !peers.iter().find(|p| p.client_id == me).expect("me").agent);
+
+    let eye = |frames: &[ServerResponse]| {
+        frames.iter().rev().find_map(|f| match f {
+            ServerResponse::SpectateFrame { source_client_id, eye_mm, .. } => Some((*source_client_id, eye_mm[0])),
+            _ => None,
+        })
+    };
+    let frames = person.call(ClientRequest::SpectatePeer { target_client_id: Some(other.client_id) });
+    assert_eq!(eye(&frames), Some((other.client_id, 10.0)));
+    agent.call(look(25.0));
+    assert_eq!(eye(&person.call(ClientRequest::Ping)), Some((other.client_id, 25.0)));
+    node.shutdown();
 }
