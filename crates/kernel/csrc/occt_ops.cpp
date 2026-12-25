@@ -605,6 +605,32 @@ static void note_skipped_edges(char** out_error, size_t total, size_t gone, size
     if (!msg.empty()) set_err(out_error, msg);
 }
 
+enum class Fit { Wrong, Flawed, Good };
+
+/// Whether rounding or bevelling edges gave something that can be right. OpenCASCADE sometimes
+/// says "done" and answers with a body that lost a side or crosses itself. `length` = of the
+/// edges worked on, `size` = radius or larger distance. Flawed = the sizes are plausible, but
+/// the body has errors the one before did not have.
+static Fit judge_edges(const TopoDS_Shape& before, const TopoDS_Shape& after, double length, double size) {
+    if (after.IsNull()) return Fit::Wrong;
+    if (!has_solid(before)) return Fit::Good;
+    if (!has_solid(after)) return Fit::Wrong;
+    GProp_GProps a, b;
+    BRepGProp::VolumeProperties(before, a);
+    BRepGProp::VolumeProperties(after, b);
+    const double v0 = std::fabs(a.Mass()), v1 = std::fabs(b.Mass());
+    // What a radius takes from an edge as sharp as 25 degrees; blunter ones lose less.
+    if (v1 <= 0.0 || std::fabs(v1 - v0) > 4.0 * size * size * (length + 2.0 * size) + 1e-6 * v0) return Fit::Wrong;
+    if (BRepCheck_Analyzer(after, true, true).IsValid()) return Fit::Good;
+    return BRepCheck_Analyzer(before, true, true).IsValid() ? Fit::Flawed : Fit::Good;
+}
+
+template <class Maker> static double worked_length(const Maker& mk) {
+    double l = 0.0;
+    for (int i = 1; i <= mk.NbContours(); ++i) l += mk.Length(i);
+    return l;
+}
+
 /// Edges of `edges` that are gone from the shape.
 static size_t count_gone(const naming::SubIds& ids, const OcctEdgeRefC* edges, size_t num_edges) {
     size_t gone = 0;
@@ -634,7 +660,7 @@ extern "C" OcctShapeHandle* occt_fillet_edges(
         if (gone == num_edges) { set_err(out_error, "None of its edges exist any more; edit the feature and pick them again"); return nullptr; }
         size_t refused = 0;
 
-        bool multi_ok = false;
+        bool multi_ok = false, flawed = false;
         TopoDS_Shape result_shape;
         NameMap result_names;
 
@@ -649,11 +675,13 @@ extern "C" OcctShapeHandle* occt_fillet_edges(
             }
             if (!blend_names.empty() || mk.NbContours() > 0) {
                 mk.Build();
-                if (mk.IsDone() && !mk.Shape().IsNull()) {
+                const Fit fit = mk.IsDone() ? judge_edges(shape->shape, mk.Shape(), worked_length(mk), radius_mm) : Fit::Wrong;
+                if (fit != Fit::Wrong) {
                     result_shape = mk.Shape();
                     result_names = naming::propagate(in_names, mk, result_shape);
                     naming::name_generated(result_names, mk, blend_names, result_shape);
-                    multi_ok = true;
+                    multi_ok = fit == Fit::Good;
+                    flawed = !multi_ok;
                 }
             }
         } catch (...) {
@@ -674,7 +702,7 @@ extern "C" OcctShapeHandle* occt_fillet_edges(
                     BRepFilletAPI_MakeFillet mk(cur);
                     mk.Add(radius_mm, edge);
                     mk.Build();
-                    if (mk.IsDone() && !mk.Shape().IsNull()) {
+                    if (mk.IsDone() && judge_edges(cur, mk.Shape(), worked_length(mk), radius_mm) == Fit::Good) {
                         TopoDS_Shape next = mk.Shape();
                         NameMap next_names = naming::propagate(cur_names, mk, next);
                         if (const SubName* en = cur_ids.edge_name(edge)) {
@@ -689,12 +717,17 @@ extern "C" OcctShapeHandle* occt_fillet_edges(
                 }
                 if (success_count == built_before) refused++;
             }
-            if (success_count == 0) {
+            if (success_count == 0 && !flawed) {
                 set_err(out_error, "The radius " + mm_text(radius_mm) + " does not fit these edges; use a smaller one");
                 return nullptr;
             }
-            result_shape = cur;
-            result_names = std::move(cur_names);
+            // One by one gave less: all at once has a flaw, but every edge.
+            if (flawed && refused > 0) {
+                refused = 0;
+            } else {
+                result_shape = cur;
+                result_names = std::move(cur_names);
+            }
         }
 
         note_skipped_edges(out_error, num_edges, gone, refused, "radius");
@@ -748,72 +781,28 @@ static bool apply_single_edge_chamfer(
 
     double angle_rad = angle_deg * (3.14159265358979323846 / 180.0);
 
-    // Strategy A (for mode == 0): try mk.Add(d1, edge) without reference face first
-    if (mode == 0) {
+    // The first distance belongs to the larger face. Asked from the smaller one, the distances
+    // change places: the same bevel, which OpenCASCADE sometimes builds only that way round.
+    const auto attempt = [&](const auto& add) {
         try {
             BRepFilletAPI_MakeChamfer mk(in_shape);
-            mk.Add(d1, edge);
+            add(mk);
             mk.Build();
-            if (mk.IsDone() && !mk.Shape().IsNull()) {
-                finish(mk);
-                return true;
-            }
-        } catch (const Standard_Failure&) {
+            if (!mk.IsDone() || judge_edges(in_shape, mk.Shape(), worked_length(mk), mode == 1 ? std::max(d1, d2) : d1) != Fit::Good) return false;
+            finish(mk);
+            return true;
         } catch (...) {
+            return false;
         }
-    }
-
-    // Strategy B: Try with each candidate ref_face
+    };
+    if (mode == 0 && attempt([&](auto& mk) { mk.Add(d1, edge); })) return true;
     for (size_t fi = 0; fi < candidate_faces.size(); ++fi) {
-        const auto& ref_face = candidate_faces[fi];
-        try {
-            BRepFilletAPI_MakeChamfer mk(in_shape);
-            if (mode == 0) {
-                mk.Add(d1, d1, edge, ref_face);
-            } else if (mode == 1) {
-                mk.Add(d1, d2, edge, ref_face);
-            } else if (mode == 2) {
-                mk.AddDA(d1, angle_rad, edge, ref_face);
-            }
-            mk.Build();
-            if (mk.IsDone() && !mk.Shape().IsNull()) {
-                finish(mk);
-                return true;
-            }
-        } catch (const Standard_Failure&) {
-        } catch (...) {
-        }
-
-        if (mode == 1) {
-            try {
-                BRepFilletAPI_MakeChamfer mk(in_shape);
-                mk.Add(d2, d1, edge, ref_face);
-                mk.Build();
-                if (mk.IsDone() && !mk.Shape().IsNull()) {
-                    finish(mk);
-                    return true;
-                }
-            } catch (const Standard_Failure&) {
-            } catch (...) {
-            }
-        }
+        const TopoDS_Face& face = candidate_faces[fi];
+        const bool ok = mode == 0 ? attempt([&](auto& mk) { mk.Add(d1, d1, edge, face); })
+                      : mode == 1 ? attempt([&](auto& mk) { fi == 0 ? mk.Add(d1, d2, edge, face) : mk.Add(d2, d1, edge, face); })
+                      : fi == 0 && attempt([&](auto& mk) { mk.AddDA(d1, angle_rad, edge, face); });
+        if (ok) return true;
     }
-
-    // Strategy C (fallback for mode == 1 if asymmetric face chamfer fails): try symmetric fallback
-    if (mode == 1) {
-        try {
-            BRepFilletAPI_MakeChamfer mk(in_shape);
-            mk.Add(d1 < d2 ? d1 : d2, edge);
-            mk.Build();
-            if (mk.IsDone() && !mk.Shape().IsNull()) {
-                finish(mk);
-                return true;
-            }
-        } catch (const Standard_Failure&) {
-        } catch (...) {
-        }
-    }
-
     return false;
 }
 
@@ -937,7 +926,7 @@ extern "C" OcctShapeHandle* occt_chamfer_edges(
         TopTools_IndexedDataMapOfShapeListOfShape edge_face_map;
         TopExp::MapShapesAndAncestors(shape->shape, TopAbs_EDGE, TopAbs_FACE, edge_face_map);
 
-        bool multi_ok = false;
+        bool multi_ok = false, flawed = false;
         TopoDS_Shape result_shape;
         NameMap result_names;
         std::vector<std::pair<TopoDS_Shape, SubName>> chamfer_names;
@@ -983,11 +972,14 @@ extern "C" OcctShapeHandle* occt_chamfer_edges(
             }
             if (added > 0) {
                 mk.Build();
-                if (mk.IsDone() && !mk.Shape().IsNull()) {
+                const double size = mode == 1 ? std::max(dist1_mm, dist2_mm) : dist1_mm;
+                const Fit fit = mk.IsDone() ? judge_edges(shape->shape, mk.Shape(), worked_length(mk), size) : Fit::Wrong;
+                if (fit != Fit::Wrong) {
                     result_shape = mk.Shape();
                     result_names = naming::propagate(in_names, mk, result_shape);
                     naming::name_generated(result_names, mk, chamfer_names, result_shape);
-                    multi_ok = true;
+                    multi_ok = fit == Fit::Good;
+                    flawed = !multi_ok;
                 }
             }
         } catch (...) {
@@ -1027,12 +1019,16 @@ extern "C" OcctShapeHandle* occt_chamfer_edges(
                     refused++;
                 }
             }
-            if (success_count == 0) {
+            if (success_count == 0 && !flawed) {
                 set_err(out_error, "The distance " + mm_text(dist1_mm) + " does not fit these edges; use a smaller one");
                 return nullptr;
             }
-            result_shape = cur;
-            result_names = std::move(cur_names);
+            if (flawed && refused > 0) {
+                refused = 0;
+            } else {
+                result_shape = cur;
+                result_names = std::move(cur_names);
+            }
         }
 
         note_skipped_edges(out_error, num_edges, gone, refused, "distance");

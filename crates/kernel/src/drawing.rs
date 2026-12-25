@@ -13,6 +13,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use inventia_math::{DVec2, DVec3};
+use inventia_protocol::drawing::LINE_PITCH_MM;
 use inventia_protocol::{DrawingAnnotationGeometry, DrawingDimension, DrawingSheet, DrawingView, DrawingViewDirection};
 
 use crate::KernelError;
@@ -308,16 +309,30 @@ fn straighten(c: &mut ViewCurve) {
 }
 
 /// Height (sheet mm) of view names and dimension texts.
-pub const SHEET_TEXT_HEIGHT_MM: f64 = 3.5;
+pub const SHEET_TEXT_HEIGHT_MM: f64 = inventia_protocol::drawing::TEXT_HEIGHT_MM;
 /// Gap (sheet mm) between a view's lowest edge and its name.
 const VIEW_NAME_GAP_MM: f64 = 4.0;
 
-/// One line of text on the sheet, horizontally centred on `anchor` (baseline).
+/// One line of text on the sheet, horizontally centred on `anchor` (baseline) or, `left`,
+/// starting there.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SheetText {
     pub anchor: DVec2,
     pub height_mm: f64,
     pub text: String,
+    pub left: bool,
+}
+
+/// The lines of an annotation's text.
+fn annotation_texts(a: &DrawingAnnotationGeometry) -> impl Iterator<Item = SheetText> + '_ {
+    a.text.iter().flat_map(|(p, text)| {
+        text.lines().enumerate().map(|(i, line)| SheetText {
+            anchor: DVec2::new(p[0], p[1] - i as f64 * LINE_PITCH_MM),
+            height_mm: SHEET_TEXT_HEIGHT_MM,
+            text: line.to_string(),
+            left: a.left,
+        })
+    })
 }
 
 /// What a drawing dimension shows: its value text followed by the tolerance (`"20 ±0.1"`), the
@@ -356,6 +371,7 @@ impl PlacedView {
             anchor: DVec2::from_array(d.label_pos),
             height_mm: SHEET_TEXT_HEIGHT_MM,
             text: dimension_label(d),
+            left: false,
         }));
         self
     }
@@ -380,7 +396,7 @@ impl PlacedView {
                 }
                 None => off,
             };
-            out.push(SheetText { anchor, height_mm: SHEET_TEXT_HEIGHT_MM, text: self.name.trim().to_string() });
+            out.push(SheetText { anchor, height_mm: SHEET_TEXT_HEIGHT_MM, text: self.name.trim().to_string(), left: false });
         }
         out.extend(self.texts.iter().map(|t| SheetText { anchor: off + t.anchor * self.scale, ..t.clone() }));
         out
@@ -470,14 +486,15 @@ fn dxf_text_value(text: &str) -> String {
     out
 }
 
-/// R12 `TEXT` on layer `TEXT`, horizontally centred (`72 = 1`) on the anchor (`11` / `21`).
+/// R12 `TEXT` on layer `TEXT`, horizontally centred (`72 = 1`) on the anchor (`11` / `21`) or
+/// starting there (`72 = 0`).
 fn dxf_text(out: &mut String, t: &SheetText) {
     let (p, h) = (t.anchor, t.height_mm);
     let v = dxf_text_value(&t.text);
     let _ = write!(
         out,
-        "0\nTEXT\n8\nTEXT\n10\n{:.6}\n20\n{:.6}\n30\n0.0\n40\n{h:.6}\n1\n{v}\n72\n1\n11\n{:.6}\n21\n{:.6}\n31\n0.0\n",
-        p.x, p.y, p.x, p.y
+        "0\nTEXT\n8\nTEXT\n10\n{:.6}\n20\n{:.6}\n30\n0.0\n40\n{h:.6}\n1\n{v}\n72\n{}\n11\n{:.6}\n21\n{:.6}\n31\n0.0\n",
+        p.x, p.y, i32::from(!t.left), p.x, p.y
     );
 }
 
@@ -526,8 +543,8 @@ pub fn sheet_to_dxf(sheet: &DrawingSheet, views: &[PlacedView], annotations: &[D
                 let _ = write!(d, "{}\n{:.6}\n{}\n{:.6}\n{}\n0.0\n", 10 + k, c.x, 20 + k, c.y, 30 + k);
             }
         }
-        if let Some((p, text)) = &a.text {
-            dxf_text(&mut d, &SheetText { anchor: v2(*p), height_mm: SHEET_TEXT_HEIGHT_MM, text: text.clone() });
+        for t in annotation_texts(a) {
+            dxf_text(&mut d, &t);
         }
     }
     for v in views {
@@ -603,7 +620,7 @@ fn approx_text_width(text: &str, height: f64) -> f64 {
 }
 
 fn pdf_text(out: &mut String, t: &SheetText) {
-    let x = t.anchor.x - 0.5 * approx_text_width(&t.text, t.height_mm);
+    let x = t.anchor.x - if t.left { 0.0 } else { 0.5 * approx_text_width(&t.text, t.height_mm) };
     let _ = write!(out, "BT /F1 {:.4} Tf {:.4} {:.4} Td ({}) Tj ET\n", t.height_mm, x, t.anchor.y, pdf_text_literal(&t.text));
 }
 
@@ -661,8 +678,8 @@ pub fn sheet_to_pdf(sheet: &DrawingSheet, views: &[PlacedView], annotations: &[D
     for [p, q, r] in annotations.iter().flat_map(|a| &a.arrows).filter_map(|x| arrow_head(*x)) {
         let _ = write!(content, "{:.4} {:.4} m {:.4} {:.4} l {:.4} {:.4} l f\n", p.x, p.y, q.x, q.y, r.x, r.y);
     }
-    for (p, text) in annotations.iter().filter_map(|a| a.text.as_ref()) {
-        pdf_text(&mut content, &SheetText { anchor: DVec2::from_array(*p), height_mm: SHEET_TEXT_HEIGHT_MM, text: text.clone() });
+    for t in annotations.iter().flat_map(annotation_texts) {
+        pdf_text(&mut content, &t);
     }
     for v in views {
         for t in v.sheet_texts() {

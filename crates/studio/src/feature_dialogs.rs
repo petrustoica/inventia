@@ -1753,6 +1753,7 @@ fn draw_assembly_mate_dialog(ctx: &egui::Context, ui_state: &mut ClientUiState, 
                     (AssemblyMateKind::Cylindrical, "Cylindrical"),
                     (AssemblyMateKind::Planar, "Planar"),
                     (AssemblyMateKind::Parallel, "Parallel"),
+                    (AssemblyMateKind::Ball, "Ball"),
                 ] {
                     ui.selectable_value(&mut dlg.kind, k, l);
                 }

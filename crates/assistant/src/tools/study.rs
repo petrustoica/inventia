@@ -4,6 +4,7 @@
 use std::time::{Duration, Instant};
 
 use inventia_math::DVec3;
+use inventia_protocol::drawing::{LINE_PITCH_MM, wrap_text};
 use inventia_protocol::{
     ClientRequest, DocumentSnapshot, DrawingAnnotation, DrawingAnnotationKind, DrawingSheet, DrawingView, DrawingViewDirection, DrawingViewSource,
     PartMaterial, SheetOrientation, SheetSize, SimBody, SimBodyRef, SimFaceRef, SimFixture, SimFixtureKind, SimForceDirection, SimLoad, SimLoadKind,
@@ -149,16 +150,22 @@ impl Tools {
             rows[w] = rows[w].max(y[1] - y[0]);
         }
         let [width, height] = sheet.dimensions_mm();
-        let used = |s: [f64; 2]| s.iter().filter(|v| **v > 0.0).count().max(1) as f64;
-        let room = |total: f64, s: [f64; 2]| (total - 2.0 * MARGIN_MM - (used(s) + 1.0) * GAP_MM) / (s[0] + s[1]).max(1e-6);
-        let fits = room(width, columns).min(room(height, rows));
-        let scale = match args.get("scale").filter(|v| !v.is_null()) {
-            Some(v) => v.as_f64().filter(|s| *s > 0.0).ok_or("scale must be a number above 0, e.g. 0.5 for 1:2")?,
-            None => SCALES.into_iter().find(|s| *s <= fits).unwrap_or(fits.max(1e-6)),
-        };
         let notes: Vec<String> = match args.get("notes") {
             None | Some(Value::Null) => vec![],
             Some(v) => serde_json::from_value(v.clone()).map_err(|_| "notes must be a list of texts")?,
+        };
+        // One block at the lower left, below the views, at most two thirds of the sheet wide.
+        let notes = wrap_text(&notes.join("\n"), 0.66 * (width - 2.0 * MARGIN_MM));
+        let notes_height = if notes.is_empty() { 0.0 } else { notes.lines().count() as f64 * LINE_PITCH_MM };
+        let used = |s: [f64; 2]| s.iter().filter(|v| **v > 0.0).count().max(1) as f64;
+        let room = |total: f64, s: [f64; 2]| (total - 2.0 * MARGIN_MM - (used(s) + 1.0) * GAP_MM) / (s[0] + s[1]).max(1e-6);
+        let fits = room(width, columns).min(room(height - notes_height, rows));
+        if fits <= 0.0 {
+            return Err("the notes leave no room for the views: shorten them or take a larger sheet".into());
+        }
+        let scale = match args.get("scale").filter(|v| !v.is_null()) {
+            Some(v) => v.as_f64().filter(|s| *s > 0.0).ok_or("scale must be a number above 0, e.g. 0.5 for 1:2")?,
+            None => SCALES.into_iter().find(|s| *s <= fits).unwrap_or(fits.max(1e-6)),
         };
         let start = |s: [f64; 2], i: usize| MARGIN_MM + GAP_MM + if i == 1 && s[0] > 0.0 { s[0] * scale + GAP_MM } else { 0.0 };
         let name = str_arg(args, "name")?.unwrap_or("Drawing").to_string();
@@ -168,12 +175,12 @@ impl Tools {
                 let (c, w) = cell(*d);
                 let position_mm = [
                     start(columns, c) + scale * (0.5 * columns[c] - 0.5 * (x[0] + x[1])),
-                    start(rows, w) + scale * (0.5 * rows[w] - 0.5 * (y[0] + y[1])),
+                    notes_height + start(rows, w) + scale * (0.5 * rows[w] - 0.5 * (y[0] + y[1])),
                 ];
                 t.snapshot_of(&ClientRequest::UpsertDrawingView { view: DrawingView { id: 0, name: format!("{d:?}"), source, direction: *d, scale, position_mm } })?;
             }
-            for (i, text) in notes.into_iter().enumerate() {
-                let kind = DrawingAnnotationKind::Label { text, position_mm: [MARGIN_MM + 5.0, MARGIN_MM + 5.0 + 7.0 * i as f64], leader: None };
+            if !notes.is_empty() {
+                let kind = DrawingAnnotationKind::Label { text: notes, position_mm: [MARGIN_MM, MARGIN_MM + notes_height - LINE_PITCH_MM], leader: None };
                 t.snapshot_of(&ClientRequest::UpsertDrawingAnnotation { annotation: DrawingAnnotation { id: 0, kind } })?;
             }
             let s = t.current()?;

@@ -489,6 +489,11 @@ pub struct BodyPair {
     pub at_mm: [[f64; 3]; 2],
     /// Common volume; 0 = they do not overlap.
     pub overlap_mm3: f64,
+    /// How far they go into each other (the thickness of what they share).
+    pub depth_mm: f64,
+    /// The common body could not be computed; `depth_mm` comes from the display meshes, the exact
+    /// shapes only confirm that the point is inside both.
+    pub uncertain: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

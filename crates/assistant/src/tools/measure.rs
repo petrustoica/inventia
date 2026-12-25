@@ -101,6 +101,19 @@ fn square_distance(delta: DVec3, a: Dir, b: Dir) -> Option<f64> {
     }
 }
 
+/// Pairs `check_overlaps` lists unless told otherwise, the deepest first.
+const PAIRS_LISTED: usize = 20;
+
+fn describe_overlap(o: &mut Value, p: &BodyPair) {
+    o["depth_mm"] = json!(r(p.depth_mm));
+    o["at_mm"] = json!(p.at_mm[0].map(r));
+    if p.uncertain {
+        o["uncertain"] = json!("they do overlap, but how much could not be computed exactly; depth is from the display meshes");
+    } else {
+        o["overlap_mm3"] = json!(r(p.overlap_mm3));
+    }
+}
+
 impl Tools {
     pub(super) fn measure(&mut self, args: &Value) -> ToolResult {
         let snap = self.current()?;
@@ -120,8 +133,10 @@ impl Tools {
                 let p = pairs.first().ok_or_else(|| {
                     if skipped.is_empty() { "a and b must be two different bodies of this tab".to_string() } else { format!("linked or configured parts cannot be measured: {}", skipped.join(", ")) }
                 })?;
-                Ok(if p.overlap_mm3 > 0.0 {
-                    json!({ "overlap": true, "overlap_mm3": r(p.overlap_mm3), "at_mm": p.at_mm[0].map(r) })
+                Ok(if p.depth_mm > 0.0 {
+                    let mut o = json!({ "overlap": true });
+                    describe_overlap(&mut o, p);
+                    o
                 } else {
                     json!({ "overlap": false, "distance_mm": r(p.distance_mm), "closest_points_mm": [p.at_mm[0].map(r), p.at_mm[1].map(r)] })
                 })
@@ -153,10 +168,29 @@ impl Tools {
             instance.or_else(|| snap.parts.iter().find(|p| u64::from(p.part_id) == id).map(|p| p.name.clone())).unwrap_or_default()
         };
         let side = |id: u64| json!({ "id": id, "name": name(id) });
-        let (over, close): (Vec<&BodyPair>, Vec<&BodyPair>) = pairs.iter().partition(|p| p.overlap_mm3 > 0.0);
-        let mut o = json!({ "overlaps": over.iter().map(|p| json!({ "a": side(p.a), "b": side(p.b), "overlap_mm3": r(p.overlap_mm3), "at_mm": p.at_mm[0].map(r) })).collect::<Vec<_>>() });
+        let min_depth = args.get("min_depth_mm").and_then(Value::as_f64).unwrap_or(0.01);
+        let (mut over, mut close): (Vec<&BodyPair>, Vec<&BodyPair>) = pairs.iter().partition(|p| p.depth_mm > 0.0);
+        let all = over.len();
+        over.retain(|p| p.depth_mm >= min_depth);
+        let shallow = all - over.len();
+        over.sort_by(|a, b| b.depth_mm.total_cmp(&a.depth_mm));
+        close.sort_by(|a, b| a.distance_mm.total_cmp(&b.distance_mm));
+        let shown = args.get("limit").and_then(Value::as_u64).map_or(PAIRS_LISTED, |n| n as usize);
+        let list = over.iter().take(shown).map(|p| {
+            let mut o = json!({ "a": side(p.a), "b": side(p.b) });
+            describe_overlap(&mut o, p);
+            o
+        });
+        let mut o = json!({ "overlap_count": over.len(), "overlaps": list.collect::<Vec<_>>() });
+        if over.len() > shown {
+            o["not_listed"] = json!(format!("{} more, less deep; ask for them with limit", over.len() - shown));
+        }
+        if shallow > 0 {
+            o["shallower_than_min_depth"] = json!(shallow);
+        }
         if clearance >= 0.0 {
-            o["closer_than_clearance"] = close.iter().map(|p| json!({ "a": side(p.a), "b": side(p.b), "distance_mm": r(p.distance_mm), "at_mm": p.at_mm[0].map(r) })).collect();
+            o["closer_than_clearance_count"] = json!(close.len());
+            o["closer_than_clearance"] = close.iter().take(shown).map(|p| json!({ "a": side(p.a), "b": side(p.b), "distance_mm": r(p.distance_mm), "at_mm": p.at_mm[0].map(r) })).collect();
         }
         if !skipped.is_empty() {
             o["not_checked"] = json!(skipped);

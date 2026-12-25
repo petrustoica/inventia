@@ -35,6 +35,8 @@ pub enum AssemblyMateKind {
     Cylindrical,
     Planar,
     Parallel,
+    /// The two points stay together, every turn is free (a ball in its socket).
+    Ball,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -475,8 +477,12 @@ const ROT_SCALE_MM: f64 = 10.0;
 const SOFT_ROT_SCALE_MM: f64 = 0.05;
 /// Weight of the drag soft target against mate residuals in phase B.
 const SOFT_WEIGHT: f64 = 0.05;
-/// Acceptance tolerance on every mate residual component (mm, or mm-equivalent).
+/// The solver aims for this on every mate residual component (mm, or mm-equivalent).
 pub const MATE_RESIDUAL_TOL: f64 = 1e-6;
+/// Mates that say the same thing twice (four bolts through two plates) never agree to the last
+/// digit: measured or rounded sizes differ a little. So much is still "together".
+pub const MATE_ACCEPT_MM: f64 = 0.01;
+pub const MATE_ACCEPT_DEG: f64 = 0.01;
 
 #[derive(Clone, Copy, Debug)]
 struct GeomMate {
@@ -549,6 +555,7 @@ fn mate_residual(m: &GeomMate, poses: &[Pose], out: &mut Vec<f64>) {
         AssemblyMateKind::Parallel => {
             push3(out, (wb.z - zt) * l);
         }
+        AssemblyMateKind::Ball => push3(out, d),
     }
 }
 
@@ -635,6 +642,28 @@ impl Problem<'_> {
             c += buf.iter().map(|v| v * v).sum::<f64>();
         }
         c
+    }
+
+    /// How far the blocks are from holding: 1 = as much as is accepted.
+    fn misfit(&self, blocks: &[Block], poses: &[Pose], buf: &mut Vec<f64>) -> f64 {
+        blocks.iter().filter(|b| !matches!(b, Block::Soft(..))).map(|b| self.block_misfit(b, poses, buf)).fold(0.0, f64::max)
+    }
+
+    fn block_misfit(&self, b: &Block, poses: &[Pose], buf: &mut Vec<f64>) -> f64 {
+        let turn = ROT_SCALE_MM * MATE_ACCEPT_DEG.to_radians();
+        self.eval_block(b, poses, buf);
+        // The first rows are lengths, the others angles.
+        let lengths = match *b {
+            Block::Mate(i) => match self.mates[i].kind {
+                AssemblyMateKind::Parallel => 0,
+                AssemblyMateKind::Planar => 1,
+                _ => 3,
+            },
+            Block::Rel(i) if self.rels[i].kind == RelKind::Gear => 0,
+            _ => usize::MAX,
+        };
+        let part = |(i, v): (usize, &f64)| if v.is_finite() { v.abs() / if i < lengths { MATE_ACCEPT_MM } else { turn } } else { f64::INFINITY };
+        buf.iter().enumerate().map(part).fold(0.0, f64::max)
     }
 
     fn max_constraint_residual(&self, blocks: &[Block], poses: &[Pose], buf: &mut Vec<f64>) -> f64 {
@@ -1011,6 +1040,9 @@ fn snap_prepass(mates: &[GeomMate], poses: &mut [Pose], fixed: &[bool], movable:
             }
             let wa = m.fa.world(&poses[m.a]);
             let wb = m.fb.world(&poses[m.b]);
+            if m.kind == AssemblyMateKind::Ball {
+                continue;
+            }
             let wants_x = matches!(m.kind, AssemblyMateKind::Fastened | AssemblyMateKind::Slider);
             // Target z / x for the moving connector.
             let (cur_z, cur_x, tgt_z, tgt_x, pivot) = if v_is_b {
@@ -1069,7 +1101,7 @@ impl AssemblySolveInstance {
 pub struct AssemblySolveReport {
     /// Poses were written back (all components converged).
     pub accepted: bool,
-    /// Every mate / relation residual is within [`MATE_RESIDUAL_TOL`] after the solve.
+    /// Every mate / relation holds within [`MATE_ACCEPT_MM`] and [`MATE_ACCEPT_DEG`] after the solve.
     pub converged: bool,
     /// The dragged instances reached their requested poses exactly (phase A succeeded).
     pub drag_target_reached: bool,
@@ -1080,6 +1112,10 @@ pub struct AssemblySolveReport {
     pub mate_residuals: Vec<(u64, f64)>,
     /// Valid mates / relations that are not satisfied (conflicting or over-constrained sets).
     pub unsatisfied_mates: Vec<u64>,
+    /// Where a solve failed: how far each mate / relation involved was off (mm or mm-equivalent)
+    /// when all of them were met as well as possible. The largest is most likely the one that
+    /// does not fit.
+    pub misfits: Vec<(u64, f64)>,
     /// Mates skipped because their references are invalid (see [`validate_assembly_mates`]).
     pub invalid_mates: Vec<(u64, String)>,
 }
@@ -1277,13 +1313,16 @@ pub fn solve_assembly(
                 ok = true;
             }
         }
+        // Without a drag, mates that repeat each other may differ a little (a drag that is almost
+        // possible goes on to phase B, or the parts would drift apart bit by bit).
+        let near = |prob: &Problem, poses: &[Pose], buf: &mut Vec<f64>| comp_drag.is_empty() && prob.misfit(&blocks_m, poses, buf) <= 1.0 && poses.iter().all(Pose::is_finite);
+        ok = ok || near(&prob, &poses, &mut buf);
         // Phase A2 (static, gauge only): let every member move.
         if !ok && !gauge.is_empty() {
             restore(&mut poses);
             let movers: Vec<usize> = comp.clone();
             report.iterations += lm_solve(&prob, &blocks_m, &mut poses, &movers, max_iters);
-            ok = prob.max_constraint_residual(&blocks_m, &poses, &mut buf) <= MATE_RESIDUAL_TOL
-                && poses.iter().all(Pose::is_finite);
+            ok = near(&prob, &poses, &mut buf);
         }
         // Phase B + C: dragged become soft targets, then polish without them.
         if !ok && !comp_drag.is_empty() {
@@ -1302,10 +1341,18 @@ pub fn solve_assembly(
             }
             report.iterations += lm_solve(&prob, &blocks_b, &mut poses, &movers, max_iters * 2);
             report.iterations += lm_solve(&prob, &blocks_m, &mut poses, &movers, max_iters);
-            ok = prob.max_constraint_residual(&blocks_m, &poses, &mut buf) <= MATE_RESIDUAL_TOL
-                && poses.iter().all(Pose::is_finite);
+            ok = prob.misfit(&blocks_m, &poses, &mut buf) <= 1.0 && poses.iter().all(Pose::is_finite);
         }
         if !ok {
+            for b in &blocks_m {
+                let id = match *b {
+                    Block::Mate(i) => gmates[i].id,
+                    Block::Rel(i) => rels[i].id,
+                    Block::Soft(..) => continue,
+                };
+                let off = prob.block_misfit(b, &poses, &mut buf) * MATE_ACCEPT_MM;
+                report.misfits.push((id, off));
+            }
             restore(&mut poses);
             report.accepted = false;
         }
@@ -1323,7 +1370,7 @@ pub fn solve_assembly(
         let mx = buf.iter().fold(0.0_f64, |a, v| a.max(v.abs()));
         max_res = max_res.max(mx);
         report.mate_residuals.push((g.id, nrm));
-        if mx.is_nan() || mx > MATE_RESIDUAL_TOL {
+        if prob.block_misfit(&Block::Mate(i), &poses, &mut buf) > 1.0 {
             report.unsatisfied_mates.push(g.id);
         }
     }
@@ -1332,7 +1379,7 @@ pub fn solve_assembly(
         let v = buf.first().copied().unwrap_or(0.0).abs();
         max_res = max_res.max(v);
         report.mate_residuals.push((r.id, v));
-        if v.is_nan() || v > MATE_RESIDUAL_TOL {
+        if prob.block_misfit(&Block::Rel(i), &poses, &mut buf) > 1.0 {
             report.unsatisfied_mates.push(r.id);
         }
     }

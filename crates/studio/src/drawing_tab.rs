@@ -16,6 +16,7 @@
 
 use crate::widgets::WindowPlacement as _;
 use inventia_math::assembly_solver::MateAnchorKind;
+use inventia_protocol::drawing::{LINE_PITCH_MM, TEXT_HEIGHT_MM, text_width_mm};
 use inventia_protocol::{
     DrawingAnnotation, DrawingAnnotationGeometry, DrawingAnnotationKind, DrawingMeasure, DrawingSnap,
     ClientRequest, DocumentSnapshot, DrawingCurve, DrawingDimension, DrawingDimensionKind, DrawingExportFormat,
@@ -465,8 +466,10 @@ fn annotation_at(snapshot: &DocumentSnapshot, xf: &SheetTransform, p: egui::Pos2
     snapshot.drawing_annotations.iter().rev().find_map(|a| {
         let on_line = a.lines.iter().chain(&a.center_lines).any(|[s, e]| segment_distance(p, xf.to_screen(*s), xf.to_screen(*e)) <= CURVE_PICK_PX);
         let on_text = a.text.as_ref().is_some_and(|(at, text)| {
-            let half = 0.5 * text.chars().count().max(2) as f64 * 0.55 * 3.5;
-            let r = egui::Rect::from_two_pos(xf.to_screen([at[0] - half, at[1]]), xf.to_screen([at[0] + half, at[1] + 3.5]));
+            let width = text.lines().map(text_width_mm).fold(3.5, f64::max);
+            let down = text.lines().count().saturating_sub(1) as f64 * LINE_PITCH_MM;
+            let x = if a.left { at[0] } else { at[0] - 0.5 * width };
+            let r = egui::Rect::from_two_pos(xf.to_screen([x, at[1] - down]), xf.to_screen([x + width, at[1] + TEXT_HEIGHT_MM]));
             r.expand(3.0).contains(p)
         });
         (on_line || on_text).then_some(a.id)
@@ -503,8 +506,8 @@ fn draw_label_window(ctx: &egui::Context, ui_state: &mut ClientUiState, rpc: &Rp
     let DrawingAnnotationKind::Label { text, .. } = &mut edit.kind else { return };
     let (mut save, mut cancel) = (false, ctx.input(|i| i.key_pressed(egui::Key::Escape)));
     egui::Window::new("Label").collapsible(false).resizable(true).min_size(crate::widgets::DIALOG_MIN_SIZE).show_dialog(ctx, |ui| {
-        let r = ui.add(egui::TextEdit::singleline(text).hint_text("Label text").char_limit(inventia_protocol::drawing::MAX_LABEL_CHARS).desired_width(260.0));
-        save = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let r = ui.add(egui::TextEdit::multiline(text).hint_text("Label text (Shift+Enter: new line)").desired_rows(2).return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter)).char_limit(inventia_protocol::drawing::MAX_LABEL_CHARS).desired_width(260.0));
+        save = ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
         if !r.has_focus() && !save {
             r.request_focus();
         }
@@ -935,7 +938,10 @@ fn paint_annotations(painter: &egui::Painter, xf: &SheetTransform, snapshot: &Do
             paint_arrow(painter, xf.to_screen(*tip), xf.to_screen(*from), font_px, color);
         }
         if let Some((p, text)) = &g.text {
-            painter.text(xf.to_screen(*p), egui::Align2::CENTER_BOTTOM, text, egui::FontId::proportional(font_px), color);
+            let align = if g.left { egui::Align2::LEFT_BOTTOM } else { egui::Align2::CENTER_BOTTOM };
+            for (i, line) in text.lines().enumerate() {
+                painter.text(xf.to_screen([p[0], p[1] - i as f64 * LINE_PITCH_MM]), align, line, egui::FontId::proportional(font_px), color);
+            }
         }
     }
 }

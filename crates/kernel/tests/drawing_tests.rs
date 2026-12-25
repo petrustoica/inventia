@@ -345,3 +345,20 @@ fn a_body_in_front_hides_the_one_behind() {
     let both = lengths(&project_meshes(&[&at(0.0), &aside], toward, up).unwrap());
     assert!((both[0] - one[0] - 50.0).abs() < 0.01, "{one:?} {both:?}");
 }
+
+#[test]
+fn notes_start_at_the_left_and_go_down_line_by_line() {
+    use inventia_protocol::drawing::{LINE_PITCH_MM, text_width_mm, wrap_text};
+    let text = wrap_text("1. Break all sharp edges by 0.3 mm unless noted\n2. Material 2024-T3", 60.0);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.join(" "), "1. Break all sharp edges by 0.3 mm unless noted 2. Material 2024-T3");
+    assert!(lines.len() >= 3 && lines.iter().all(|l| text_width_mm(l) <= 60.0) && lines.contains(&"2. Material 2024-T3"), "{lines:?}");
+    let note = inventia_protocol::DrawingAnnotationGeometry { id: 1, text: Some(([15.0, 40.0], text.clone())), left: true, ..Default::default() };
+    let pdf = String::from_utf8_lossy(&sheet_to_pdf(&DrawingSheet::default(), &[], std::slice::from_ref(&note)).unwrap()).into_owned();
+    let dxf = sheet_to_dxf(&DrawingSheet::default(), &[], &[note]).unwrap();
+    for (i, line) in lines.iter().enumerate() {
+        let y = 40.0 - i as f64 * LINE_PITCH_MM;
+        assert!(pdf.contains(&format!("15.0000 {y:.4} Td ({line}) Tj")), "{line}\n{pdf}");
+        assert!(dxf.contains(&format!("1\n{line}\n72\n0\n")), "{line}");
+    }
+}

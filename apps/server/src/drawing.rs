@@ -15,6 +15,7 @@ use inventia_kernel::mesh_view::PlacedMesh;
 use inventia_math::assembly_solver::{MateAnchor, MateAnchorKind};
 use inventia_math::{DVec2, DVec3, DimensionKind, SketchConstraint, SketchCurve};
 use inventia_protocol::mate_anchor::{carry_edge_anchor, edge_point_anchors, find_edge_anchor};
+use inventia_protocol::drawing::wrap_text;
 use inventia_protocol::{
     AssemblyInstance, DrawingAnchor, DrawingAnnotation, DrawingAnnotationGeometry, DrawingAnnotationKind,
     DrawingMeasure, DrawingSnap, PartBody,
@@ -291,7 +292,7 @@ impl ServerEngine {
 
 // ---- annotations -----------------------------------------------------------------------------
 
-fn instance_placement(inst: &AssemblyInstance) -> glam::DAffine3 {
+pub(crate) fn instance_placement(inst: &AssemblyInstance) -> glam::DAffine3 {
     let [rx, ry, rz] = inst.rotation_deg.map(f64::to_radians);
     glam::DAffine3::from_rotation_translation(
         glam::DQuat::from_euler(glam::EulerRot::XYZ, rx, ry, rz),
@@ -432,8 +433,13 @@ fn annotation_geometry(
                 let foot = [at[0], if tip[1] <= at[1] { at[1] - 1.0 } else { at[1] + inventia_kernel::drawing::SHEET_TEXT_HEIGHT_MM + 1.0 }];
                 out.lines.push([foot, tip]);
                 out.arrows.push([tip, foot]);
+                out.text = Some((at, text.trim().to_string()));
+            } else {
+                // Free text starts where it was put and stays on the paper.
+                let room = def.sheet.dimensions_mm()[0] - inventia_kernel::drawing::SHEET_BORDER_MM - at[0];
+                out.text = Some((at, wrap_text(text, room.max(40.0))));
+                out.left = true;
             }
-            out.text = Some((at, text.trim().to_string()));
         }
     }
     if lost {

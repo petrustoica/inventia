@@ -16,7 +16,8 @@ use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use inventia_math::{AssemblyMateKind, AssemblyMateSpec, DVec3};
+use inventia_math::assembly_solver::{MateAnchor, MateAnchorKind};
+use inventia_math::{AssemblyMateKind, AssemblyMateSpec, DVec3, MateFrame};
 use inventia_protocol::cloud::{
     CloudRequest, CloudResponse, DocFilter, DocScope, DocumentInfo, LOCAL_REMOTE_ID, OpenTarget, Permissions, is_valid_doc_id, is_valid_object_hash,
 };
@@ -135,9 +136,10 @@ pub fn tool_definitions(cfg: &ToolsConfig) -> Value {
         "type": "object",
         "properties": {
             "instance_id": { "type": "integer" },
-            "at": text("A flat or cylindrical face \"part/face\", or a circular edge \"part/edge/n\" (a hole's rim), from get_geometry.")
+            "at": text("A flat or cylindrical face \"part/face\", or a circular edge \"part/edge/n\" (a hole's rim), from get_geometry."),
+            "point_mm": vec3("For a Ball mate instead of 'at': a point in the part's own coordinates, such as the centre of a sphere.")
         },
-        "required": ["instance_id", "at"],
+        "required": ["instance_id"],
         "additionalProperties": false
     });
     Value::Array(vec![
@@ -206,7 +208,7 @@ pub fn tool_definitions(cfg: &ToolsConfig) -> Value {
             "check_overlaps",
             "Check for overlaps",
             "Which bodies of the active tab go into each other, how much and where: parts of a Part Studio or instances of an Assembly. Parts that only touch do not count. Do it before you call a design finished.".into(),
-            json!({ "ids": ids("Only these parts / instances (default: all visible)."), "clearance_mm": number("Also list bodies closer than this without overlapping.") }),
+            json!({ "ids": ids("Only these parts / instances (default: all visible)."), "clearance_mm": number("Also list bodies closer than this without overlapping."), "min_depth_mm": number("Count only what goes deeper into each other than this (default 0.01). Raise it when press fits are meant."), "limit": { "type": "integer", "description": "Pairs listed, the deepest first (default 20)." } }),
             &[],
             true,
         ),
@@ -316,9 +318,9 @@ pub fn tool_definitions(cfg: &ToolsConfig) -> Value {
         tool(
             "add_mate",
             "Add mate",
-            format!("Connect two instances of the active Assembly at a face or hole. Fastened = no movement, Revolute = turns, Slider = slides, Cylindrical = both, Planar = flat faces stay together, Parallel = same direction.{edits}"),
+            format!("Connect two instances of the active Assembly at a face or hole. Fastened = no movement, Revolute = turns, Slider = slides, Cylindrical = both, Planar = flat faces stay together, Parallel = same direction, Ball = two points stay together and it turns every way. A mate that cannot hold together with the others is refused and nothing changes.{edits}"),
             json!({
-                "kind": { "type": "string", "enum": ["Fastened", "Revolute", "Slider", "Cylindrical", "Planar", "Parallel"] },
+                "kind": { "type": "string", "enum": ["Fastened", "Revolute", "Slider", "Cylindrical", "Planar", "Parallel", "Ball"] },
                 "a": mate_side,
                 "b": mate_side,
                 "facing": { "type": "boolean", "description": "The two faces look at each other, like parts that touch (default true). false: both point the same way. A round edge looks the way its 'axis' in get_geometry points: out of the flat face around it, so the top rim of a box and the bottom rim of its lid face each other." },
@@ -1163,6 +1165,12 @@ impl Tools {
             let id = s.get("instance_id").and_then(Value::as_u64).ok_or_else(|| format!("{key}.instance_id is required"))?;
             let inst = before.assembly_instances.iter().find(|i| i.instance_id == id).ok_or_else(|| format!("there is no instance {id}"))?;
             let part = instance_part(&before, inst).ok_or_else(|| format!("the part of instance {id} is missing"))?;
+            if let Some(p) = s.get("point_mm").filter(|_| kind == AssemblyMateKind::Ball) {
+                let origin: [f64; 3] = serde_json::from_value(p.clone()).map_err(|_| format!("{key}.point_mm must be [x, y, z]"))?;
+                let frame = MateFrame::new(origin, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+                let anchor = MateAnchor { kind: MateAnchorKind::PartFrame, fallback: frame, ..Default::default() };
+                return Ok((id, frame, Some(anchor), false));
+            }
             let at = s.get("at").and_then(Value::as_str).ok_or_else(|| format!("{key}.at is required"))?;
             let wrong = || format!("{key}.at {at:?}: no such face or circular edge on part {} (instance {id})", part.part_id);
             let (frame, anchor) = match parse_ref(at)? {
@@ -1192,7 +1200,7 @@ impl Tools {
         }
         let number = |k: &str| args.get(k).and_then(Value::as_f64).unwrap_or(0.0);
         let mate = AssemblyMateSpec {
-            id: before.assembly_mates.iter().map(|m| m.id).max().unwrap_or(0) + 1,
+            id: 0,
             name: str_arg(args, "name")?.map_or_else(|| format!("{kind:?} {}", before.assembly_mates.len() + 1), str::to_string),
             kind,
             instance_a,

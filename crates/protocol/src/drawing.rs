@@ -218,7 +218,39 @@ pub struct DrawingAnnotation {
 }
 
 /// Longest label text accepted.
-pub const MAX_LABEL_CHARS: usize = 500;
+pub const MAX_LABEL_CHARS: usize = 4000;
+/// Height of the letters on a sheet, and from one line to the next.
+pub const TEXT_HEIGHT_MM: f64 = 3.5;
+pub const LINE_PITCH_MM: f64 = 5.5;
+
+/// About how wide a line of text is.
+pub fn text_width_mm(line: &str) -> f64 {
+    line.chars().count() as f64 * 0.55 * TEXT_HEIGHT_MM
+}
+
+/// `text` with line breaks between words, so that no line is much wider than `width_mm`.
+pub fn wrap_text(text: &str, width_mm: f64) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    for (i, line) in text.trim().lines().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let mut now = String::new();
+        for word in line.split_whitespace() {
+            if !now.is_empty() && text_width_mm(&now) + text_width_mm(word) + text_width_mm(" ") > width_mm {
+                out.push_str(&now);
+                out.push('\n');
+                now.clear();
+            }
+            if !now.is_empty() {
+                now.push(' ');
+            }
+            now.push_str(word);
+        }
+        out.push_str(&now);
+    }
+    out
+}
 
 impl DrawingAnnotation {
     /// The view the annotation belongs to (`None`: a label on the sheet).
@@ -304,8 +336,10 @@ pub struct DrawingAnnotationGeometry {
     pub center_lines: Vec<[[f64; 2]; 2]>,
     /// Arrow heads: tip and a point the arrow comes from.
     pub arrows: Vec<[[f64; 2]; 2]>,
-    /// Text centred on its baseline position.
+    /// Text at the baseline of its first line; further lines go down by [`LINE_PITCH_MM`].
     pub text: Option<([f64; 2], String)>,
+    /// The text starts at its position instead of being centred on it.
+    pub left: bool,
     /// Why the annotation is not up to date (its edge is gone); it stays where it last was.
     pub error: Option<String>,
 }

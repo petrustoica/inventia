@@ -3,6 +3,7 @@
 #include "occt_c_api.h"
 #include "occt_naming.h"
 
+#include <BRepClass3d_SolidClassifier.hxx>
 #include <BRepBndLib.hxx>
 #include <BRepBuilderAPI_MakeVertex.hxx>
 #include <Bnd_Box.hxx>
@@ -172,6 +173,20 @@ extern "C" int occt_resolve_face(const OcctShapeHandle* shape, OcctFacePinC* pin
 
 extern "C" int occt_has_solid(const OcctShapeHandle* shape) {
     return shape && TopExp_Explorer(shape->shape, TopAbs_SOLID).More() ? 1 : 0;
+}
+
+/// Whether `p` is inside a solid of the shape, more than `tolerance` from its surface.
+extern "C" int occt_contains(const OcctShapeHandle* h, const double* p, double tolerance) {
+    if (!h) return 0;
+    try {
+        const gp_Pnt at(p[0], p[1], p[2]);
+        for (TopExp_Explorer solid(h->shape, TopAbs_SOLID); solid.More(); solid.Next()) {
+            BRepClass3d_SolidClassifier in(solid.Current(), at, tolerance);
+            if (in.State() == TopAbs_IN) return 1;
+        }
+    } catch (...) {
+    }
+    return 0;
 }
 
 extern "C" int occt_bounds(const OcctShapeHandle* shape, double out[6]) {

@@ -445,3 +445,73 @@ fn simulation_snapshot_carries_the_source_model() {
     let entry = s.part_catalog.iter().find(|c| c.tab_id == PART_TAB && c.part.part_id == part_id && c.instance_id.is_none()).unwrap();
     assert!(!entry.part.mesh.indices.is_empty(), "instanced parts carry their mesh");
 }
+
+fn mate(name: &str, kind: AssemblyMateKind, a: (u64, [f64; 3]), b: (u64, [f64; 3])) -> ClientRequest {
+    let frame = |p| MateFrame::new(p, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let mate = AssemblyMateSpec { name: name.into(), kind, instance_a: a.0, connector_a: frame(a.1), instance_b: b.0, connector_b: frame(b.1), ..Default::default() };
+    ClientRequest::UpsertAssemblyMate { mate }
+}
+
+/// Four bolts through two plates say the same thing several times, with sizes rounded by
+/// people. Four thousandths of a millimetre is together; four tenths is not.
+#[test]
+fn mates_that_repeat_each_other_may_differ_a_little() {
+    let mut engine = ServerEngine::default();
+    let (_, ai) = setup(&mut engine, true);
+    let second = |off: f64| mate("Second bolt", AssemblyMateKind::Cylindrical, (101, [5.0, 5.0, 5.0]), (102, [5.0 + off, 5.0, 0.0]));
+    let (r, _) = req(&mut engine, ASSY_TAB, second(0.4));
+    assert!(matches!(&r, ServerResponse::Error { message } if message.contains("Hinge") && message.contains("Nothing was changed")), "{r:?}");
+    let (r, changed) = req(&mut engine, ASSY_TAB, second(0.004));
+    assert!(changed, "{r:?}");
+    assert!(engine.tabs[ai].assembly_mates.iter().all(|m| m.status.is_none()), "{:?}", engine.tabs[ai].assembly_mates);
+}
+
+/// A mate that cannot hold is not kept, and leaves no undo step.
+#[test]
+fn a_mate_that_does_not_fit_changes_nothing() {
+    let mut engine = ServerEngine::default();
+    let (_, ai) = setup(&mut engine, true);
+    let state = |e: &ServerEngine| (e.tabs[ai].assembly_instances.clone(), e.tabs[ai].assembly_mates.clone(), e.tabs[ai].undo_stack.len());
+    let before = state(&engine);
+    // The hinge holds the plates together; this wants them 20 mm apart.
+    let (r, changed) = req(&mut engine, ASSY_TAB, mate("Apart", AssemblyMateKind::Fastened, (101, [30.0, 20.0, 25.0]), (102, [30.0, 20.0, 0.0])));
+    assert!(matches!(r, ServerResponse::Error { .. }) && !changed);
+    assert_eq!(state(&engine), before);
+}
+
+/// One mate that does not fit (made by an older version, or by a changed part) does not stop
+/// the others.
+#[test]
+fn an_old_bad_mate_does_not_stop_new_ones() {
+    let mut engine = ServerEngine::default();
+    let (_, ai) = setup(&mut engine, true);
+    let part_id = engine.tabs[ai].assembly_instances[0].source_part_id;
+    engine.tabs[ai].assembly_instances.push(instance(103, part_id, [0.0, 80.0, 0.0], false));
+    let ClientRequest::UpsertAssemblyMate { mate: mut bad } = mate("Old", AssemblyMateKind::Fastened, (101, [30.0, 20.0, 25.0]), (102, [30.0, 20.0, 0.0])) else { unreachable!() };
+    bad.id = 900;
+    engine.tabs[ai].assembly_mates.push(bad);
+    // As when the document is opened.
+    engine.refresh_and_solve_assembly(ai, false);
+    let (r, changed) = req(&mut engine, ASSY_TAB, mate("On top", AssemblyMateKind::Fastened, (102, [0.0, 0.0, 5.0]), (103, [0.0; 3])));
+    assert!(changed, "{r:?}");
+    let tab = &engine.tabs[ai];
+    assert_eq!(tab.assembly_mates.iter().filter(|m| m.status.is_some()).map(|m| m.id).collect::<Vec<_>>(), [900]);
+    let at = |id| glam::DVec3::from_array(tab.assembly_instances.iter().find(|i| i.instance_id == id).unwrap().translation_mm);
+    assert!((at(102).z - 5.0).abs() < 1e-3 && (at(103).z - 10.0).abs() < 1e-3, "{} {}", at(102), at(103));
+}
+
+#[test]
+fn a_ball_mate_holds_a_point_and_lets_everything_turn() {
+    let mut engine = ServerEngine::default();
+    let (_, ai) = setup(&mut engine, true);
+    let mate_id = engine.tabs[ai].assembly_mates[0].id;
+    req(&mut engine, ASSY_TAB, ClientRequest::DeleteAssemblyMate { mate_id });
+    engine.tabs[ai].assembly_instances[1].rotation_deg = [20.0, 35.0, 50.0];
+    let (r, changed) = req(&mut engine, ASSY_TAB, mate("Ball", AssemblyMateKind::Ball, (101, [1.0, 2.0, 9.0]), (102, [4.0, 5.0, 6.0])));
+    assert!(changed, "{r:?}");
+    let b = &engine.tabs[ai].assembly_instances[1];
+    let [x, y, z] = b.rotation_deg.map(f64::to_radians);
+    let p = glam::DVec3::from_array(b.translation_mm) + glam::DQuat::from_euler(glam::EulerRot::XYZ, x, y, z) * glam::DVec3::new(4.0, 5.0, 6.0);
+    assert!((p - glam::DVec3::new(1.0, 2.0, 9.0)).length() < 1e-5, "{p}");
+    assert!((b.rotation_deg[1] - 35.0).abs() < 40.0 && b.rotation_deg != [0.0; 3], "still turned: {:?}", b.rotation_deg);
+}

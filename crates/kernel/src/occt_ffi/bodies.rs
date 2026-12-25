@@ -96,6 +96,7 @@ unsafe extern "C" {
     fn occt_free_edge_pins(pins: *mut EdgePinC);
     fn occt_resolve_face(shape: Handle, pin: *mut FacePinC, only_key: c_int) -> c_int;
     fn occt_has_solid(shape: Handle) -> c_int;
+    fn occt_contains(h: *const OcctShapeHandle, p: *const f64, tolerance: f64) -> c_int;
     fn occt_bounds(shape: Handle, out: *mut f64) -> c_int;
     fn occt_curves(curves: *const Curve3, n: usize, err: Err) -> Out;
     fn occt_edge_curves(shape: Handle, ids: *const u32, n: usize, err: Err) -> Out;
@@ -182,6 +183,11 @@ impl OcctShape {
     /// A solid rather than a surface.
     pub fn has_solid(&self) -> bool {
         memo::flag(Key::new(Op::HasSolid).shape(self), || unsafe { occt_has_solid(self.raw()) != 0 })
+    }
+
+    /// Whether `p` is inside a solid of the shape, more than `tolerance_mm` from its surface.
+    pub fn contains(&self, p: DVec3, tolerance_mm: f64) -> bool {
+        unsafe { occt_contains(self.raw(), p.to_array().as_ptr(), tolerance_mm) != 0 }
     }
 
     /// Corners of a box around the shape.

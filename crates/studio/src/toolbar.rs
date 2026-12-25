@@ -177,6 +177,7 @@ const ASSEMBLY: &[Tool] = &[
     mate!("Cylindrical", Cylindrical, "Slides and rotates along one axis"),
     mate!("Planar", Planar, "Stays flat on a face, moves freely on it"),
     mate!("Parallel", Parallel, "Keeps two faces parallel"),
+    mate!("Ball", Ball, "Keeps two points together, turns every way"),
     MEASURE,
     SECTION,
     tool("Repeat", "Linear pattern", "", "Repeat parts in a row", |s, _, _| {

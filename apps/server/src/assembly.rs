@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use inventia_math::assembly_solver::{
-    AssemblySolveInstance, AssemblySolveReport, MATE_STATUS_DANGLING_PREFIX, solve_assembly,
+    AssemblySolveInstance, AssemblySolveReport, MATE_ACCEPT_MM, MATE_STATUS_DANGLING_PREFIX, solve_assembly,
     validate_assembly_mates,
 };
 use inventia_math::assembly_solver::{MateAnchor, MateAnchorKind};
@@ -34,17 +34,22 @@ use crate::{ServerEngine, StudioTab, update_mate_frame_for_part_change};
 /// deleting it (`DeleteItems` / `DeleteFolder`) deletes them too, with their mates.
 pub const REPLICATE_FOLDER_KIND: &str = "replicate";
 
-const STATUS_UNSATISFIED: &str = "Unsatisfied: this mate cannot hold together with the other mates, so the parts were not moved. Change it, or remove one of the others";
+const STATUS_UNSATISFIED: &str = "Unsatisfied: this mate cannot hold together with the other mates, so it is left out. Change it, or remove one of the others";
 const STATUS_INVALID_PREFIX: &str = "Invalid";
 const SOLVE_ITERS: usize = 40;
 
-/// Solve the mates of `tab` with `dragged` instances pinned (soft when infeasible). Rejected
-/// solves keep the previous poses. Mate statuses are refreshed (dangling statuses are kept).
+/// More mates than this are not left out to make the others hold.
+const MAX_LEFT_OUT: usize = 6;
+
+/// Solves the mates of `tab` with `dragged` instances pinned (soft when infeasible). When they
+/// cannot all hold, those that did not hold before are left out first, then (not while something
+/// is dragged) the one that fits worst, so one bad mate does not stop the others. Poses change
+/// only as far as a solve succeeded. Mate statuses are refreshed (dangling statuses are kept).
 pub(crate) fn solve_tab_mates_dragged(tab: &mut StudioTab, dragged: &[u64]) -> AssemblySolveReport {
     if tab.assembly_mates.is_empty() {
         return AssemblySolveReport { accepted: true, converged: true, drag_target_reached: true, ..Default::default() };
     }
-    let mut work: Vec<AssemblySolveInstance> = tab
+    let start: Vec<AssemblySolveInstance> = tab
         .assembly_instances
         .iter()
         .map(|inst| AssemblySolveInstance {
@@ -55,7 +60,47 @@ pub(crate) fn solve_tab_mates_dragged(tab: &mut StudioTab, dragged: &[u64]) -> A
             dragged: dragged.contains(&inst.instance_id),
         })
         .collect();
-    let report = solve_assembly(&mut work, &tab.assembly_mates, SOLVE_ITERS);
+    let solve = |left_out: &[u64]| {
+        let out = |id: u64| left_out.contains(&id);
+        let mates: Vec<AssemblyMateSpec> = tab
+            .assembly_mates
+            .iter()
+            .filter(|m| !out(m.id) && !m.movement_relation_info().is_some_and(|(_, a, b, _, _)| out(a) || out(b)))
+            .cloned()
+            .collect();
+        let mut work = start.clone();
+        let mut report = solve_assembly(&mut work, &mates, SOLVE_ITERS);
+        let gone = tab.assembly_mates.iter().map(|m| m.id).filter(|id| !mates.iter().any(|m| m.id == *id));
+        report.unsatisfied_mates.extend(gone);
+        (work, report)
+    };
+    let bad_before: Vec<u64> =
+        tab.assembly_mates.iter().filter(|m| m.status.as_deref().is_some_and(|s| s.starts_with("Unsatisfied"))).map(|m| m.id).collect();
+    let (mut work, mut report) = solve(&[]);
+    let misfits = std::mem::take(&mut report.misfits);
+    if !report.accepted && !bad_before.is_empty() {
+        let without = solve(&bad_before);
+        if without.1.accepted {
+            (work, report) = without;
+        }
+    }
+    if !report.accepted && dragged.is_empty() {
+        let mut left_out = Vec::new();
+        let mut last = misfits.clone();
+        while let Some((worst, _)) = last.iter().max_by(|a, b| a.1.total_cmp(&b.1)).copied()
+            && left_out.len() < MAX_LEFT_OUT
+        {
+            left_out.push(worst);
+            let without = solve(&left_out);
+            if without.1.accepted {
+                (work, report) = without;
+                break;
+            }
+            last = without.1.misfits;
+        }
+    }
+    // What did not fit together, also when leaving something out helped.
+    report.misfits = misfits;
     for w in &work {
         if let Some(inst) = tab.assembly_instances.iter_mut().find(|i| i.instance_id == w.id) {
             inst.translation_mm = w.translation_mm;
@@ -628,20 +673,40 @@ impl ServerEngine {
         }
         mate.status = None;
         self.infer_mate_anchors(idx, &mut mate);
-        self.epoch += 1;
         self.drag_undo_bases.remove(&active_tab_id);
+        let (mate_id, mate_name) = (mate.id, mate.name.clone());
+        let bad = |tab: &StudioTab| tab.assembly_mates.iter().filter(|m| m.status.as_deref().is_some_and(|s| s.starts_with("Unsatisfied"))).map(|m| m.id).collect::<Vec<_>>();
         let tab = &mut self.tabs[idx];
-        tab.push_undo();
-        let tab_name = tab.name.clone();
-        let mate_name = mate.name.clone();
-        if let Some(pos) = tab.assembly_mates.iter().position(|m| m.id == mate.id) {
+        let bad_before = bad(tab);
+        let before = (tab.assembly_instances.clone(), tab.assembly_mates.clone());
+        if let Some(pos) = tab.assembly_mates.iter().position(|m| m.id == mate_id) {
             tab.assembly_mates[pos] = mate;
         } else {
             tab.assembly_mates.push(mate);
         }
         // Resolve the new mate's anchors against current geometry (sets the dangling status).
         self.refresh_assembly_anchors(idx, None, false);
-        solve_tab_mates_dragged(&mut self.tabs[idx], &[]);
+        let report = solve_tab_mates_dragged(&mut self.tabs[idx], &[]);
+        let tab = &mut self.tabs[idx];
+        let broken: Vec<u64> = bad(tab).into_iter().filter(|id| *id == mate_id || !bad_before.contains(id)).collect();
+        let after = (std::mem::replace(&mut tab.assembly_instances, before.0), std::mem::replace(&mut tab.assembly_mates, before.1));
+        if !broken.is_empty() {
+            let others: Vec<String> = after
+                .1
+                .iter()
+                .filter(|m| m.id != mate_id && (broken.contains(&m.id) || report.misfits.iter().any(|(id, off)| *id == m.id && *off > MATE_ACCEPT_MM)))
+                .take(4)
+                .map(|m| format!("\"{}\"", m.name))
+                .collect();
+            let with = if others.is_empty() { "the parts where they are fixed".to_string() } else { others.join(", ") };
+            let off = report.misfits.iter().map(|(_, off)| *off).fold(0.0, f64::max);
+            let off = if off > 0.0 { format!(" (at best {off:.3} mm off)") } else { String::new() };
+            return (ServerResponse::Error { message: format!("Mate \"{mate_name}\" cannot hold together with {with}{off}. Nothing was changed") }, false);
+        }
+        self.epoch += 1;
+        tab.push_undo();
+        (tab.assembly_instances, tab.assembly_mates) = after;
+        let tab_name = tab.name.clone();
         self.record_mutation(format!("{tab_name} : Upsert Mate \"{mate_name}\""));
         (self.snapshot_resp(active_tab_id, connected_clients), true)
     }

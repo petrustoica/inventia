@@ -135,6 +135,7 @@ OcctShapeHandle* occt_revolve_planar_loops(
 );
 
 double occt_volume(const OcctShapeHandle* h);
+int occt_contains(const OcctShapeHandle* h, const double* p, double tolerance);
 void occt_watch_cancel(const uint8_t* flag);
 /// What is computed now, for a crash report.
 void occt_note_step(const char* name);

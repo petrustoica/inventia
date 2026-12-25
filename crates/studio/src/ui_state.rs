@@ -1983,6 +1983,7 @@ impl ClientUiState {
             inventia_math::AssemblyMateKind::Cylindrical => "Cylindrical",
             inventia_math::AssemblyMateKind::Planar => "Planar",
             inventia_math::AssemblyMateKind::Parallel => "Parallel",
+            inventia_math::AssemblyMateKind::Ball => "Ball",
         };
         self.close_all_feature_dialogs_only();
         self.assembly_mate_dialog = Some(AssemblyMateDialogState {
