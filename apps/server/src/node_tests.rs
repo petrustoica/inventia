@@ -1816,6 +1816,7 @@ fn a_long_computation_blocks_nobody_and_can_be_stopped() {
 /// Bodies are compared beside everything else: others go on editing, and it can be stopped.
 #[test]
 fn comparing_bodies_does_not_hold_up_edits() {
+    use std::sync::atomic::Ordering;
     let dir = temp_dir("beside");
     let node = start(&dir);
     let mut a = Client::connect(node.local_addr);
@@ -1824,7 +1825,8 @@ fn comparing_bodies_does_not_hold_up_edits() {
     let (studio, assembly) = (before.active_tab_id, before.tabs[1].id);
     let shown = a.request_snapshot(ClientRequest::SelectTab { tab_id: assembly });
     assert!(shown.is_assembly);
-    for i in 0..8 {
+    // Many pairs: comparing them all takes far longer than the edit below.
+    for i in 0..16 {
         let instance = inventia_protocol::AssemblyInstance {
             instance_id: 0,
             name: format!("Pins <{i}>"),
@@ -1843,32 +1845,50 @@ fn comparing_bodies_does_not_hold_up_edits() {
     }
     let mut b = Client::connect(node.local_addr);
     b.call(ClientRequest::Cloud(CloudRequest::OpenDocument { doc_id: doc.doc_id, target: OpenTarget::Branch("main".into()) }));
-    let last = b.request_snapshot(ClientRequest::SelectTab { tab_id: assembly }).assembly_instances[7].instance_id;
+    let last = b.request_snapshot(ClientRequest::SelectTab { tab_id: assembly }).assembly_instances[15].instance_id;
 
     write_frame(&mut a.s, &ClientRequest::InspectBodies { ids: vec![], clearance_mm: 0.0 }).unwrap();
     std::thread::sleep(Duration::from_millis(300));
     let t0 = Instant::now();
     let edited = b.request_snapshot(ClientRequest::DeleteAssemblyInstance { instance_id: last });
-    assert_eq!(edited.assembly_instances.len(), 7);
+    assert_eq!(edited.assembly_instances.len(), 15);
     assert!(!edited.computing && t0.elapsed() < Duration::from_millis(1500), "{:?}", t0.elapsed());
 
-    write_frame(&mut b.s, &ClientRequest::CancelWork).unwrap();
-    let stopped = |a: &mut Client| loop {
-        match read_frame(&mut a.s).unwrap() {
-            ServerResponse::Error { message } => break assert!(message.contains("Stopped"), "{message}"),
-            ServerResponse::BodiesInspected { .. } => panic!("it was over before the edit"),
-            _ => {}
+    // Asked again until it is answered: on a busy computer the first Cancel may arrive before the
+    // comparison began, when there is nothing to stop.
+    let stop = |a: &mut Client, b: &mut Client| {
+        let over = std::sync::atomic::AtomicBool::new(false);
+        let answer = std::thread::scope(|s| {
+            s.spawn(|| {
+                for _ in 0..400 {
+                    if over.load(Ordering::SeqCst) || write_frame(&mut b.s, &ClientRequest::CancelWork).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            });
+            let answer = loop {
+                match read_frame(&mut a.s).unwrap() {
+                    r @ (ServerResponse::Error { .. } | ServerResponse::BodiesInspected { .. }) => break r,
+                    _ => {}
+                }
+            };
+            over.store(true, Ordering::SeqCst);
+            answer
+        });
+        match answer {
+            ServerResponse::Error { message } => assert!(message.contains("Stopped"), "{message}"),
+            _ => panic!("it was over before it was stopped"),
         }
     };
-    stopped(&mut a);
+    stop(&mut a, &mut b);
     // At any moment, also right after it began.
     for wait in [0, 5, 20, 60, 150] {
         write_frame(&mut a.s, &ClientRequest::InspectBodies { ids: vec![], clearance_mm: 0.0 }).unwrap();
         std::thread::sleep(Duration::from_millis(20 + wait));
-        write_frame(&mut b.s, &ClientRequest::CancelWork).unwrap();
-        stopped(&mut a);
+        stop(&mut a, &mut b);
     }
-    assert_eq!(a.snapshot().assembly_instances.len(), 7);
+    assert_eq!(a.snapshot().assembly_instances.len(), 15);
     drop((a, b));
     node.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
