@@ -53,6 +53,11 @@ mod imp {
         }
     }
 
+    /// Pictures for the AI chat.
+    pub fn pick_pictures() -> Vec<std::path::PathBuf> {
+        rfd::FileDialog::new().add_filter("Pictures", &["png", "jpg", "jpeg", "webp", "PNG", "JPG", "JPEG", "WEBP"]).pick_files().unwrap_or_default()
+    }
+
     pub fn take_picture() -> Option<Result<Vec<u8>, String>> {
         PICTURE.with(|p| p.borrow_mut().take())
     }

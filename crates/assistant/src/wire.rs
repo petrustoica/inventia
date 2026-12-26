@@ -17,11 +17,14 @@ use crate::provider::{Connection, Kind, Model, Pace, explain};
 
 /// Answer length asked of Claude (streamed, so long answers do not time out).
 const MAX_OUTPUT: u64 = 64_000;
+/// Longest page read from the internet, in tokens.
+const MAX_PAGE: u64 = 40_000;
 /// Memory asked of Ollama, whose own default forgets the instructions after a few steps.
 const LOCAL_CONTEXT: u64 = 32_768;
 
 pub enum Item {
-    User(String),
+    /// Text, and pictures as PNG or JPEG files.
+    User(String, Vec<Vec<u8>>),
     Assistant(Assistant),
     Results(Vec<Outcome>),
 }
@@ -55,6 +58,8 @@ pub enum Stop {
     Length,
     /// The model declined.
     Refused(String),
+    /// Not finished: ask again and it goes on (Claude, after many searches).
+    Paused,
 }
 
 pub struct Reply {
@@ -72,6 +77,9 @@ pub struct Ask<'a> {
     pub tools: &'a [Value],
     pub history: &'a [Item],
     pub pace: Pace,
+    /// It may search the internet. Must stay the same for a whole conversation, like `tools`:
+    /// Claude refuses its own earlier thoughts when they were made with other tools.
+    pub web: bool,
 }
 
 /// What arrives while the model answers.
@@ -82,6 +90,10 @@ pub enum Piece<'a> {
     Thought(&'a str),
     /// It writes a tool call.
     Call,
+    /// It looks something up: in words for the user.
+    Lookup(String),
+    /// A page the answer refers to: title, address.
+    Source(&'a str, &'a str),
 }
 
 /// When things happened in one request, for the log: tells a slow service from a long thought.
@@ -185,7 +197,7 @@ fn exchange(a: &Ask, stop: &AtomicBool, times: &mut Times, on: &mut dyn FnMut(Pi
         let mut noted = |p: Piece| {
             match p {
                 Piece::Thought(_) => times.mark(1),
-                Piece::Text("") => {}
+                Piece::Text("") | Piece::Lookup(_) | Piece::Source(..) => {}
                 _ => times.mark(2),
             }
             on(p);
@@ -252,8 +264,35 @@ fn append(v: &mut Value, more: &str) {
     }
 }
 
-fn data_url(png: &[u8]) -> String {
-    format!("data:image/png;base64,{}", base64_of(png))
+fn data_url(picture: &[u8]) -> String {
+    format!("data:{};base64,{}", mime(picture), base64_of(picture))
+}
+
+fn mime(picture: &[u8]) -> &'static str {
+    if picture.starts_with(&[0xFF, 0xD8]) { "image/jpeg" } else { "image/png" }
+}
+
+fn claude_picture(p: &[u8]) -> Value {
+    json!({ "type": "image", "source": { "type": "base64", "media_type": mime(p), "data": base64_of(p) } })
+}
+
+/// A message of the user: plain text, or a list of parts when there are pictures.
+fn user_content(text: &str, pictures: &[Vec<u8>], text_type: &str, picture: impl Fn(&[u8]) -> Value) -> Value {
+    if pictures.is_empty() {
+        return json!(text);
+    }
+    let mut parts: Vec<Value> = pictures.iter().map(|p| picture(p)).collect();
+    parts.push(json!({ "type": text_type, "text": text }));
+    Value::Array(parts)
+}
+
+fn searching(what: &str) -> Piece<'static> {
+    Piece::Lookup(if what.is_empty() { "Searching the internet".into() } else { format!("Searching the internet: {what}") })
+}
+
+fn reading(url: &str) -> Piece<'static> {
+    let host = url.split("://").nth(1).and_then(|u| u.split('/').next()).unwrap_or("a page");
+    Piece::Lookup(format!("Reading {host}"))
 }
 
 fn base64_of(png: &[u8]) -> String {
@@ -287,7 +326,7 @@ fn left_out(a: &Ask) -> Vec<bool> {
     // About three characters a token, with room for the answer.
     let budget = (context.saturating_mul(9) / 4).saturating_sub(fixed as u64);
     let size = |i: &Item| match i {
-        Item::User(t) => t.len(),
+        Item::User(t, p) => t.len() + 3000 * p.len(),
         Item::Assistant(m) => m.raw.to_string().len(),
         Item::Results(r) => r.iter().map(|o| o.text.len() + if o.png.is_some() { 3000 } else { 0 }).sum(),
     } as u64;
@@ -315,19 +354,24 @@ fn claude_body(a: &Ask) -> Value {
         .history
         .iter()
         .map(|i| match i {
-            Item::User(t) => json!({ "role": "user", "content": t }),
+            Item::User(t, p) => json!({ "role": "user", "content": user_content(t, p, "text", claude_picture) }),
             Item::Assistant(m) => json!({ "role": "assistant", "content": m.raw }),
             Item::Results(r) => json!({ "role": "user", "content": r.iter().map(|o| {
                 let mut content = vec![json!({ "type": "text", "text": o.text })];
                 if let Some(png) = &o.png {
-                    content.push(json!({ "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": base64_of(png) } }));
+                    content.push(claude_picture(png));
                 }
                 json!({ "type": "tool_result", "tool_use_id": o.call_id, "is_error": o.error, "content": content })
             }).collect::<Vec<_>>() }),
         })
         .collect();
-    let tools: Vec<Value> =
+    let mut tools: Vec<Value> =
         a.tools.iter().map(|t| json!({ "name": t["name"], "description": t["description"], "input_schema": t["inputSchema"], "eager_input_streaming": true })).collect();
+    if a.web {
+        // The versions every model takes; newer ones run code in a container of their own.
+        tools.push(json!({ "type": "web_search_20250305", "name": "web_search", "max_uses": 8 }));
+        tools.push(json!({ "type": "web_fetch_20250910", "name": "web_fetch", "max_uses": 8, "max_content_tokens": MAX_PAGE }));
+    }
     let mut body = json!({
         "model": a.model.id,
         "max_tokens": a.model.max_output.unwrap_or(MAX_OUTPUT).min(MAX_OUTPUT),
@@ -373,7 +417,9 @@ impl Parser for ClaudeParser {
                     Some("tool_use") => on(Piece::Call),
                     _ => {}
                 }
-                if self.blocks.len() > 1 && v["content_block"]["type"] == "text" {
+                // An answer with sources comes as many texts in a row: they are one paragraph.
+                let before = self.blocks.len().checked_sub(2).map(|i| &self.blocks[i]["type"]);
+                if before.is_some_and(|b| b != "text") && v["content_block"]["type"] == "text" {
                     on(Piece::Text("\n\n"));
                 }
             }
@@ -391,8 +437,31 @@ impl Parser for ClaudeParser {
                         append(&mut block["thinking"], text("thinking"));
                         on(Piece::Thought(text("thinking")));
                     }
+                    "citations_delta" => {
+                        let c = &d["citation"];
+                        match &mut block["citations"] {
+                            Value::Array(l) => l.push(c.clone()),
+                            other => *other = json!([c]),
+                        }
+                        if let Some(url) = c["url"].as_str() {
+                            on(Piece::Source(c["title"].as_str().unwrap_or_default(), url));
+                        }
+                    }
                     "signature_delta" => append(&mut block["signature"], text("signature")),
                     _ => {}
+                }
+            }
+            "content_block_stop" => {
+                if let (Some(block), Some(input)) = (self.blocks.get_mut(index), self.inputs.get(index))
+                    && block["type"] == "server_tool_use"
+                {
+                    if let Ok(i) = arguments(input) {
+                        if !input.is_empty() {
+                            block["input"] = i;
+                        }
+                    }
+                    let i = &block["input"];
+                    on(i["url"].as_str().map_or_else(|| searching(i["query"].as_str().unwrap_or_default()), reading));
                 }
             }
             "message_delta" => {
@@ -427,6 +496,7 @@ impl Parser for ClaudeParser {
         item.raw = Value::Array(std::mem::take(&mut self.blocks));
         let stop = match self.stop.as_str() {
             "refusal" => Stop::Refused(std::mem::take(&mut self.detail)),
+            "pause_turn" => Stop::Paused,
             "end_turn" | "tool_use" | "stop_sequence" => Stop::Done,
             _ => Stop::Length,
         };
@@ -444,7 +514,7 @@ fn openai_body(a: &Ask) -> Value {
     let mut input = Vec::new();
     for i in a.history {
         match i {
-            Item::User(t) => input.push(json!({ "role": "user", "content": t })),
+            Item::User(t, p) => input.push(json!({ "role": "user", "content": user_content(t, p, "input_text", |p| json!({ "type": "input_image", "image_url": data_url(p) })) })),
             Item::Assistant(m) => input.extend(m.raw.as_array().cloned().unwrap_or_default()),
             Item::Results(r) => input.extend(r.iter().map(|o| {
                 let output = match &o.png {
@@ -455,8 +525,11 @@ fn openai_body(a: &Ask) -> Value {
             })),
         }
     }
-    let tools: Vec<Value> =
+    let mut tools: Vec<Value> =
         a.tools.iter().map(|t| json!({ "type": "function", "name": t["name"], "description": t["description"], "parameters": t["inputSchema"], "strict": false })).collect();
+    if a.web {
+        tools.push(json!({ "type": "web_search" }));
+    }
     // Nothing is kept at OpenAI (`store`), so its reasoning travels along, encrypted.
     let mut body = json!({ "model": a.model.id, "instructions": a.system, "input": input, "tools": tools, "stream": true, "store": false, "include": ["reasoning.encrypted_content"] });
     if let Some(e) = a.model.effort(a.pace) {
@@ -487,7 +560,20 @@ impl Parser for OpenAiParser {
                 Some("function_call") => on(Piece::Call),
                 _ => {}
             },
-            "response.output_item.done" => self.items.push(v["item"].clone()),
+            "response.output_item.done" => {
+                let i = &v["item"];
+                if i["type"] == "web_search_call" {
+                    let a = &i["action"];
+                    let query = a["queries"][0].as_str().or(a["query"].as_str()).unwrap_or_default();
+                    on(a["url"].as_str().map_or_else(|| searching(query), reading));
+                }
+                for n in i["content"].as_array().into_iter().flatten().filter_map(|c| c["annotations"].as_array()).flatten() {
+                    if let Some(url) = n["url"].as_str() {
+                        on(Piece::Source(n["title"].as_str().unwrap_or_default(), url));
+                    }
+                }
+                self.items.push(i.clone());
+            }
             "response.completed" => {
                 usage(&v["response"]);
                 return Ok(true);
@@ -541,7 +627,7 @@ fn chat_body(a: &Ask) -> Value {
     let mut messages = vec![system_message(a)];
     for (i, dropped) in a.history.iter().zip(left_out(a)) {
         match i {
-            Item::User(t) => messages.push(json!({ "role": "user", "content": t })),
+            Item::User(t, p) => messages.push(json!({ "role": "user", "content": user_content(t, p, "text", |p| json!({ "type": "image_url", "image_url": { "url": data_url(p) } })) })),
             Item::Assistant(m) => messages.push(m.raw.clone()),
             Item::Results(r) => {
                 messages.extend(r.iter().map(|o| json!({ "role": "tool", "tool_call_id": o.call_id, "content": if dropped { LEFT_OUT } else { &o.text } })));
@@ -555,7 +641,13 @@ fn chat_body(a: &Ask) -> Value {
             }
         }
     }
-    let mut body = json!({ "model": a.model.id, "messages": messages, "tools": function_tools(a), "stream": true, "stream_options": { "include_usage": true } });
+    let mut tools = function_tools(a);
+    if a.web {
+        // OpenRouter carries these out itself, for any model; pages may be PDF files.
+        tools.push(json!({ "type": "openrouter:web_search", "parameters": { "max_results": 5, "max_uses": 8 } }));
+        tools.push(json!({ "type": "openrouter:web_fetch", "parameters": { "max_uses": 8, "max_content_tokens": MAX_PAGE } }));
+    }
+    let mut body = json!({ "model": a.model.id, "messages": messages, "tools": tools, "stream": true, "stream_options": { "include_usage": true } });
     let effort = a.model.effort(a.pace);
     if a.conn.kind == Kind::OpenRouter {
         if let Some(e) = effort {
@@ -668,6 +760,12 @@ impl Parser for ChatParser {
         if let Some(r) = d["reasoning_details"].as_array() {
             self.reasoning(r);
         }
+        for n in d["annotations"].as_array().into_iter().flatten() {
+            let c = &n["url_citation"];
+            if let Some(url) = c["url"].as_str() {
+                on(Piece::Source(c["title"].as_str().unwrap_or_default(), url));
+            }
+        }
         if !d["extra_content"].is_null() {
             self.extra.insert("extra_content".into(), d["extra_content"].clone());
         }
@@ -684,6 +782,8 @@ impl Parser for ChatParser {
 
     fn finish(&mut self) -> Reply {
         let mut item = Assistant { text: std::mem::take(&mut self.text), ..Default::default() };
+        // Tools the service runs itself are not ours to answer.
+        self.calls.retain(|c| !c["function"]["name"].as_str().is_some_and(|n| n.starts_with("openrouter:")));
         for (n, c) in self.calls.iter_mut().enumerate() {
             if let Some(o) = c.as_object_mut() {
                 o.remove("at");
@@ -720,7 +820,8 @@ fn ollama_body(a: &Ask) -> Value {
     let mut messages = vec![system_message(a)];
     for (i, dropped) in a.history.iter().zip(left_out(a)) {
         match i {
-            Item::User(t) => messages.push(json!({ "role": "user", "content": t })),
+            Item::User(t, p) if p.is_empty() => messages.push(json!({ "role": "user", "content": t })),
+            Item::User(t, p) => messages.push(json!({ "role": "user", "content": t, "images": p.iter().map(|p| base64_of(p)).collect::<Vec<_>>() })),
             Item::Assistant(m) => messages.push(m.raw.clone()),
             Item::Results(r) => {
                 messages.extend(r.iter().map(|o| json!({ "role": "tool", "tool_name": o.name, "content": if dropped { LEFT_OUT } else { &o.text } })));

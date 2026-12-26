@@ -32,7 +32,7 @@ Every `src/*.rs` module belongs to exactly one part:
 | :--- | :--- |
 | [Part 1: Shell & Viewport](./docs/shell-and-viewport/README.md) | `app.rs`, `platform.rs`, `gpu_host.rs`, `frame3d.rs`, `frame_pacing.rs`, `profiler_window.rs`, `logo.rs`, `tcp_link.rs`, `scene_sync.rs`, `view_only.rs`, `viewport_input.rs`, `box_select.rs`, `hover_list.rs`, `view_nav.rs`, `view_cube.rs`, `view_fit.rs`, `plane_resize.rs`, `assembly_drag.rs`, `measure.rs`, `test_ui.rs` (test-only egui harness) |
 | [Part 2: Sketcher](./docs/sketcher/README.md) | `sketch_session.rs` |
-| [Part 3: Studio Panels](./docs/studio-panels/README.md) | `ui_state.rs`, `ui_panels.rs`, `tree_panel.rs`, `connector_tree.rs`, `mate_tree.rs`, `datum_tree.rs`, `selection_actions.rs`, `inspector_panels.rs`, `materials.rs`, `assistant_panel.rs`, `drawing_tab.rs`, `simulation_tab.rs` |
+| [Part 3: Studio Panels](./docs/studio-panels/README.md) | `ui_state.rs`, `ui_panels.rs`, `tree_panel.rs`, `connector_tree.rs`, `mate_tree.rs`, `datum_tree.rs`, `selection_actions.rs`, `inspector_panels.rs`, `materials.rs`, `assistant_panel.rs`, `assistant_pictures.rs`, `drawing_tab.rs`, `simulation_tab.rs` |
 | [Part 4: Dialogs & Variables](./docs/dialogs-and-variables/README.md) | `feature_dialogs.rs`, `dialogs.rs`, `replicate.rs`, `variables_panel.rs`, `config_panel.rs`, `launcher.rs`, `updater.rs`, `widgets.rs` |
 | [Part 5: Collaboration & Cloud UI](./src/collab/README.md) | `collab/` (`mod.rs`, `state.rs` (re-export), `home.rs`, `accounts.rs`, `share.rs`, `versions.rs`, `doc_picker.rs`, `dialogs.rs`, `toasts.rs`, `util.rs`) |
 

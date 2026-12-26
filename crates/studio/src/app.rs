@@ -923,6 +923,16 @@ impl ApplicationHandler<()> for StudioApp {
         }
 
         self.drain_network();
+        // egui pastes text only.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let (WindowEvent::KeyboardInput { event: key, .. }, Some(gpu)) = (&event, &self.gpu)
+            && key.state == ElementState::Pressed
+            && !key.repeat
+            && key.physical_key == PhysicalKey::Code(KeyCode::KeyV)
+            && (if cfg!(target_os = "macos") { self.modifiers.super_key() } else { self.modifiers.control_key() })
+        {
+            self.ui_state.assistant.paste_picture(&gpu.egui_ctx);
+        }
         let egui_consumed = if let Some(gpu) = &mut self.gpu {
             #[cfg(target_arch = "wasm32")]
             let before = gpu.egui_state.egui_input().events.len();

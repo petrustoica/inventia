@@ -15,6 +15,7 @@ use inventia_protocol::cloud::OpenTarget;
 use inventia_protocol::{ClientRequest, StudioTabKind};
 use serde::{Deserialize, Serialize};
 
+use crate::assistant_pictures::{self, Picture};
 use crate::launcher::LauncherState;
 use crate::rpc_client::RpcClientHandle;
 use crate::selection::GeomOwner;
@@ -40,17 +41,26 @@ pub struct SavedAssistant {
     pub model: Model,
     #[serde(default)]
     pub pace: Pace,
+    /// The model may use the internet.
+    #[serde(default)]
+    pub web: bool,
 }
 
 enum Entry {
-    You(String),
+    You(String, Vec<egui::TextureHandle>),
     /// What the model thought, and for how many seconds (`None` = it still does).
     Thought { text: String, seconds: Option<u64> },
     Ai(String),
     Step { text: String, running: bool, problem: Option<String>, picture: Option<egui::TextureHandle> },
     Problem { text: String, again: bool },
     Note(String),
+    /// Pages the answer refers to: title, address.
+    Sources(Vec<(String, String)>),
 }
+
+/// Pictures one message can take.
+const MAX_PICTURES: usize = 8;
+const INPUT: &str = "ai_chat_text";
 
 /// What the model is busy with while nothing new appears.
 #[derive(Clone, Copy, PartialEq)]
@@ -98,6 +108,15 @@ pub struct AssistantState {
     running: bool,
     busy: Option<(Busy, Instant)>,
     pace: Pace,
+    web: bool,
+    /// Whether the running chat was started with the internet: it stays that way.
+    chat_web: bool,
+    sources: Vec<(String, String)>,
+    /// Goes with the next message.
+    pictures: Vec<(Vec<u8>, egui::TextureHandle)>,
+    /// Being read on worker threads.
+    reading: Vec<Receiver<Result<Option<Picture>, String>>>,
+    picture_error: Option<String>,
     /// Script waiting for an answer: name, code, "do not ask again" ticked.
     review: Option<(String, String, bool)>,
     tokens: (u64, u64),
@@ -127,6 +146,12 @@ impl AssistantState {
             running: false,
             busy: None,
             pace: Pace::Normal,
+            web: false,
+            chat_web: false,
+            sources: Vec::new(),
+            pictures: Vec::new(),
+            reading: Vec::new(),
+            picture_error: None,
             review: None,
             tokens: (0, 0),
         }
@@ -142,6 +167,7 @@ impl AssistantState {
         self.entries.clear();
         self.running = false;
         self.busy = None;
+        self.sources.clear();
         self.review = None;
         self.tokens = (0, 0);
     }
@@ -183,6 +209,7 @@ impl AssistantState {
             if let Some(s) = launcher.settings.assistant.clone() {
                 self.address = s.address.clone();
                 self.pace = s.pace;
+                self.web = s.web;
                 self.connect(s.kind, s.address, None);
             }
         }
@@ -222,17 +249,52 @@ impl AssistantState {
             self.local = Some(r);
             self.looking = None;
         }
+        self.reading.retain(|rx| {
+            match rx.try_recv() {
+                Err(TryRecvError::Empty) => return true,
+                Ok(Ok(Some(p))) if self.pictures.len() < MAX_PICTURES => self.pictures.push((p.bytes, ctx.load_texture("ai_picture", p.thumb, egui::TextureOptions::LINEAR))),
+                Ok(Ok(Some(_))) => self.picture_error = Some(format!("One message takes {MAX_PICTURES} pictures at most.")),
+                Ok(Err(e)) => self.picture_error = Some(e),
+                Ok(Ok(None)) | Err(TryRecvError::Disconnected) => {}
+            }
+            false
+        });
         while let Some(e) = self.chat.as_ref().and_then(Chat::poll) {
             self.apply(ctx, e, rpc, active_tab);
         }
-        if self.running || self.attempt.is_some() || self.sign_in.is_some() || self.looking.is_some() {
+        if self.running || self.attempt.is_some() || self.sign_in.is_some() || self.looking.is_some() || !self.reading.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(99));
+        }
+    }
+
+    fn sees(&self) -> bool {
+        self.link.as_ref().is_some_and(|l| l.model.sees)
+    }
+
+    /// Reads a picture for the next message without holding up the window.
+    fn add_picture(&mut self, read: impl FnOnce() -> Result<Option<Picture>, String> + Send + 'static) {
+        self.picture_error = None;
+        if !self.sees() {
+            self.picture_error = Some("This model cannot see pictures. Choose another one above.".into());
+            return;
+        }
+        let (tx, rx) = channel();
+        if std::thread::Builder::new().name("ai-picture".into()).spawn(move || tx.send(read())).is_ok() {
+            self.reading.push(rx);
+        }
+    }
+
+    /// Ctrl+V: takes a picture from the clipboard while the user writes a message.
+    pub fn paste_picture(&mut self, ctx: &egui::Context) {
+        if self.open && self.sees() && ctx.memory(|m| m.has_focus(egui::Id::new(INPUT))) {
+            self.add_picture(assistant_pictures::from_clipboard);
+            ctx.request_repaint();
         }
     }
 
     fn remember(&self, launcher: &mut LauncherState) {
         launcher.settings.assistant =
-            self.link.as_ref().map(|l| SavedAssistant { kind: l.conn.kind, address: l.address.clone(), model: l.model.clone(), pace: self.pace });
+            self.link.as_ref().map(|l| SavedAssistant { kind: l.conn.kind, address: l.address.clone(), model: l.model.clone(), pace: self.pace, web: self.web });
         launcher.save_config();
     }
 
@@ -252,10 +314,14 @@ impl AssistantState {
             Event::Asked => self.now(Some(Busy::Waiting)),
             Event::Thought(_) => self.now(Some(Busy::Thinking)),
             Event::Preparing => self.now(Some(Busy::Preparing)),
-            Event::Used(..) | Event::TabMade(_) => {}
+            Event::Used(..) | Event::TabMade(_) | Event::Source { .. } => {}
             // Some send line breaks between their thoughts.
             Event::Text(t) if t.trim().is_empty() => {}
             _ => self.now(None),
+        }
+        // Below the whole answer, not between its lines.
+        if matches!(e, Event::Step(_) | Event::Lookup(_) | Event::Done | Event::Stopped | Event::Failed { .. }) && !self.sources.is_empty() {
+            self.entries.push(Entry::Sources(std::mem::take(&mut self.sources)));
         }
         match e {
             Event::Asked | Event::Preparing => {}
@@ -270,6 +336,14 @@ impl AssistantState {
                 _ => self.entries.push(Entry::Ai(t)),
             },
             Event::Step(text) => self.entries.push(Entry::Step { text, running: true, problem: None, picture: None }),
+            Event::Lookup(text) => self.entries.push(Entry::Step { text, running: false, problem: None, picture: None }),
+            Event::Source { title, url } => {
+                // The address comes from the internet: only ordinary pages are made clickable.
+                let page = url.starts_with("https://") || url.starts_with("http://");
+                if page && !self.sources.iter().any(|(_, u)| *u == url) {
+                    self.sources.push((if title.trim().is_empty() { url.clone() } else { title }, url));
+                }
+            }
             Event::StepDone { problem: p, png } => {
                 if let Some(Entry::Step { running, problem, picture, .. }) = self.entries.last_mut() {
                     *running = false;
@@ -307,12 +381,15 @@ impl AssistantState {
     fn send(&mut self, place: Place, screen: String) {
         let text = self.input.trim().to_string();
         let Some(link) = &self.link else { return };
-        if text.is_empty() || self.running {
+        if text.is_empty() && self.pictures.is_empty() || self.running || !self.reading.is_empty() {
             return;
         }
         if self.chat.is_none() {
-            match Chat::start(link.conn.clone(), link.model.clone(), &self.node_addr) {
-                Ok(c) => self.chat = Some(c),
+            match Chat::start(link.conn.clone(), link.model.clone(), self.web, &self.node_addr) {
+                Ok(c) => {
+                    self.chat = Some(c);
+                    self.chat_web = self.web;
+                }
                 Err(e) => {
                     self.entries.push(Entry::Problem { text: e, again: false });
                     return;
@@ -322,8 +399,10 @@ impl AssistantState {
         if let Some(chat) = &self.chat {
             self.chat_tab = Some(place.tab_id);
             self.doc = Some(place.doc_id.clone());
-            chat.ask(Question { text: text.clone(), place, screen, pace: self.pace });
-            self.entries.push(Entry::You(text));
+            let (pictures, shown) = std::mem::take(&mut self.pictures).into_iter().unzip();
+            chat.ask(Question { text: text.clone(), place, screen, pace: self.pace, pictures });
+            self.entries.push(Entry::You(text, shown));
+            self.picture_error = None;
             self.input.clear();
             self.running = true;
         }
@@ -600,7 +679,32 @@ fn draw_chat(ui: &mut egui::Ui, a: &mut AssistantState, ui_state: &ClientUiState
         if let Some(sketching) = ui_state.active_sketch.as_ref().map(|_| "Finish your sketch first: the AI only sees finished ones.") {
             ui.colored_label(CAUTION, sketching);
         }
-        let id = egui::Id::new("ai_chat_text");
+        if a.link.is_some() {
+            for f in ui.ctx().input(|i| i.raw.dropped_files.clone()).into_iter().filter_map(|f| f.path) {
+                a.add_picture(move || assistant_pictures::from_file(&f).map(Some));
+            }
+        }
+        if let Some(e) = &a.picture_error {
+            ui.colored_label(PROBLEM, e);
+        }
+        if !a.pictures.is_empty() || !a.reading.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                let mut gone = None;
+                for (i, (_, t)) in a.pictures.iter().enumerate() {
+                    let b = egui::ImageButton::new((t.id(), t.size_vec2() * (56.0 / t.size_vec2().max_elem())));
+                    if ui.add(b).on_hover_text("Click to take it out").clicked() {
+                        gone = Some(i);
+                    }
+                }
+                if !a.reading.is_empty() {
+                    ui.spinner();
+                }
+                if let Some(i) = gone {
+                    drop(a.pictures.remove(i));
+                }
+            });
+        }
+        let id = egui::Id::new(INPUT);
         crate::widgets::focus_when_opened(ui.ctx(), id);
         let field = egui::TextEdit::multiline(&mut a.input)
             .id(id)
@@ -625,7 +729,13 @@ fn draw_chat(ui: &mut egui::Ui, a: &mut AssistantState, ui_state: &ClientUiState
                     ui.label(format!("{what}... {}", duration(since.elapsed().as_secs())));
                 }
             } else {
-                send |= ui.add_enabled(place.is_some() && !a.input.trim().is_empty(), primary("Send")).on_hover_text("Enter sends, Shift+Enter starts a new line").clicked();
+                send |= ui.add_enabled(place.is_some() && a.reading.is_empty() && (!a.input.trim().is_empty() || !a.pictures.is_empty()), primary("Send")).on_hover_text("Enter sends, Shift+Enter starts a new line").clicked();
+            }
+            let add = ui.add_enabled(a.sees(), egui::Button::new("Add picture...")).on_hover_text("Or paste one (Ctrl+V), or drop its file on the window").on_disabled_hover_text("This model cannot see pictures");
+            if add.clicked() {
+                for f in crate::platform::pick_pictures() {
+                    a.add_picture(move || assistant_pictures::from_file(&f).map(Some));
+                }
             }
             let (sent, got) = a.tokens;
             if sent + got > 0 {
@@ -661,12 +771,12 @@ fn draw_chat(ui: &mut egui::Ui, a: &mut AssistantState, ui_state: &ClientUiState
     });
     if let Some(e) = example {
         a.input = e.to_string();
-        ui.ctx().memory_mut(|m| m.request_focus(egui::Id::new("ai_chat_text")));
+        ui.ctx().memory_mut(|m| m.request_focus(egui::Id::new(INPUT)));
     }
     if again && let Some(c) = &a.chat {
         a.entries.pop();
         // A half answer is written again.
-        while matches!(a.entries.last(), Some(Entry::Ai(_) | Entry::Thought { .. })) {
+        while matches!(a.entries.last(), Some(Entry::Ai(_) | Entry::Thought { .. } | Entry::Sources(_))) {
             a.entries.pop();
         }
         c.go_on(a.pace);
@@ -706,6 +816,13 @@ fn draw_model_row(ui: &mut egui::Ui, a: &mut AssistantState, launcher: &mut Laun
             }
         });
     }
+    let mut web = a.web;
+    if link.conn.kind.has_web() {
+        ui.checkbox(&mut web, "Internet").on_hover_text("Lets the model search the internet and read pages and PDF files, such as datasheets. The service charges a little for each search. Pages are written by strangers: read a script before you run it.");
+        if a.chat.is_some() && a.chat_web != web {
+            ui.weak(if web { "On from the next chat: click \"New chat\"." } else { "Off from the next chat: click \"New chat\"." });
+        }
+    }
     if !link.model.sees {
         ui.weak("This model cannot see pictures, so it checks its work by sizes only.");
     }
@@ -714,8 +831,9 @@ fn draw_model_row(ui: &mut egui::Ui, a: &mut AssistantState, launcher: &mut Laun
         a.new_chat();
         a.remember(launcher);
     }
-    if pace != a.pace {
+    if pace != a.pace || web != a.web {
         a.pace = pace;
+        a.web = web;
         a.remember(launcher);
     }
     if change {
@@ -729,11 +847,20 @@ fn draw_model_row(ui: &mut egui::Ui, a: &mut AssistantState, launcher: &mut Laun
 fn draw_entry(ui: &mut egui::Ui, e: &Entry, last: bool) -> bool {
     let mut again = false;
     match e {
-        Entry::You(t) => {
+        Entry::You(t, pictures) => {
             ui.add_space(6.0);
             egui::Frame::new().fill(ui.visuals().faint_bg_color).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(t);
+                if !t.is_empty() {
+                    ui.label(t);
+                }
+                if !pictures.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        for p in pictures {
+                            ui.image((p.id(), p.size_vec2()));
+                        }
+                    });
+                }
             });
             ui.add_space(4.0);
         }
@@ -779,6 +906,13 @@ fn draw_entry(ui: &mut egui::Ui, e: &Entry, last: bool) -> bool {
         }
         Entry::Note(t) => {
             ui.weak(t);
+        }
+        Entry::Sources(list) => {
+            ui.weak("Sources:");
+            for (title, url) in list {
+                let short: String = printable(title).chars().take(70).collect();
+                ui.hyperlink_to(short, url).on_hover_text(url);
+            }
         }
     }
     again
@@ -983,6 +1117,61 @@ mod tests {
         assert!(!b.h.has_text("Thinking"));
         assert_eq!(b.ui.assistant.entries.len(), 2);
         assert_eq!((duration(59), duration(125)), ("59 s".into(), "2 min 5 s".into()));
+    }
+
+    #[test]
+    fn pictures_go_with_the_next_message() {
+        let mut b = Bench::connected();
+        let picture = || Picture { bytes: vec![1], thumb: egui::ColorImage::new([96, 64], Color32::RED) };
+        let settle = |b: &mut Bench| {
+            for _ in 0..200 {
+                b.draw();
+                if b.ui.assistant.reading.is_empty() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("still reading");
+        };
+        for _ in 0..=MAX_PICTURES {
+            b.ui.assistant.add_picture(move || Ok(Some(picture())));
+        }
+        settle(&mut b);
+        assert_eq!(b.ui.assistant.pictures.len(), MAX_PICTURES);
+        assert!(b.h.has_text("8 pictures at most"));
+        b.ui.assistant.add_picture(|| Err("\"a.step\" is not a picture".into()));
+        settle(&mut b);
+        assert!(b.h.has_text("is not a picture"));
+        // A model that cannot see gets none.
+        b.ui.assistant.pictures.clear();
+        b.ui.assistant.link.as_mut().unwrap().model.sees = false;
+        b.ui.assistant.add_picture(move || Ok(Some(picture())));
+        settle(&mut b);
+        assert!(b.ui.assistant.pictures.is_empty() && b.h.has_text("cannot see pictures. Choose another"));
+    }
+
+    #[test]
+    fn the_internet_is_off_until_ticked_and_its_sources_are_listed() {
+        let mut b = Bench::connected();
+        b.draw();
+        assert!(!b.ui.assistant.web);
+        b.click("Internet");
+        assert!(b.ui.assistant.web && b.launcher.settings.assistant.as_ref().unwrap().web);
+        b.ui.assistant.running = true;
+        b.apply(Event::Lookup("Searching the internet: 608 bearing".into()));
+        b.apply(Event::Text("It is 22 mm".into()));
+        for url in ["https://example.com/608.pdf", "https://example.com/608.pdf", "file:///C:/secret"] {
+            b.apply(Event::Source { title: "608 datasheet".into(), url: url.into() });
+        }
+        b.apply(Event::Text(" wide.".into()));
+        b.apply(Event::Done);
+        b.draw();
+        assert!(b.h.has_text("608 bearing") && b.h.has_text("It is 22 mm wide.") && b.h.find_exact("608 datasheet").is_some());
+        assert!(matches!(b.ui.assistant.entries.last(), Some(Entry::Sources(l)) if l.len() == 1));
+        // Local programs have no search of their own.
+        b.ui.assistant.link.as_mut().unwrap().conn = Connection::new(Kind::Ollama, None);
+        b.draw();
+        assert!(b.h.find_exact("Internet").is_none());
     }
 
     #[test]

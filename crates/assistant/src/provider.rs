@@ -247,6 +247,11 @@ impl Connection {
 }
 
 impl Kind {
+    /// Offers web search and reading pages, which it carries out itself.
+    pub fn has_web(self) -> bool {
+        matches!(self, Kind::OpenRouter | Kind::Claude | Kind::OpenAi)
+    }
+
     /// Models to offer first (the start of their ids).
     fn favourites(self) -> &'static [&'static str] {
         match self {

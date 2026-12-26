@@ -9,6 +9,8 @@ mod app;
 mod assembly_drag;
 #[cfg(not(target_arch = "wasm32"))]
 mod assistant_panel;
+#[cfg(not(target_arch = "wasm32"))]
+mod assistant_pictures;
 mod box_select;
 mod collab;
 mod config_panel;
