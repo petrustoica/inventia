@@ -964,25 +964,25 @@ pub fn build_wire_with_circle_hole(outer_poly: &[DVec2], hole_radius: f64) -> cr
 }
 
 pub fn build_custom_script_tool_shapes(
-    fs: &CustomScriptData,
+    custom: &CustomScriptData,
     plane_frames: &HashMap<FeatureId, PlaneFrame3>,
 ) -> Result<Vec<OcctShape>, KernelError> {
-    Ok(build_custom_script_bodies(fs, plane_frames)?.into_iter().map(|b| b.shape).collect())
+    Ok(build_custom_script_bodies(custom, plane_frames)?.into_iter().map(|b| b.shape).collect())
 }
 
 /// Script bodies with the part metadata (name, appearance, density) the script assigned.
 pub fn build_custom_script_bodies(
-    fs: &CustomScriptData,
+    custom: &CustomScriptData,
     plane_frames: &HashMap<FeatureId, PlaneFrame3>,
 ) -> Result<Vec<crate::script_ops::ScriptBody>, KernelError> {
-    // Script runtime v2 (inventia_fs op-list) is the only path: no
+    // Script runtime v2 (inventia_py op-list) is the only path: no
     // built-in templates, no v1 output, no placeholder geometry.
-    crate::script_ops::build_bodies(fs, script_frame(fs, plane_frames))
+    crate::script_ops::build_bodies(custom, script_frame(custom, plane_frames))
 }
 
 /// The plane a script draws on.
-pub fn script_frame(fs: &CustomScriptData, plane_frames: &HashMap<FeatureId, PlaneFrame3>) -> PlaneFrame3 {
-    plane_frame(&fs.plane, plane_frames)
+pub fn script_frame(custom: &CustomScriptData, plane_frames: &HashMap<FeatureId, PlaneFrame3>) -> PlaneFrame3 {
+    plane_frame(&custom.plane, plane_frames)
 }
 
 /// Applies the tools of one feature in turn.

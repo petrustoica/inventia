@@ -1,47 +1,47 @@
 # Writing an Inventia Python script
 
-A script describes solid bodies with the `inventia_fs` module. Each body it leaves becomes a part (mode New), or is joined to / cut from the existing parts (mode Add / Remove). Start every script with `import inventia_fs as fs`.
+A script describes solid bodies with the `inventia_py` module. Each body it leaves becomes a part (mode New), or is joined to / cut from the existing parts (mode Add / Remove). Start every script with `import inventia_py as cad`.
 
 - **Units**: lengths in mm, angles in **radians** (`math.radians(30)`). Parameters with the unit `deg` arrive in degrees: convert them.
 - **Coordinates**: the script's XY plane is the plane chosen for the feature; +Z points away from it. On a face of a part, +Z points out of the part, so a script used with Remove must build its bodies towards -Z (negative depth).
-- **Parameters**: `fs.param("teeth", 20)` reads a value the person can change later. Values are floats: use `int(...)` for counts.
+- **Parameters**: `cad.param("teeth", 20)` reads a value the person can change later. Values are floats: use `int(...)` for counts.
 - The script only sees its own bodies, not the parts, faces or variables of the document. Pass sizes in as parameters.
-- It must finish within 10 seconds. It needs no files, network or other packages: use only `inventia_fs`, `math` and the standard library's pure functions.
-- An error stops the feature and names the line. Use `fs.error("text")` for sizes that make no sense.
+- It must finish within 10 seconds. It needs no files, network or other packages: use only `inventia_py`, `math` and the standard library's pure functions.
+- An error stops the feature and names the line. Use `cad.error("text")` for sizes that make no sense.
 
 ## Example: plate with a hole pattern
 
 ```python
-import inventia_fs as fs
+import inventia_py as cad
 
-w = fs.param("width", 80)
-d = fs.param("depth", 50)
-t = fs.param("thickness", 6)
-hole = fs.param("hole_diameter", 5)
-edge = fs.param("hole_edge_distance", 8)
+w = cad.param("width", 80)
+d = cad.param("depth", 50)
+t = cad.param("thickness", 6)
+hole = cad.param("hole_diameter", 5)
+edge = cad.param("hole_edge_distance", 8)
 if 2 * edge >= min(w, d):
-    fs.error("The holes do not fit on the plate")
+    cad.error("The holes do not fit on the plate")
 
-sk = fs.Sketch().center_rect([0, 0], w, d)
+sk = cad.Sketch().center_rect([0, 0], w, d)
 for x in (-1, 1):
     for y in (-1, 1):
         sk.circle([x * (w / 2 - edge), y * (d / 2 - edge)], hole / 2)
-plate = fs.extrude(sk, t)                     # inner circles are holes
-fs.fillet(plate, 4, fs.edges_and(fs.edges_parallel([0, 0, 1]), fs.edges_straight()))
-fs.set_name(plate, "Plate")
+plate = cad.extrude(sk, t)                     # inner circles are holes
+cad.fillet(plate, 4, cad.edges_and(cad.edges_parallel([0, 0, 1]), cad.edges_straight()))
+cad.set_name(plate, "Plate")
 ```
 
 ## Example: spur gear
 
 ```python
 import math
-import inventia_fs as fs
+import inventia_py as cad
 
-m = fs.param("module", 2)
-z = int(fs.param("teeth", 20))
-width = fs.param("width", 10)
-bore = fs.param("bore", 8)
-pa = math.radians(fs.param("pressure_angle", 20))
+m = cad.param("module", 2)
+z = int(cad.param("teeth", 20))
+width = cad.param("width", 10)
+bore = cad.param("bore", 8)
+pa = math.radians(cad.param("pressure_angle", 20))
 
 r = m * z / 2                                  # pitch, base, tip and root radius
 rb, ra, rf = r * math.cos(pa), r + m, r - 1.25 * m
@@ -60,32 +60,32 @@ for i in range(z):
         side.insert(0, (rf, half))
     points += [[q * math.cos(a - t), q * math.sin(a - t)] for q, t in side]
     points += [[q * math.cos(a + t), q * math.sin(a + t)] for q, t in reversed(side)]
-sk = fs.Sketch().polygon(points).circle([0, 0], bore / 2)
-fs.set_name(fs.extrude(sk, width), "Gear %d teeth" % z)
+sk = cad.Sketch().polygon(points).circle([0, 0], bore / 2)
+cad.set_name(cad.extrude(sk, width), "Gear %d teeth" % z)
 ```
 
 ## Example: turned part and copies around an axis
 
 ```python
 import math
-import inventia_fs as fs
+import inventia_py as cad
 
 # Half section in the XZ plane: x = radius, second coordinate = height.
-half = fs.Sketch(fs.PLANE_XZ).polygon([[0, 0], [30, 0], [30, 6], [12, 6], [12, 25], [0, 25]])
-hub = fs.revolve(half, [0, 0, 0], [0, 0, 1])
-hole = fs.extrude(fs.Sketch(fs.PLANE_XY.offset(-1)).circle([21, 0], 2.5), 8)
-holes = [hole] + fs.pattern_circular(hole, [0, 0, 0], [0, 0, 1], 6)
-fs.subtract(hub, holes)
+half = cad.Sketch(cad.PLANE_XZ).polygon([[0, 0], [30, 0], [30, 6], [12, 6], [12, 25], [0, 25]])
+hub = cad.revolve(half, [0, 0, 0], [0, 0, 1])
+hole = cad.extrude(cad.Sketch(cad.PLANE_XY.offset(-1)).circle([21, 0], 2.5), 8)
+holes = [hole] + cad.pattern_circular(hole, [0, 0, 0], [0, 0, 1], 6)
+cad.subtract(hub, holes)
 ```
 
 ## Planes
 
-- `fs.Plane(origin, normal, x=None)`: `.offset(distance)`, `.to_world(u, v)`, `.from_world(point)`.
-- `fs.PLANE_XY`, `fs.PLANE_XZ` (normal -Y, second coordinate = Z), `fs.PLANE_YZ` (normal +X).
+- `cad.Plane(origin, normal, x=None)`: `.offset(distance)`, `.to_world(u, v)`, `.from_world(point)`.
+- `cad.PLANE_XY`, `cad.PLANE_XZ` (normal -Y, second coordinate = Z), `cad.PLANE_YZ` (normal +X).
 
 ## Sketch
 
-`fs.Sketch(plane=fs.PLANE_XY)`; every call returns the sketch, so calls can be chained. Points are `[u, v]`. Closed loops become the profile; a loop inside another is a hole. Open lines are ignored with a warning.
+`cad.Sketch(plane=cad.PLANE_XY)`; every call returns the sketch, so calls can be chained. Points are `[u, v]`. Closed loops become the profile; a loop inside another is a hole. Open lines are ignored with a warning.
 
 - `line(a, b)`, `polyline(points, closed=False)`, `polygon(points)`
 - `rect(corner1, corner2)`, `center_rect(center, width, height)`, `regular_polygon(center, radius, sides, start_angle=0)`

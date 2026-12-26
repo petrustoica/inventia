@@ -619,7 +619,7 @@ fn rims_of_holes_face_each_other() {
 
 #[test]
 fn python_scripts_make_parts_when_the_operator_allows_them() {
-    let code = "import inventia_fs as fs\nn = int(fs.param('count', 3))\npeg = fs.extrude(fs.Sketch().circle([0, 0], 2), 10)\nfs.pattern_linear(peg, [1, 0, 0], 10, n)\nfs.set_name(fs.bodies(), 'Peg')\n";
+    let code = "import inventia_py as cad\nn = int(cad.param('count', 3))\npeg = cad.extrude(cad.Sketch().circle([0, 0], 2), 10)\ncad.pattern_linear(peg, [1, 0, 0], 10, n)\ncad.set_name(cad.bodies(), 'Peg')\n";
     let (node, mut mcp, dir) = session("scripts-off");
     let refused = mcp.tool("add_script", json!({ "name": "Pegs", "code": code }));
     assert!(is_error(&refused) && text(&refused).contains("--allow-scripts"), "{refused}");
@@ -647,14 +647,14 @@ fn python_scripts_make_parts_when_the_operator_allows_them() {
     assert_eq!(back["changes"]["part_count"], 3, "{back}");
 
     // A mistake answers with the Python error and its line, and is fixed in place.
-    let broken = ok(&mut mcp, "add_script", json!({ "feature_id": id, "code": "import inventia_fs as fs\nfs.extrude(fs.Sketch().circle([0, 0], missing), 3)\n" }));
+    let broken = ok(&mut mcp, "add_script", json!({ "feature_id": id, "code": "import inventia_py as cad\ncad.extrude(cad.Sketch().circle([0, 0], missing), 3)\n" }));
     let error = broken["changes"]["error"].as_str().unwrap_or_default();
     assert!(broken["changes"]["ok"] == false && error.contains("missing") && error.contains("line 2"), "{broken}");
     let undone = ok(&mut mcp, "undo", json!({}));
     assert_eq!((&undone["changes"]["ok"], &undone["changes"]["part_count"]), (&json!(true), &json!(3)), "{undone}");
 
     let not_ours = mcp.tool("add_script", json!({ "name": "x", "code": "print('hello')" }));
-    assert!(text(&not_ours).contains("inventia_fs"), "{not_ours}");
+    assert!(text(&not_ours).contains("inventia_py"), "{not_ours}");
     drop(mcp);
     drop(node);
     let _ = std::fs::remove_dir_all(dir);
@@ -704,7 +704,7 @@ fn a_batch_is_one_step_and_all_or_nothing() {
     ] }));
     assert!(k["failed"].as_str().unwrap().contains("$nothing") && k["steps"].as_array().unwrap().len() == 1, "{k}");
     // Scripts are read by a person one at a time.
-    let r = mcp.tool("batch", json!({ "steps": [{ "tool": "add_script", "args": { "name": "x", "code": "import inventia_fs" } }] }));
+    let r = mcp.tool("batch", json!({ "steps": [{ "tool": "add_script", "args": { "name": "x", "code": "import inventia_py" } }] }));
     assert!(is_error(&r), "{r}");
     drop(mcp);
     node.shutdown();

@@ -1,4 +1,4 @@
-//! End-to-end: native `inventia_fs` Python script -> op-list (real Python) -> OCCT solids.
+//! End-to-end: native `inventia_py` Python script -> op-list (real Python) -> OCCT solids.
 //! Skips gracefully when no Python 3 interpreter is available.
 
 use std::collections::HashMap;
@@ -34,25 +34,25 @@ fn volume_and_bounds(shapes: &[OcctShape]) -> (f64, [f32; 3], [f32; 3]) {
 }
 
 #[test]
-fn inventia_fs_api_ops_build() {
+fn inventia_py_api_ops_build() {
     if !python() {
         return;
     }
     let script = r#"
 import math
-import inventia_fs as fs
+import inventia_py as cad
 r = params.get("r", 10.0)
-sk = fs.Sketch().circle([0, 0], r).circle([0, 0], r / 2)
-hub = fs.extrude(sk, 8)
-arm = fs.extrude(fs.Sketch().center_rect([r * 2, 0], r * 2, 4), 4)
-fs.pattern_circular([arm], [0, 0, 0], [0, 0, 1], 4, merge=True)
-fs.union(hub, arm)
-ring = fs.revolve(fs.Sketch(fs.PLANE_XZ).rect([r * 3, 0], [r * 3 + 2, 2]), [0, 0, 0], [0, 0, 1], math.pi, start_angle=-math.pi / 2)
-fs.translate(ring, [0, 0, 10])
-fs.fillet(hub, 0.5, fs.edges_in_plane([0, 0, 8], [0, 0, 1]))
+sk = cad.Sketch().circle([0, 0], r).circle([0, 0], r / 2)
+hub = cad.extrude(sk, 8)
+arm = cad.extrude(cad.Sketch().center_rect([r * 2, 0], r * 2, 4), 4)
+cad.pattern_circular([arm], [0, 0, 0], [0, 0, 1], 4, merge=True)
+cad.union(hub, arm)
+ring = cad.revolve(cad.Sketch(cad.PLANE_XZ).rect([r * 3, 0], [r * 3 + 2, 2]), [0, 0, 0], [0, 0, 1], math.pi, start_angle=-math.pi / 2)
+cad.translate(ring, [0, 0, 10])
+cad.fillet(hub, 0.5, cad.edges_in_plane([0, 0, 8], [0, 0, 1]))
 "#;
     runner::trust_script(script);
-    let fs = CustomScriptData {
+    let custom = CustomScriptData {
         id: 3,
         name: "api".into(),
         script_uuid: "custom-api".into(),
@@ -64,7 +64,7 @@ fs.fillet(hub, 0.5, fs.edges_in_plane([0, 0, 8], [0, 0, 1]))
         target_parts: Vec::new(),
         merge_all: true,
     };
-    let shapes = build_custom_script_tool_shapes(&fs, &HashMap::new()).expect("api build");
+    let shapes = build_custom_script_tool_shapes(&custom, &HashMap::new()).expect("api build");
     assert_eq!(shapes.len(), 2, "hub+arms and the half ring");
     let (_, lo, hi) = volume_and_bounds(&shapes);
     assert!(hi[0] > 31.9 && hi[0] < 32.1 && (hi[2] - 12.0).abs() < 1e-3, "{lo:?} {hi:?}");
@@ -75,7 +75,7 @@ fs.fillet(hub, 0.5, fs.edges_in_plane([0, 0, 8], [0, 0, 1]))
 #[test]
 fn the_script_reference_is_complete_and_its_examples_build() {
     let reference = inventia_script::runtime::SCRIPT_API_MD;
-    let source = inventia_script::runtime::INVENTIA_FS_PY;
+    let source = inventia_script::runtime::INVENTIA_PY;
     let exported = source.split("__all__ = [").nth(1).and_then(|s| s.split(']').next()).expect("__all__");
     for name in exported.split('"').skip(1).step_by(2) {
         assert!(reference.contains(name), "{name} is missing in API.md");
@@ -87,7 +87,7 @@ fn the_script_reference_is_complete_and_its_examples_build() {
     for block in reference.split("```python\n").skip(1) {
         let script = block.split("```").next().unwrap_or_default();
         runner::trust_script(script);
-        let fs = CustomScriptData {
+        let custom = CustomScriptData {
             id: 1,
             name: "example".into(),
             script_uuid: "example".into(),
@@ -99,7 +99,7 @@ fn the_script_reference_is_complete_and_its_examples_build() {
             target_parts: Vec::new(),
             merge_all: true,
         };
-        let shapes = build_custom_script_tool_shapes(&fs, &HashMap::new()).unwrap_or_else(|e| panic!("{e}\n{script}"));
+        let shapes = build_custom_script_tool_shapes(&custom, &HashMap::new()).unwrap_or_else(|e| panic!("{e}\n{script}"));
         assert_eq!(shapes.len(), 1, "{script}");
         built.push(volume_and_bounds(&shapes));
     }

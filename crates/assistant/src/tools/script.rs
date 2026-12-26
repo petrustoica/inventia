@@ -16,7 +16,7 @@ pub fn schema() -> Value {
         "feature_id": { "type": "integer", "description": "Script feature to change (leave out to create one)." },
         "name": { "type": "string", "description": "What it makes, e.g. \"Spur gear\"." },
         "code": { "type": "string", "description": "The whole Python script." },
-        "params": { "type": "array", "description": "Sizes the person can change later; the script reads them with fs.param(name, default).", "items": { "type": "object", "properties": {
+        "params": { "type": "array", "description": "Sizes the person can change later; the script reads them with cad.param(name, default).", "items": { "type": "object", "properties": {
             "name": { "type": "string", "description": "Python name, e.g. \"teeth\"." },
             "value": { "type": "number", "description": "Lengths in mm, angles in degrees." },
             "label": { "type": "string", "description": "Name shown to the person." },
@@ -106,7 +106,7 @@ impl Tools {
             return Err("Python scripts are not allowed here: the operator must start inventia-mcp with --allow-scripts".into());
         }
         if code.is_some_and(|c| !inventia_script::runtime::is_v2_script(c)) {
-            return Err("the script must import inventia_fs (\"import inventia_fs as fs\"); see script_api".into());
+            return Err("the script must import inventia_py (\"import inventia_py as cad\"); see script_api".into());
         }
         let before = self.current()?;
         if before.is_assembly {

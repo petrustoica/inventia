@@ -838,7 +838,7 @@ fn draw_part_studio_tree_panel(
                         FeatureNode::Boolean(b) => ("[Bool]", format!("{:?}, {}t", b.op, b.targets.len())),
                         FeatureNode::ImportStep(_) => ("[STEP]", String::new()),
                         FeatureNode::Derived(_) => ("[Der]", String::new()),
-                        FeatureNode::CustomScript(fs) => ("[PyFS]", fs.script_name.to_string()),
+                        FeatureNode::CustomScript(custom) => ("[Py]", custom.script_name.to_string()),
                         FeatureNode::AssemblySketch(_) => ("[Sk>]", String::new()),
                     };
 
@@ -1793,12 +1793,12 @@ pub(crate) fn start_edit_feature(
             }
             ui_state.overlay_dirty = true;
         }
-        FeatureNode::CustomScript(fs) => {
+        FeatureNode::CustomScript(custom) => {
             ui_state.close_all_dialogs(rpc);
             rpc.send(ClientRequest::SetRollback {
-                before_feature_id: Some(fs.id),
+                before_feature_id: Some(custom.id),
             });
-            crate::inspector_panels::open_custom_script_dialog_for_editing(ui_state, &fs);
+            crate::inspector_panels::open_custom_script_dialog_for_editing(ui_state, &custom);
             ui_state.overlay_dirty = true;
         }
         node @ (FeatureNode::Hole(_) | FeatureNode::Loft(_) | FeatureNode::Surface(_) | FeatureNode::SheetMetal(_) | FeatureNode::Frame(_) | FeatureNode::Body(_)) => {
@@ -1822,10 +1822,10 @@ mod tests {
 
     #[test]
     fn test_custom_script_tree_node() {
-        let fs = CustomScriptData {
+        let custom = CustomScriptData {
             id: 42,
             name: "Spur Gear 1".into(),
-            script_uuid: "fs-spur-gear".into(),
+            script_uuid: "py-spur-gear".into(),
             script_name: "Spur Gear".into(),
             script_py: "def generate(): pass".into(),
             param_values: vec![("module_mm".into(), 2.0), ("teeth_count".into(), 24.0)],
@@ -1834,7 +1834,7 @@ mod tests {
             target_parts: Vec::new(),
             merge_all: true,
         };
-        let node = FeatureNode::CustomScript(fs);
+        let node = FeatureNode::CustomScript(custom);
         assert_eq!(node.id(), 42);
         assert_eq!(node.name(), "Spur Gear 1");
     }

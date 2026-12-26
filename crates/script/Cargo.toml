@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Python script runner and embedded inventia_fs runtime for Inventia custom features"
+description = "Python script runner and embedded inventia_py runtime for Inventia custom features"
 
 [dependencies]
 blake3 = "1.5"

@@ -2021,7 +2021,7 @@ pub fn draw_custom_script_dialog(
             .unwrap_or_else(|| ui_state.next_feature_id());
         let existing = state.editing_feature_id.and_then(|id| {
             ui_state.snapshot.features.iter().find_map(|f| match f {
-                FeatureNode::CustomScript(fs) if fs.id == id => Some(fs.clone()),
+                FeatureNode::CustomScript(custom) if custom.id == id => Some(custom.clone()),
                 _ => None,
             })
         });

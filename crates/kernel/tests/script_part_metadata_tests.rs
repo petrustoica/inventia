@@ -18,13 +18,13 @@ fn python() -> bool {
 }
 
 const SCRIPT: &str = r#"
-import inventia_fs as fs
-plate = fs.extrude(fs.Sketch().rect([0, 0], [40, 20]), 5)
-fs.set_name(plate, "Base Plate")
-fs.set_appearance(plate, (0.1, 0.2, 0.9, 0.5))
-fs.set_material(plate, "Steel", 7.85, 210000.0, 0.3, 235.0, 360.0)
-peg = fs.extrude(fs.Sketch().circle([100, 0], 4), 12).set_name("Peg").set_appearance((1.0, 0.5, 0.0))
-plain = fs.extrude(fs.Sketch().rect([-60, 0], [-50, 10]), 3)
+import inventia_py as cad
+plate = cad.extrude(cad.Sketch().rect([0, 0], [40, 20]), 5)
+cad.set_name(plate, "Base Plate")
+cad.set_appearance(plate, (0.1, 0.2, 0.9, 0.5))
+cad.set_material(plate, "Steel", 7.85, 210000.0, 0.3, 235.0, 360.0)
+peg = cad.extrude(cad.Sketch().circle([100, 0], 4), 12).set_name("Peg").set_appearance((1.0, 0.5, 0.0))
+plain = cad.extrude(cad.Sketch().rect([-60, 0], [-50, 10]), 3)
 "#;
 
 fn script_feature(mode: ExtrudeMode) -> FeatureNode {
@@ -100,11 +100,11 @@ fn pattern_copies_inherit_metadata() {
         return;
     }
     let script = r#"
-import inventia_fs as fs
-b = fs.extrude(fs.Sketch().rect([0, 0], [5, 5]), 5)
-fs.set_name(b, "Block")
-fs.set_material(b, "Bronze", 8.9, 100000.0, 0.34, 200.0, 300.0)
-fs.pattern_linear([b], [1, 0, 0], 20, 3)
+import inventia_py as cad
+b = cad.extrude(cad.Sketch().rect([0, 0], [5, 5]), 5)
+cad.set_name(b, "Block")
+cad.set_material(b, "Bronze", 8.9, 100000.0, 0.34, 200.0, 300.0)
+cad.pattern_linear([b], [1, 0, 0], 20, 3)
 "#;
     inventia_script::runner::trust_script(script);
     let mut features = vec![FeatureNode::CustomScript(CustomScriptData {
@@ -131,9 +131,9 @@ fn invalid_metadata_is_a_script_error() {
         return;
     }
     let script = r#"
-import inventia_fs as fs
-b = fs.extrude(fs.Sketch().rect([0, 0], [5, 5]), 5)
-fs.set_appearance(b, (255, 0, 0))
+import inventia_py as cad
+b = cad.extrude(cad.Sketch().rect([0, 0], [5, 5]), 5)
+cad.set_appearance(b, (255, 0, 0))
 "#;
     inventia_script::runner::trust_script(script);
     let mut features = vec![FeatureNode::CustomScript(CustomScriptData {

@@ -12,7 +12,7 @@
 | `inventia-protocol` (`crates/protocol`) | Wire framing and messages, cloud/sync DTOs, `Permissions`, `DocumentState`, `SharedMesh` | [`crates/protocol/README.md`](../crates/protocol/README.md) |
 | `inventia-kernel` (`crates/kernel`) | OpenCASCADE `8.0.2` FFI, feature evaluation, persistent ids, STEP / DXF / drawing export | [`crates/kernel/README.md`](../crates/kernel/README.md) |
 | `inventia-vault` (`crates/vault`) | SQLite Merkle DAG, accounts, teams, ACLs, 3-way merge | [`crates/vault/README.md`](../crates/vault/README.md) |
-| `inventia-script` (`crates/script`) | `inventia_fs` Python runtime and `python -I` runner | [`crates/script/README.md`](../crates/script/README.md) |
+| `inventia-script` (`crates/script`) | `inventia_py` Python runtime and `python -I` runner | [`crates/script/README.md`](../crates/script/README.md) |
 | `inventia-fea` (`crates/fea`) | Tetrahedral meshing, linear static FEA and SIMP topology optimisation | [`crates/fea/README.md`](../crates/fea/README.md) |
 | `inventia-render` (`crates/render`) | `wgpu` reversed-Z viewport, retained scene, overlays, picking; builds for `wasm32-unknown-unknown` | [`crates/render/README.md`](../crates/render/README.md) |
 | `inventia-client-core` (`crates/client`) | Platform-neutral client logic (RPC queue behind a `Transport` trait, `MeshStore`, `CloudState`, selection, sketch refs, `#var` helpers); builds for `wasm32-unknown-unknown` | [`crates/client/README.md`](../crates/client/README.md) |
@@ -35,7 +35,7 @@
 
 - Right-handed, `+Z` up (`WORLD_UP_F64` in `crates/math/src/lib.rs`). Lengths are in mm.
 - Angles: solver internals and kernel shape transforms use radians. Fields named `*_deg`, `DimensionKind::Angle`, and `eval_cad_expression` with `default_is_angle = true` use degrees. Check the signature before passing an angle.
-- `inventia_fs` script API: mm and radians (see the script README). FEA inputs: see the units section of the fea README.
+- `inventia_py` script API: mm and radians (see the script README). FEA inputs: see the units section of the fea README.
 
 ## §4. Versions and compatibility
 

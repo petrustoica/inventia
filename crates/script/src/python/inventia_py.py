@@ -1,4 +1,4 @@
-"""inventia_fs -- Inventia script runtime v2 ("op-list").
+"""inventia_py -- Inventia script runtime v2 ("op-list").
 
 A script builds geometry by calling the functions below. Every call appends an
 operation to an operation list which the Inventia kernel evaluates with exact

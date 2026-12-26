@@ -295,7 +295,7 @@ fn chat_text(text: &str) -> String {
 #[test]
 fn a_script_runs_only_after_the_user_allowed_it() {
     let mut bench = Bench::new("scripts");
-    let script = |r: u32| json!({ "name": "Peg", "code": format!("import inventia_fs as fs\nfs.extrude(fs.Sketch().circle([0, 0], {r}), 5)\n") });
+    let script = |r: u32| json!({ "name": "Peg", "code": format!("import inventia_py as cad\ncad.extrude(cad.Sketch().circle([0, 0], {r}), 5)\n") });
     let turn = |r| [(200, chat_call("add_script", &script(r))), (200, chat_text("ok"))];
     let p = Provider::new([turn(2), turn(3), turn(4)].concat());
     let chat = bench.chat(Connection::at(Kind::Custom, &p.url, None));

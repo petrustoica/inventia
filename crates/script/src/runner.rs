@@ -216,7 +216,7 @@ fn cache() -> &'static Mutex<CacheMap> {
 fn cache_key(script: &str, params: &[(String, f64)]) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     runtime::RUNTIME_VERSION.hash(&mut h);
-    runtime::INVENTIA_FS_PY.hash(&mut h);
+    runtime::INVENTIA_PY.hash(&mut h);
     runtime::BOOTSTRAP_PY.hash(&mut h);
     script.hash(&mut h);
     let mut p: Vec<(&str, u64)> = params.iter().map(|(k, v)| (k.as_str(), v.to_bits())).collect();
@@ -266,7 +266,7 @@ fn run_uncached(script: &str, params: &[(String, f64)], timeout: Duration) -> Re
     let request = serde_json::json!({
         "params": params_map,
         "script": script,
-        "modules": [["inventia_fs", runtime::INVENTIA_FS_PY]],
+        "modules": [["inventia_py", runtime::INVENTIA_PY]],
     });
     let payload = serde_json::to_vec(&request).map_err(|e| ScriptError::Protocol(e.to_string()))?;
 

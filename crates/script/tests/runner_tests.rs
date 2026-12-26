@@ -1,4 +1,4 @@
-//! Runner behavior: native `inventia_fs` scripts run in real Python and return op lists.
+//! Runner behavior: native `inventia_py` scripts run in real Python and return op lists.
 //! Skips gracefully when no Python 3 interpreter is available.
 
 use inventia_script::runner::{self, ScriptError, ScriptOutput};
@@ -27,7 +27,7 @@ fn run_trusted_for(script: &str, params: &[(String, f64)], timeout: std::time::D
 fn untrusted_and_changed_scripts_do_not_run() {
     let marker = std::env::temp_dir().join(format!("inventia_untrusted_{}", std::process::id()));
     let path = marker.to_string_lossy().replace('\\', "/");
-    let script = format!("import inventia_fs as fs\nopen('{path}', 'w').write('ran')\nfs.extrude(fs.Sketch().circle([0, 0], 1), 1)\n");
+    let script = format!("import inventia_py as cad\nopen('{path}', 'w').write('ran')\ncad.extrude(cad.Sketch().circle([0, 0], 1), 1)\n");
     assert!(!runner::is_trusted(&script));
     assert_eq!(runner::run_script(&script, &[]), Err(ScriptError::Untrusted));
     let hash = runner::script_hash(&script);
@@ -44,13 +44,13 @@ fn untrusted_and_changed_scripts_do_not_run() {
 }
 
 #[test]
-fn native_inventia_fs_script_returns_op_list() {
+fn native_inventia_py_script_returns_op_list() {
     if !python_available() {
         return;
     }
-    let script = "import inventia_fs as fs
+    let script = "import inventia_py as cad
 r = params.get(\"r\", 1.0)
-fs.extrude(fs.Sketch().circle([0, 0], r), depth)
+cad.extrude(cad.Sketch().circle([0, 0], r), depth)
 ";
     let params = vec![("r".to_string(), 7.5), ("depth".to_string(), 3.0)];
     match run_trusted(script, &params) {
@@ -94,9 +94,9 @@ fn set_material_takes_a_full_material_and_not_a_density() {
     if !python_available() {
         return;
     }
-    let full = "import inventia_fs as fs
-b = fs.extrude(fs.Sketch().rect([0, 0], [10, 10]), 5)
-fs.set_material(b, \"Unobtainium\", 3.5, 1000.0, 0.25, 50.0, 60.0)
+    let full = "import inventia_py as cad
+b = cad.extrude(cad.Sketch().rect([0, 0], [10, 10]), 5)
+cad.set_material(b, \"Unobtainium\", 3.5, 1000.0, 0.25, 50.0, 60.0)
 ";
     let ops = meta_ops(full).expect("full material runs");
     assert_eq!(ops.len(), 1, "{ops:?}");
@@ -108,22 +108,22 @@ fs.set_material(b, \"Unobtainium\", 3.5, 1000.0, 0.25, 50.0, 60.0)
     assert!(ops[0].get("density").is_none(), "no density-only field: {:?}", ops[0]);
 
     // Chained form on a Body.
-    let chained = "import inventia_fs as fs
-fs.extrude(fs.Sketch().rect([0, 0], [10, 10]), 5).set_material(\"M\", 2.0, 500.0, 0.3, 40.0)
+    let chained = "import inventia_py as cad
+cad.extrude(cad.Sketch().rect([0, 0], [10, 10]), 5).set_material(\"M\", 2.0, 500.0, 0.3, 40.0)
 ";
     let ops = meta_ops(chained).expect("chained runs");
     assert_eq!(ops[0]["material"]["ultimate_strength_mpa"], 40.0, "ultimate defaults to the yield: {:?}", ops[0]);
 
     // The density-only form is gone.
-    let old = "import inventia_fs as fs
-b = fs.extrude(fs.Sketch().rect([0, 0], [10, 10]), 5)
-fs.set_material(b, 7.85)
+    let old = "import inventia_py as cad
+b = cad.extrude(cad.Sketch().rect([0, 0], [10, 10]), 5)
+cad.set_material(b, 7.85)
 ";
     assert!(matches!(meta_ops(old), Err(ScriptError::Python { .. })));
     // Invalid values are refused.
-    let bad = "import inventia_fs as fs
-b = fs.extrude(fs.Sketch().rect([0, 0], [10, 10]), 5)
-fs.set_material(b, \"X\", 3.0, 1000.0, 0.7, 50.0)
+    let bad = "import inventia_py as cad
+b = cad.extrude(cad.Sketch().rect([0, 0], [10, 10]), 5)
+cad.set_material(b, \"X\", 3.0, 1000.0, 0.7, 50.0)
 ";
     assert!(matches!(meta_ops(bad), Err(ScriptError::Python { .. })));
 }

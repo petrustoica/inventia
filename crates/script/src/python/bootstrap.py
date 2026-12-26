@@ -9,8 +9,8 @@ try:
         _m.__file__ = "<%s>" % _name
         sys.modules[_name] = _m
         exec(compile(_src, "<%s>" % _name, "exec"), _m.__dict__)
-    import inventia_fs as _ifs
-    _ifs._begin(_req["params"])
+    import inventia_py as _rt
+    _rt._begin(_req["params"])
     _g = {"__name__": "__main__", "__builtins__": __builtins__, "params": dict(_req["params"])}
     for _k, _v in _req["params"].items():
         if _k.isidentifier():
@@ -21,7 +21,7 @@ try:
     finally:
         sys.stdout = _real_stdout
     _env["ok"] = True
-    _env["result"] = _ifs._result()
+    _env["result"] = _rt._result()
 except BaseException as _e:
     sys.stdout = _real_stdout
     _tb = traceback.extract_tb(_e.__traceback__)

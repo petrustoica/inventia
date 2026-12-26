@@ -1148,15 +1148,15 @@ fn apply_feature(node: &mut FeatureNode, b: Build, vars: &[(String, f64)]) -> Re
         FeatureNode::Surface(s) => solid_ops::apply_surface(bodies, s, sketches, planes, hidden, part_ids, b.copies)?,
         FeatureNode::SheetMetal(s) => solid_ops::apply_sheet_metal(bodies, s, sketches, info, part_ids)?,
         FeatureNode::Frame(f) => frame::apply(bodies, f, sketches, info, part_ids)?,
-        FeatureNode::CustomScript(fs) => {
-            let made = script_bodies(b.script_runs, fs, planes)?;
-            keep(fs.id, &made.iter().map(|t| t.shape.clone()).collect::<Vec<_>>(), fs.mode, &fs.target_parts, fs.merge_all);
+        FeatureNode::CustomScript(custom) => {
+            let made = script_bodies(b.script_runs, custom, planes)?;
+            keep(custom.id, &made.iter().map(|t| t.shape.clone()).collect::<Vec<_>>(), custom.mode, &custom.target_parts, custom.merge_all);
             for tool in made {
                 // Script metadata names/colors the parts this feature creates; tools merged into
                 // or cut from existing parts leave those parts unchanged.
-                let all_new = fs.mode == ExtrudeMode::New || (fs.mode == ExtrudeMode::Add && bodies.is_empty());
+                let all_new = custom.mode == ExtrudeMode::New || (custom.mode == ExtrudeMode::Add && bodies.is_empty());
                 let already = part_ids.made().len();
-                solid_ops::apply_solid_feature(bodies, tool.shape, fs.mode, &fs.target_parts, fs.merge_all, hidden, part_ids)?;
+                solid_ops::apply_solid_feature(bodies, tool.shape, custom.mode, &custom.target_parts, custom.merge_all, hidden, part_ids)?;
                 if all_new {
                     let new_ids = &part_ids.made()[already..];
                     for (k, body) in bodies.iter_mut().filter(|b| new_ids.contains(&b.0)).enumerate() {
@@ -1180,17 +1180,17 @@ fn apply_feature(node: &mut FeatureNode, b: Build, vars: &[(String, f64)]) -> Re
 /// changed.
 fn script_bodies(
     runs: &mut ScriptRuns,
-    fs: &inventia_protocol::CustomScriptData,
+    custom: &inventia_protocol::CustomScriptData,
     plane_frames: &HashMap<FeatureId, PlaneFrame3>,
 ) -> Result<Vec<script_ops::ScriptBody>, KernelError> {
-    let frame = solid_ops::script_frame(fs, plane_frames);
-    if let Some((of, at, bodies)) = runs.get(&fs.id)
-        && (&of.script_py, &of.param_values, at) == (&fs.script_py, &fs.param_values, &frame)
+    let frame = solid_ops::script_frame(custom, plane_frames);
+    if let Some((of, at, bodies)) = runs.get(&custom.id)
+        && (&of.script_py, &of.param_values, at) == (&custom.script_py, &custom.param_values, &frame)
     {
         return Ok(bodies.clone());
     }
-    let bodies = script_ops::build_bodies(fs, frame)?;
-    runs.insert(fs.id, (fs.clone(), frame, bodies.clone()));
+    let bodies = script_ops::build_bodies(custom, frame)?;
+    runs.insert(custom.id, (custom.clone(), frame, bodies.clone()));
     Ok(bodies)
 }
 

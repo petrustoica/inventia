@@ -230,9 +230,9 @@ pub fn evaluate_preview_feature(
                 .ok();
             (mesh, is_cut)
         }
-        FeatureNode::CustomScript(fs) => {
-            let is_cut = fs.mode == ExtrudeMode::Remove;
-            let Ok(shapes) = solid_ops::build_custom_script_tool_shapes(fs, cached_planes) else {
+        FeatureNode::CustomScript(custom) => {
+            let is_cut = custom.mode == ExtrudeMode::Remove;
+            let Ok(shapes) = solid_ops::build_custom_script_tool_shapes(custom, cached_planes) else {
                 return (None, is_cut);
             };
             if shapes.is_empty() {

@@ -704,7 +704,7 @@ fn draw_review(ui: &mut egui::Ui, name: &str, code: &str, always: &mut bool) -> 
     let mut out = None;
     egui::Frame::group(ui.style()).stroke(egui::Stroke::new(1.0_f32, CAUTION)).show(ui, |ui| {
         ui.label(RichText::new(format!("Run this Python script? \"{name}\"")).strong());
-        ui.label("It makes the shape, but a script can also read and change your files. It should only import inventia_fs and math.");
+        ui.label("It makes the shape, but a script can also read and change your files. It should only import inventia_py and math.");
         let row = ui.text_style_height(&egui::TextStyle::Monospace);
         // Whole lines, and never so high that the buttons leave the window.
         let rows = (ui.ctx().screen_rect().height() * 0.4 / row).floor().clamp(6.0, 22.0);
@@ -866,9 +866,9 @@ mod tests {
     fn a_script_is_shown_with_its_code_before_it_runs() {
         let mut b = Bench::connected();
         b.ui.assistant.running = true;
-        b.apply(Event::Review { name: "Gear".into(), code: "import inventia_fs as fs\nfs.extrude(tooth, 8)".into() });
+        b.apply(Event::Review { name: "Gear".into(), code: "import inventia_py as cad\ncad.extrude(tooth, 8)".into() });
         b.draw();
-        assert!(b.h.has_text("Run this Python script? \"Gear\"") && b.h.has_text("fs.extrude(tooth, 8)"));
+        assert!(b.h.has_text("Run this Python script? \"Gear\"") && b.h.has_text("cad.extrude(tooth, 8)"));
         assert!(b.ui.assistant.review.is_some());
         b.click("Do not run");
         assert!(b.ui.assistant.review.is_none(), "answered");

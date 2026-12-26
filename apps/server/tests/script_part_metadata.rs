@@ -8,8 +8,8 @@ use inventia_script::runner;
 use inventia_server::ServerEngine;
 
 const SCRIPT: &str = r#"
-import inventia_fs as fs
-plate = fs.extrude(fs.Sketch().rect([0, 0], [40, 20]), 5)
+import inventia_py as cad
+plate = cad.extrude(cad.Sketch().rect([0, 0], [40, 20]), 5)
 plate.set_name("Script Plate").set_appearance((0.2, 0.4, 0.6, 0.25)).set_material("Foam", 1.05, 500.0, 0.3, 20.0, 25.0)
 "#;
 

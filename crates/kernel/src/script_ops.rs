@@ -1,4 +1,4 @@
-//! Evaluation of Python custom-feature scripts (script runtime v2 op-lists) into
+//! Evaluation of the Python scripts of custom features (script runtime v2 op-lists) into
 //! OpenCASCADE solids. The Python side never touches OCCT: it emits an operation list which is
 //! mapped here onto existing kernel operations (prism, revolve, boolean, transform, mirror, fillet,
 //! chamfer). All script coordinates are in the feature's local frame (script XY = feature plane).
@@ -16,12 +16,12 @@ use crate::sketch_loops::ExactClassifiedWire;
 /// Depth used for "through all" extrusions (mm).
 pub const THROUGH_ALL_MM: f64 = 10_000.0;
 
-fn err(fs: &CustomScriptData, msg: impl std::fmt::Display) -> KernelError {
-    KernelError::Occt(format!("Custom script '{}': {msg}", fs.script_name))
+fn err(custom: &CustomScriptData, msg: impl std::fmt::Display) -> KernelError {
+    KernelError::Occt(format!("Custom script '{}': {msg}", custom.script_name))
 }
 
 /// Part metadata a script assigned to one of its bodies (`set_name`, `set_appearance`,
-/// `set_material` in `inventia_fs`). `None` = not set by the script.
+/// `set_material` in `inventia_py`). `None` = not set by the script.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScriptPartMeta {
     pub name: Option<String>,
@@ -82,18 +82,18 @@ pub struct ScriptBody {
 
 /// Run a runtime-v2 script and evaluate its op-list on `frame`. Anything else (not a v2 script,
 /// Python missing, script error, no geometry) is an error shown on the feature.
-pub fn build(fs: &CustomScriptData, frame: PlaneFrame3) -> Result<Vec<OcctShape>, KernelError> {
-    Ok(build_bodies(fs, frame)?.into_iter().map(|b| b.shape).collect())
+pub fn build(custom: &CustomScriptData, frame: PlaneFrame3) -> Result<Vec<OcctShape>, KernelError> {
+    Ok(build_bodies(custom, frame)?.into_iter().map(|b| b.shape).collect())
 }
 
 /// [`build`], keeping each body's script-assigned part metadata.
-pub fn build_bodies(fs: &CustomScriptData, frame: PlaneFrame3) -> Result<Vec<ScriptBody>, KernelError> {
-    if !runtime::is_v2_script(&fs.script_py) {
-        return Err(err(fs, "not a script runtime v2 script (the script must import inventia_fs)"));
+pub fn build_bodies(custom: &CustomScriptData, frame: PlaneFrame3) -> Result<Vec<ScriptBody>, KernelError> {
+    if !runtime::is_v2_script(&custom.script_py) {
+        return Err(err(custom, "not a script runtime v2 script (the script must import inventia_py)"));
     }
-    let out = runner::run_script(&fs.script_py, &fs.param_values).map_err(|e| err(fs, e))?;
+    let out = runner::run_script(&custom.script_py, &custom.param_values).map_err(|e| err(custom, e))?;
     let ScriptOutput::OpList { ops, .. } = &out;
-    evaluate_ops_with_meta(ops, frame).map_err(|e| err(fs, e))
+    evaluate_ops_with_meta(ops, frame).map_err(|e| err(custom, e))
 }
 
 pub fn evaluate_output(out: &ScriptOutput, frame: PlaneFrame3) -> Result<Vec<OcctShape>, KernelError> {

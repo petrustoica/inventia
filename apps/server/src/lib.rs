@@ -3180,7 +3180,7 @@ pub(crate) fn untrusted_scripts(features: &[FeatureNode]) -> Vec<FeatureId> {
     if runner::python_disabled() {
         return Vec::new();
     }
-    let blocked = |f: &&FeatureNode| matches!(f, FeatureNode::CustomScript(fs) if !runner::is_trusted(&fs.script_py));
+    let blocked = |f: &&FeatureNode| matches!(f, FeatureNode::CustomScript(custom) if !runner::is_trusted(&custom.script_py));
     features.iter().filter(blocked).map(|f| f.id()).collect()
 }
 

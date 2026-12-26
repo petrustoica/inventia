@@ -1679,7 +1679,7 @@ fn node_pushes_teams_when_the_hub_says_they_changed() {
 fn trusted_scripts_are_remembered_by_the_node() {
     use inventia_script::runner;
     let dir = temp_dir("trust");
-    let src = |what: &str| format!("import inventia_fs as fs  # {what} {}\n", dir.display());
+    let src = |what: &str| format!("import inventia_py as cad  # {what} {}\n", dir.display());
     let (mine, shared, unknown) = (src("mine"), src("shared"), src("unknown"));
     let node = start_node(node_config(&dir)).unwrap();
     let mut c = Client::connect(node.local_addr);

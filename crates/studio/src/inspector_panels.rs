@@ -28,14 +28,14 @@ pub fn get_inventia_data_dir() -> PathBuf {
     }
 }
 
-pub fn open_custom_script_dialog_for_editing(ui_state: &mut ClientUiState, fs: &CustomScriptData) {
+pub fn open_custom_script_dialog_for_editing(ui_state: &mut ClientUiState, custom: &CustomScriptData) {
     let manifest = CustomScriptManifest {
-        uuid: fs.script_uuid.clone(),
-        name: fs.script_name.clone(),
-        description: format!("Custom Python script {}", fs.name),
+        uuid: custom.script_uuid.clone(),
+        name: custom.script_name.clone(),
+        description: format!("Custom Python script {}", custom.name),
         author_email: String::new(),
-        script_py: fs.script_py.clone(),
-        params: fs
+        script_py: custom.script_py.clone(),
+        params: custom
             .param_values
             .iter()
             .map(|(k, v)| CustomScriptParamDef {
@@ -52,9 +52,9 @@ pub fn open_custom_script_dialog_for_editing(ui_state: &mut ClientUiState, fs: &
     crate::feature_dialogs::open_custom_script_dialog_on_plane(
         ui_state,
         manifest,
-        Some(fs.id),
-        Some(fs.param_values.clone()),
-        fs.plane.clone(),
+        Some(custom.id),
+        Some(custom.param_values.clone()),
+        custom.plane.clone(),
     );
 }
 
@@ -1869,7 +1869,7 @@ impl Default for CustomScriptEditorState {
     fn default() -> Self {
         Self {
             uuid: format!(
-                "fs-user-{}",
+                "py-user-{}",
                 web_time::SystemTime::now()
                     .duration_since(web_time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
@@ -1878,17 +1878,17 @@ impl Default for CustomScriptEditorState {
             name: "Plate with two holes".into(),
             description: String::new(),
             author_email: String::new(),
-            script_py: r#"import inventia_fs as fs
+            script_py: r#"import inventia_py as cad
 
 # Lengths in mm. Closed shapes inside another one become holes.
-length = fs.param("length_mm", 60)
-width = fs.param("width_mm", 40)
-hole = fs.param("hole_dia_mm", 6.5)
+length = cad.param("length_mm", 60)
+width = cad.param("width_mm", 40)
+hole = cad.param("hole_dia_mm", 6.5)
 
-plate = fs.Sketch().center_rect([0, 0], length, width)
+plate = cad.Sketch().center_rect([0, 0], length, width)
 for x in (-1, 1):
     plate.circle([x * length / 4, 0], hole / 2)
-fs.extrude(plate, fs.param("thickness_mm", 4))
+cad.extrude(plate, cad.param("thickness_mm", 4))
 "#.into(),
             params: vec![
                 CustomScriptParamDef {
@@ -2111,11 +2111,11 @@ pub fn draw_comments_window(
 pub fn draw_script_review(ctx: &egui::Context, ui_state: &mut ClientUiState, rpc: &RpcClientHandle) {
     let Some(id) = ui_state.script_review else { return };
     let script = ui_state.snapshot.features.iter().find_map(|f| match f {
-        FeatureNode::CustomScript(fs) if fs.id == id => Some(fs),
+        FeatureNode::CustomScript(custom) if custom.id == id => Some(custom),
         _ => None,
     });
     // Gone, or trusted meanwhile.
-    let Some(fs) = script.filter(|_| ui_state.snapshot.untrusted_scripts.contains(&id)) else {
+    let Some(custom) = script.filter(|_| ui_state.snapshot.untrusted_scripts.contains(&id)) else {
         ui_state.script_review = None;
         return;
     };
@@ -2126,7 +2126,7 @@ pub fn draw_script_review(ctx: &egui::Context, ui_state: &mut ClientUiState, rpc
         .default_size(egui::vec2(660.0, 520.0))
         .min_size(crate::widgets::DIALOG_MIN_SIZE)
         .show_dialog(ctx, |ui| {
-            ui.label(RichText::new(format!("{} ({})", fs.name, fs.script_name)).strong());
+            ui.label(RichText::new(format!("{} ({})", custom.name, custom.script_name)).strong());
             ui.label(
                 RichText::new("This Python script is blocked. A script can read, change and send your files. Trust it only if you know where it comes from or understand the code.")
                     .color(Color32::from_rgb(230, 160, 60)),
@@ -2135,12 +2135,12 @@ pub fn draw_script_review(ctx: &egui::Context, ui_state: &mut ClientUiState, rpc
             let height = (ui.available_height() - 40.0).max(120.0);
             egui::ScrollArea::both().max_height(height).auto_shrink([false, false]).show(ui, |ui| {
                 // `&str` buffer: selectable, not editable.
-                ui.add(egui::TextEdit::multiline(&mut fs.script_py.as_str()).code_editor().desired_width(f32::INFINITY));
+                ui.add(egui::TextEdit::multiline(&mut custom.script_py.as_str()).code_editor().desired_width(f32::INFINITY));
             });
             ui.separator();
             ui.horizontal(|ui| {
                 if ui.button("Trust this script").on_hover_text("Runs exactly this code on this computer; if the code changes you are asked again").clicked() {
-                    rpc.send(ClientRequest::TrustScript { script_py: fs.script_py.clone() });
+                    rpc.send(ClientRequest::TrustScript { script_py: custom.script_py.clone() });
                     close = true;
                 }
                 close |= ui.button("Keep blocked").clicked();
@@ -2318,7 +2318,7 @@ mod tests {
     fn an_untrusted_script_is_shown_and_trusted_from_its_review_window() {
         use crate::test_ui::UiHarness;
         let mut ui = ClientUiState::default();
-        let code = "import inventia_fs as fs  # from someone else";
+        let code = "import inventia_py as cad  # from someone else";
         ui.snapshot.features = vec![FeatureNode::CustomScript(CustomScriptData {
             id: 5,
             name: "Gear 5".into(),

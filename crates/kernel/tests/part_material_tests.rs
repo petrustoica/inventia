@@ -79,7 +79,7 @@ fn override_material_is_reported_whole_and_drives_mass() {
 }
 
 fn script(body: &str) -> Vec<FeatureNode> {
-    let script_py = format!("import inventia_fs as fs\nb = fs.extrude(fs.Sketch().rect([0, 0], [20, 10]), 5)\n{body}\n");
+    let script_py = format!("import inventia_py as cad\nb = cad.extrude(cad.Sketch().rect([0, 0], [20, 10]), 5)\n{body}\n");
     inventia_script::runner::trust_script(&script_py);
     vec![FeatureNode::CustomScript(CustomScriptData {
         id: 1,
@@ -100,8 +100,8 @@ fn script_set_library_material_is_used_unless_overridden() {
     if !python() {
         return;
     }
-    // The `inventia_fs` runtime has no whole-material setter yet: record the `meta` op directly.
-    let mut features = script(r#"fs._record({"op": "meta", "body": b.id, "material": "Stainless Steel 316"})"#);
+    // The `inventia_py` runtime has no whole-material setter yet: record the `meta` op directly.
+    let mut features = script(r#"cad._record({"op": "meta", "body": b.id, "material": "Stainless Steel 316"})"#);
     let out = rebuild(&mut features, &HashMap::new());
     let part = &out.parts[0];
     let expected = PartMaterial::library_material("Stainless Steel 316").unwrap();
@@ -119,7 +119,7 @@ fn script_set_custom_material_object_and_density() {
         return;
     }
     let mut features = script(
-        r#"fs._record({"op": "meta", "body": b.id, "material": {"name": "Unobtainium", "density_g_cm3": 3.5, "youngs_modulus_mpa": 1000.0, "poisson_ratio": 0.25, "yield_strength_mpa": 50.0, "ultimate_strength_mpa": 60.0}})"#,
+        r#"cad._record({"op": "meta", "body": b.id, "material": {"name": "Unobtainium", "density_g_cm3": 3.5, "youngs_modulus_mpa": 1000.0, "poisson_ratio": 0.25, "yield_strength_mpa": 50.0, "ultimate_strength_mpa": 60.0}})"#,
     );
     let out = rebuild(&mut features, &HashMap::new());
     let m = out.parts[0].material.as_ref().expect("material");
@@ -127,8 +127,8 @@ fn script_set_custom_material_object_and_density() {
 
     // A bare density keeps the constants of the material set so far and is named "Custom".
     let mut features = script(
-        r#"fs._record({"op": "meta", "body": b.id, "material": "Steel S355"})
-fs._record({"op": "meta", "body": b.id, "density": 7.0})"#,
+        r#"cad._record({"op": "meta", "body": b.id, "material": "Steel S355"})
+cad._record({"op": "meta", "body": b.id, "density": 7.0})"#,
     );
     let out = rebuild(&mut features, &HashMap::new());
     let m = out.parts[0].material.as_ref().expect("material");
@@ -142,8 +142,8 @@ fn invalid_script_material_is_a_script_error() {
         return;
     }
     for body in [
-        r#"fs._record({"op": "meta", "body": b.id, "material": "Kryptonite"})"#,
-        r#"fs._record({"op": "meta", "body": b.id, "material": {"name": "Bad", "density_g_cm3": -1.0, "youngs_modulus_mpa": 1.0, "poisson_ratio": 0.3, "yield_strength_mpa": 1.0, "ultimate_strength_mpa": 2.0}})"#,
+        r#"cad._record({"op": "meta", "body": b.id, "material": "Kryptonite"})"#,
+        r#"cad._record({"op": "meta", "body": b.id, "material": {"name": "Bad", "density_g_cm3": -1.0, "youngs_modulus_mpa": 1.0, "poisson_ratio": 0.3, "yield_strength_mpa": 1.0, "ultimate_strength_mpa": 2.0}})"#,
     ] {
         let mut features = script(body);
         let (vis, colors, mats) = (HashMap::new(), HashMap::new(), HashMap::new());
