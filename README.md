@@ -2,7 +2,7 @@
 
 Inventia is a parametric CAD program for parts, assemblies and drawings, with built-in version control and optional real-time collaboration through a server you host yourself. It is written in Rust and uses [OpenCASCADE](https://dev.opencascade.org/) for exact geometry.
 
-> **v0.0.1, alpha.** This is the first release. Expect bugs and missing features, and do not trust it with work you cannot afford to lose. File formats, databases and the network protocol will change between versions **without migration**: a newer version may refuse to open data from an older one. Export anything important to STEP.
+> **v0.0.2, alpha.** An early release. Expect bugs and missing features, and do not trust it with work you cannot afford to lose. File formats, databases and the network protocol will change between versions **without migration**: a newer version may refuse to open data from an older one. Export anything important to STEP.
 
 ## What it does
 
@@ -29,7 +29,7 @@ macOS is not supported.
 
 ### Known limits of this release
 
-- There is no sheet metal, surfacing or threads yet, and drawings have one sheet and no section views.
+- Threads are not modelled, and drawings have one sheet and no section views.
 - A hub has no storage quotas, and anyone who can reach it can register unless you start it with `--invite-only`. Do not put one on the open internet for people you do not know.
 - Trusted Python scripts run with your full user rights; there is no sandbox. Custom scripts need Python 3 installed.
 
