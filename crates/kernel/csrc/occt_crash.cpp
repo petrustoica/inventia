@@ -65,6 +65,7 @@ extern "C" void occt_report_crashes(const char* dir) {
 #else
 #include <csignal>
 #include <ctime>
+#include <initializer_list>
 #include <execinfo.h>
 #include <fcntl.h>
 #include <unistd.h>
