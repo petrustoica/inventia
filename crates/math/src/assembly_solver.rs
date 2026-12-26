@@ -17,15 +17,20 @@
 //! space of `J`, so degrees of freedom the mates leave free are not touched: the solve is a
 //! minimal-motion solve warm-started from the current poses (the previous solution).
 //!
-//! Drags run in phases: (A) dragged instances are pinned exactly where the caller put them and
+//! What a person drags on screen is moved by [`drag_assembly`]. Instances that are put somewhere by
+//! a request (`dragged`) are solved in phases: (A) dragged instances are pinned exactly where the caller put them and
 //! the rest solves around them; if that is infeasible (the dragged pose violates mates to
 //! grounded/pinned geometry), (B) the dragged instances become soft targets (origin dominant)
 //! and everything settles to the closest feasible configuration, followed by (C) a polish pass
 //! without the soft targets. Results that do not converge or contain non-finite values are
 //! rejected and the previous poses are kept.
 
-use glam::{DMat3, DMat4, DQuat, DVec3, EulerRot};
+use glam::{DMat3, DQuat, DVec3, EulerRot};
 use serde::{Deserialize, Serialize};
+
+mod drag;
+pub use crate::mate_frame::MateFrame;
+pub use drag::{DragPull, drag_assembly};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AssemblyMateKind {
@@ -37,71 +42,6 @@ pub enum AssemblyMateKind {
     Parallel,
     /// The two points stay together, every turn is free (a ball in its socket).
     Ball,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct MateFrame {
-    pub origin_local_mm: [f64; 3],
-    pub z_axis_local: [f64; 3],
-    pub x_axis_local: [f64; 3],
-}
-
-impl Default for MateFrame {
-    fn default() -> Self {
-        Self {
-            origin_local_mm: [0.0, 0.0, 0.0],
-            z_axis_local: [0.0, 0.0, 1.0],
-            x_axis_local: [1.0, 0.0, 0.0],
-        }
-    }
-}
-
-impl MateFrame {
-    pub fn new(origin: [f64; 3], z_axis: [f64; 3], x_axis: [f64; 3]) -> Self {
-        Self {
-            origin_local_mm: origin,
-            z_axis_local: z_axis,
-            x_axis_local: x_axis,
-        }
-    }
-
-    /// True when every component is finite.
-    pub fn is_finite(&self) -> bool {
-        self.origin_local_mm
-            .iter()
-            .chain(self.z_axis_local.iter())
-            .chain(self.x_axis_local.iter())
-            .all(|v| v.is_finite())
-    }
-
-    /// Right-handed orthonormal basis `(x, y, z)`. Degenerate axes fall back to canonical
-    /// directions (zero-length z -> +Z, x parallel to z -> X or Y).
-    pub fn orthonormal_basis(&self) -> (DVec3, DVec3, DVec3) {
-        let mut z = DVec3::from_array(self.z_axis_local);
-        z = if z.is_finite() { z.normalize_or_zero() } else { DVec3::ZERO };
-        if z.length_squared() < 1e-12 {
-            z = DVec3::Z;
-        }
-
-        let mut x = DVec3::from_array(self.x_axis_local);
-        x = if x.is_finite() { x.normalize_or_zero() } else { DVec3::ZERO };
-        if x.length_squared() < 1e-12 || x.dot(z).abs() > 0.999 {
-            x = if z.x.abs() < 0.9 { DVec3::X } else { DVec3::Y };
-        }
-        x = (x - z * z.dot(x)).normalize_or_zero();
-        let y = z.cross(x).normalize_or_zero();
-        (x, y, z)
-    }
-
-    /// Same frame with an orthonormalized basis (degenerate axes repaired).
-    pub fn normalized(&self) -> Self {
-        let (x, _y, z) = self.orthonormal_basis();
-        Self {
-            origin_local_mm: self.origin_local_mm,
-            z_axis_local: z.to_array(),
-            x_axis_local: x.to_array(),
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -348,8 +288,14 @@ fn instance_matrix(translation_mm: [f64; 3], rotation_deg: [f64; 3]) -> (DVec3, 
     (t, r)
 }
 
+/// XYZ Euler degrees of `r`, exact also near +-90 degrees about Y, where X and Z turn about the
+/// same axis.
 fn rotation_to_euler_deg(r: DMat3) -> [f64; 3] {
-    let (rx, ry, rz) = DMat4::from_mat3(r).to_euler(EulerRot::XYZ);
+    let (c0, c1, c2) = (r.x_axis, r.y_axis, r.z_axis);
+    let rx = (-c2.y).atan2(c2.z);
+    let (s, c) = rx.sin_cos();
+    let ry = c2.x.atan2(c0.x.hypot(c1.x));
+    let rz = (c * c0.y + s * c0.z).atan2(c * c1.y + s * c1.z);
     [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()]
 }
 
@@ -419,6 +365,16 @@ impl Pose {
         let v = DVec3::new(d[3], d[4], d[5]);
         let dq = DQuat::from_scaled_axis(w);
         Self { t: pivot + v + dq * (self.t - pivot), q: (dq * self.q).normalize() }
+    }
+
+    /// First `other`, then this.
+    fn mul(&self, other: &Pose) -> Self {
+        Self { t: self.t + self.q * other.t, q: (self.q * other.q).normalize() }
+    }
+
+    fn inverse(&self) -> Self {
+        let q = self.q.conjugate();
+        Self { t: -(q * self.t), q }
     }
 
     fn rotate_about(&self, rot: DQuat, pivot: DVec3) -> Self {
@@ -586,6 +542,28 @@ enum Block {
     Mate(usize),
     Rel(usize),
     Soft(usize, Pose),
+    Pull(usize, Pull),
+}
+
+/// A pull on one point of an instance (see [`drag`]).
+#[derive(Clone, Copy, Debug)]
+struct Pull {
+    /// The point, in the instance's coordinates.
+    grab: DVec3,
+    to: DVec3,
+    turn: DQuat,
+    /// Direction in which the distance counts little (away from the viewer); zero: none.
+    along: DVec3,
+    /// Weights of the distance, and of the turn (mm per rad).
+    pos: f64,
+    rot: f64,
+}
+
+impl Block {
+    /// Wanted, but not a condition.
+    fn is_wish(&self) -> bool {
+        matches!(self, Block::Soft(..) | Block::Pull(..))
+    }
 }
 
 struct Problem<'a> {
@@ -608,7 +586,7 @@ impl Problem<'_> {
                     out.push(self.mates[m].b);
                 }
             }
-            Block::Soft(inst, _) => out.push(inst),
+            Block::Soft(inst, _) | Block::Pull(inst, _) => out.push(inst),
         }
         out.sort_unstable();
         out.dedup();
@@ -628,6 +606,15 @@ impl Problem<'_> {
                 }
                 push3(out, dq.to_scaled_axis() * (SOFT_ROT_SCALE_MM * SOFT_WEIGHT));
             }
+            Block::Pull(inst, pull) => {
+                let p = &poses[inst];
+                push3(out, pull.offset(p) * pull.pos);
+                let mut dq = p.q * pull.turn.conjugate();
+                if dq.w < 0.0 {
+                    dq = -dq;
+                }
+                push3(out, dq.to_scaled_axis() * pull.rot);
+            }
         }
     }
 
@@ -646,7 +633,7 @@ impl Problem<'_> {
 
     /// How far the blocks are from holding: 1 = as much as is accepted.
     fn misfit(&self, blocks: &[Block], poses: &[Pose], buf: &mut Vec<f64>) -> f64 {
-        blocks.iter().filter(|b| !matches!(b, Block::Soft(..))).map(|b| self.block_misfit(b, poses, buf)).fold(0.0, f64::max)
+        blocks.iter().filter(|b| !b.is_wish()).map(|b| self.block_misfit(b, poses, buf)).fold(0.0, f64::max)
     }
 
     fn block_misfit(&self, b: &Block, poses: &[Pose], buf: &mut Vec<f64>) -> f64 {
@@ -669,7 +656,7 @@ impl Problem<'_> {
     fn max_constraint_residual(&self, blocks: &[Block], poses: &[Pose], buf: &mut Vec<f64>) -> f64 {
         let mut mx: f64 = 0.0;
         for b in blocks {
-            if matches!(b, Block::Soft(..)) {
+            if b.is_wish() {
                 continue;
             }
             self.eval_block(b, poses, buf);
@@ -894,7 +881,7 @@ fn lm_solve(prob: &Problem, blocks: &[Block], poses: &mut [Pose], movers: &[usiz
             break;
         }
         if prob.max_constraint_residual(blocks, poses, &mut buf) < MATE_RESIDUAL_TOL * 1e-3
-            && !blocks.iter().any(|b| matches!(b, Block::Soft(..)))
+            && !blocks.iter().any(Block::is_wish)
         {
             break;
         }
@@ -1151,6 +1138,148 @@ impl Dsu {
     }
 }
 
+/// Instances and mates as the solver sees them.
+struct Model {
+    invalid: Vec<(u64, String)>,
+    /// One per instance, in order; the assembly origin last when a mate uses it.
+    poses: Vec<Pose>,
+    /// Never moves.
+    hard: Vec<bool>,
+    dragged: Vec<bool>,
+    gmates: Vec<GeomMate>,
+    rels: Vec<Relation>,
+    /// Movable instances that depend on each other.
+    comps: Vec<Vec<usize>>,
+}
+
+impl Model {
+    fn new(instances: &[AssemblySolveInstance], mates: &[AssemblyMateSpec]) -> Self {
+        // Work set: instances (+ virtual origin 0 when referenced and absent).
+        let ids: Vec<u64> = instances.iter().map(|i| i.id).collect();
+        let not_valid = validate_assembly_mates(mates, &ids);
+        let invalid: Vec<u64> = not_valid.iter().map(|(id, _)| *id).collect();
+
+        let mut poses: Vec<Pose> = Vec::with_capacity(instances.len() + 1);
+        let mut hard: Vec<bool> = Vec::with_capacity(instances.len() + 1);
+        let mut dragged: Vec<bool> = Vec::with_capacity(instances.len() + 1);
+        let mut work_ids: Vec<u64> = Vec::with_capacity(instances.len() + 1);
+        for inst in instances.iter() {
+            let p = Pose::from_wire(inst.translation_mm, inst.rotation_deg);
+            let finite = p.is_finite();
+            poses.push(if finite { p } else { Pose::identity() });
+            // Non-finite input poses are frozen (never propagated into other instances).
+            hard.push(inst.grounded || !finite);
+            dragged.push(inst.dragged && !inst.grounded && finite);
+            work_ids.push(inst.id);
+        }
+        let needs_origin = !work_ids.contains(&0)
+            && mates.iter().any(|m| !m.is_movement_relation() && (m.instance_a == 0 || m.instance_b == 0));
+        if needs_origin {
+            poses.push(Pose::identity());
+            hard.push(true);
+            dragged.push(false);
+            work_ids.push(0);
+        }
+        let idx_of = |id: u64| work_ids.iter().position(|&w| w == id);
+
+        let mut gmates: Vec<GeomMate> = Vec::new();
+        for m in mates {
+            if m.is_movement_relation() || invalid.contains(&m.id) {
+                continue;
+            }
+            let (Some(a), Some(b)) = (idx_of(m.instance_a), idx_of(m.instance_b)) else { continue };
+            if !poses[a].is_finite() || !poses[b].is_finite() {
+                continue;
+            }
+            gmates.push(GeomMate {
+                id: m.id,
+                kind: m.kind,
+                a,
+                b,
+                fa: Frame::local(&m.connector_a),
+                fb: Frame::local(&m.connector_b),
+                offset: m.offset_mm,
+                angle: m.angle_deg.to_radians(),
+                flipped: m.flipped,
+            });
+        }
+        let mut rels: Vec<Relation> = Vec::new();
+        for m in mates {
+            let Some((code, ma, mb, ratio, reverse)) = m.movement_relation_info() else { continue };
+            if invalid.contains(&m.id) {
+                continue;
+            }
+            let (Some(ia), Some(ib)) = (gmates.iter().position(|g| g.id == ma), gmates.iter().position(|g| g.id == mb)) else {
+                continue;
+            };
+            let sign = if reverse { -1.0 } else { 1.0 };
+            let (kind, k) = match code {
+                1 => (RelKind::Gear, sign * if ratio.abs() < 1e-6 { 1.0 } else { ratio.abs() }),
+                2 => (RelKind::Linear, sign * if ratio.abs() < 1e-6 { 1.0 } else { ratio.abs() }),
+                3 => (RelKind::RackPinion, sign * ratio.abs().max(0.1)),
+                _ => continue,
+            };
+            rels.push(Relation { id: m.id, kind, ma: ia, mb: ib, k });
+        }
+
+        let n = poses.len();
+        // Components over non-hard instances (hard instances do not couple components).
+        let mut dsu = Dsu::new(n);
+        let mut touched = vec![false; n];
+        let link = |dsu: &mut Dsu, a: usize, b: usize| {
+            if !hard[a] && !hard[b] {
+                dsu.union(a, b);
+            }
+        };
+        for g in &gmates {
+            link(&mut dsu, g.a, g.b);
+            touched[g.a] = true;
+            touched[g.b] = true;
+        }
+        for r in &rels {
+            let all = [gmates[r.ma].a, gmates[r.ma].b, gmates[r.mb].a, gmates[r.mb].b];
+            let movable: Vec<usize> = all.iter().copied().filter(|&i| !hard[i]).collect();
+            for w in movable.windows(2) {
+                link(&mut dsu, w[0], w[1]);
+            }
+        }
+        let mut comps: Vec<Vec<usize>> = Vec::new();
+        let mut comp_of_root = vec![usize::MAX; n];
+        for i in 0..n {
+            if hard[i] || !touched[i] {
+                continue;
+            }
+            let r = dsu.find(i);
+            if comp_of_root[r] == usize::MAX {
+                comp_of_root[r] = comps.len();
+                comps.push(Vec::new());
+            }
+            comps[comp_of_root[r]].push(i);
+        }
+        Self { invalid: not_valid, poses, hard, dragged, gmates, rels, comps }
+    }
+}
+
+/// The mates and relations that involve one of `comp`.
+fn blocks_of(gmates: &[GeomMate], rels: &[Relation], comp: &[usize]) -> Vec<Block> {
+    let has = |i: usize| comp.contains(&i);
+    let mates = gmates.iter().enumerate().filter(|(_, g)| has(g.a) || has(g.b)).map(|(i, _)| Block::Mate(i));
+    let related = |r: &Relation| [gmates[r.ma].a, gmates[r.ma].b, gmates[r.mb].a, gmates[r.mb].b].into_iter().any(has);
+    mates.chain(rels.iter().enumerate().filter(|(_, r)| related(r)).map(|(i, _)| Block::Rel(i))).collect()
+}
+
+/// The mates and relations that do not hold (within [`MATE_ACCEPT_MM`] and [`MATE_ACCEPT_DEG`])
+/// where the instances stand. Mates with invalid references are left out.
+pub fn unsatisfied_mates(instances: &[AssemblySolveInstance], mates: &[AssemblyMateSpec]) -> Vec<u64> {
+    let m = Model::new(instances, mates);
+    let prob = Problem { mates: &m.gmates, rels: &m.rels };
+    let mut buf = Vec::new();
+    let mut bad = |b: Block| prob.block_misfit(&b, &m.poses, &mut buf) > 1.0;
+    let mut out: Vec<u64> = m.gmates.iter().enumerate().filter(|(i, _)| bad(Block::Mate(*i))).map(|(_, g)| g.id).collect();
+    out.extend(m.rels.iter().enumerate().filter(|(i, _)| bad(Block::Rel(*i))).map(|(_, r)| r.id));
+    out
+}
+
 /// Solve all mates. Instances are updated in place only when the result is accepted (each
 /// connected component must converge; non-finite results are rejected). Deterministic:
 /// iteration order follows slice order.
@@ -1165,122 +1294,15 @@ pub fn solve_assembly(
     }
     let max_iters = max_iters.max(30);
 
-    // Work set: instances (+ virtual origin 0 when referenced and absent).
-    let ids: Vec<u64> = instances.iter().map(|i| i.id).collect();
-    report.invalid_mates = validate_assembly_mates(mates, &ids);
-    let invalid: Vec<u64> = report.invalid_mates.iter().map(|(id, _)| *id).collect();
-
-    let mut poses: Vec<Pose> = Vec::with_capacity(instances.len() + 1);
-    let mut hard: Vec<bool> = Vec::with_capacity(instances.len() + 1);
-    let mut dragged: Vec<bool> = Vec::with_capacity(instances.len() + 1);
-    let mut work_ids: Vec<u64> = Vec::with_capacity(instances.len() + 1);
-    for inst in instances.iter() {
-        let p = Pose::from_wire(inst.translation_mm, inst.rotation_deg);
-        let finite = p.is_finite();
-        poses.push(if finite { p } else { Pose::identity() });
-        // Non-finite input poses are frozen (never propagated into other instances).
-        hard.push(inst.grounded || !finite);
-        dragged.push(inst.dragged && !inst.grounded && finite);
-        work_ids.push(inst.id);
-    }
-    let needs_origin = !work_ids.contains(&0)
-        && mates.iter().any(|m| !m.is_movement_relation() && (m.instance_a == 0 || m.instance_b == 0));
-    if needs_origin {
-        poses.push(Pose::identity());
-        hard.push(true);
-        dragged.push(false);
-        work_ids.push(0);
-    }
-    let start = poses.clone();
-    let idx_of = |id: u64| work_ids.iter().position(|&w| w == id);
-
-    let mut gmates: Vec<GeomMate> = Vec::new();
-    for m in mates {
-        if m.is_movement_relation() || invalid.contains(&m.id) {
-            continue;
-        }
-        let (Some(a), Some(b)) = (idx_of(m.instance_a), idx_of(m.instance_b)) else { continue };
-        if !poses[a].is_finite() || !poses[b].is_finite() {
-            continue;
-        }
-        gmates.push(GeomMate {
-            id: m.id,
-            kind: m.kind,
-            a,
-            b,
-            fa: Frame::local(&m.connector_a),
-            fb: Frame::local(&m.connector_b),
-            offset: m.offset_mm,
-            angle: m.angle_deg.to_radians(),
-            flipped: m.flipped,
-        });
-    }
-    let mut rels: Vec<Relation> = Vec::new();
-    for m in mates {
-        let Some((code, ma, mb, ratio, reverse)) = m.movement_relation_info() else { continue };
-        if invalid.contains(&m.id) {
-            continue;
-        }
-        let (Some(ia), Some(ib)) = (gmates.iter().position(|g| g.id == ma), gmates.iter().position(|g| g.id == mb)) else {
-            continue;
-        };
-        let sign = if reverse { -1.0 } else { 1.0 };
-        let (kind, k) = match code {
-            1 => (RelKind::Gear, sign * if ratio.abs() < 1e-6 { 1.0 } else { ratio.abs() }),
-            2 => (RelKind::Linear, sign * if ratio.abs() < 1e-6 { 1.0 } else { ratio.abs() }),
-            3 => (RelKind::RackPinion, sign * ratio.abs().max(0.1)),
-            _ => continue,
-        };
-        rels.push(Relation { id: m.id, kind, ma: ia, mb: ib, k });
-    }
-
+    let Model { invalid, poses: start, hard, dragged, gmates, rels, comps } = Model::new(instances, mates);
+    report.invalid_mates = invalid;
+    let mut poses = start.clone();
     let n = poses.len();
-    // Components over non-hard instances (hard instances do not couple components).
-    let mut dsu = Dsu::new(n);
-    let mut touched = vec![false; n];
-    let link = |dsu: &mut Dsu, a: usize, b: usize| {
-        if !hard[a] && !hard[b] {
-            dsu.union(a, b);
-        }
-    };
-    for g in &gmates {
-        link(&mut dsu, g.a, g.b);
-        touched[g.a] = true;
-        touched[g.b] = true;
-    }
-    for r in &rels {
-        let all = [gmates[r.ma].a, gmates[r.ma].b, gmates[r.mb].a, gmates[r.mb].b];
-        let movable: Vec<usize> = all.iter().copied().filter(|&i| !hard[i]).collect();
-        for w in movable.windows(2) {
-            link(&mut dsu, w[0], w[1]);
-        }
-    }
-    let mut comps: Vec<Vec<usize>> = Vec::new();
-    let mut comp_of_root = vec![usize::MAX; n];
-    for i in 0..n {
-        if hard[i] || !touched[i] {
-            continue;
-        }
-        let r = dsu.find(i);
-        if comp_of_root[r] == usize::MAX {
-            comp_of_root[r] = comps.len();
-            comps.push(Vec::new());
-        }
-        comps[comp_of_root[r]].push(i);
-    }
 
     let mut buf = Vec::new();
     for comp in &comps {
         let in_comp = |i: usize| comp.contains(&i);
-        let blocks_m: Vec<Block> = gmates
-            .iter()
-            .enumerate()
-            .filter(|(_, g)| in_comp(g.a) || in_comp(g.b))
-            .map(|(i, _)| Block::Mate(i))
-            .chain(rels.iter().enumerate().filter(|(_, r)| {
-                [gmates[r.ma].a, gmates[r.ma].b, gmates[r.mb].a, gmates[r.mb].b].iter().any(|&i| in_comp(i))
-            }).map(|(i, _)| Block::Rel(i)))
-            .collect();
+        let blocks_m = blocks_of(&gmates, &rels, comp);
         let prob = Problem { mates: &gmates, rels: &rels };
         let comp_drag: Vec<usize> = comp.iter().copied().filter(|&i| dragged[i]).collect();
         let comp_free: Vec<usize> = comp.iter().copied().filter(|&i| !dragged[i]).collect();
@@ -1348,7 +1370,7 @@ pub fn solve_assembly(
                 let id = match *b {
                     Block::Mate(i) => gmates[i].id,
                     Block::Rel(i) => rels[i].id,
-                    Block::Soft(..) => continue,
+                    Block::Soft(..) | Block::Pull(..) => continue,
                 };
                 let off = prob.block_misfit(b, &poses, &mut buf) * MATE_ACCEPT_MM;
                 report.misfits.push((id, off));

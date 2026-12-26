@@ -1353,7 +1353,7 @@ pub fn handle_viewport_left_down_ray(
             // Axis 6 only moves the triad pivot (no instance motion).
             if axis != 6 {
                 // View only drags locally (`assembly_drag::finish_drag`).
-                ui_state.assembly_drag.begin(ui_state.snapshot.active_tab_id, gizmo.group_start.clone());
+                ui_state.assembly_drag.begin(ui_state.snapshot.active_tab_id, &gizmo.group_start, &ui_state.snapshot.assembly_instances);
             }
             ui_state.gizmo_drag = Some(gizmo);
             return;
@@ -2103,20 +2103,9 @@ pub fn handle_viewport_left_drag(
         }
         let drag = drag.clone();
         let grab = DVec3::from_array(drag.start_hit_world_mm);
-        let translate = || DMat4::from_translation(crate::assembly_drag::drag_translation_delta(camera, vp_size, drag.start_cursor_px, cursor_px, grab));
-        // A single instance on a revolute / cylindrical mate turns about the mate axis.
-        let delta = match revolute_drag_axis(ui_state, &drag) {
-            Some((pivot, axis)) => {
-                let (ro, rd) = camera.screen_ray(cursor_px, vp_size);
-                let (_, _, d_eye) = camera.basis();
-                let n = if rd.dot(axis).abs() >= 0.15 { axis } else { d_eye.as_dvec3().normalize_or_zero() };
-                let denom = rd.dot(n);
-                let cur = if denom.abs() > 1e-9 { ro + rd * ((grab - ro).dot(n) / denom) } else { grab };
-                crate::assembly_drag::rotation_about_axis(pivot, axis, grab, cur).unwrap_or_else(translate)
-            }
-            None => translate(),
-        };
-        queue_group_targets(ui_state, crate::assembly_drag::apply_rigid_delta(&drag.group_start, &delta));
+        let delta = DMat4::from_translation(crate::assembly_drag::drag_translation_delta(camera, vp_size, drag.start_cursor_px, cursor_px, grab));
+        let (_, away) = camera.screen_ray(cursor_px, vp_size);
+        queue_group_pull(ui_state, &drag.group_start, &delta, grab, false, away);
         return;
     }
 
@@ -2203,7 +2192,7 @@ pub fn handle_viewport_left_drag(
             let delta_mm = f64::from(proj_px / seg_len) * arrow_len;
             DMat4::from_translation(world_axis * delta_mm)
         };
-        queue_group_targets(ui_state, crate::assembly_drag::apply_rigid_delta(&gizmo.group_start, &delta));
+        queue_group_pull(ui_state, &gizmo.group_start, &delta, pivot_world, gizmo.axis >= 3, DVec3::ZERO);
         return;
     }
 
@@ -2393,7 +2382,7 @@ fn arm_instance_drag(
         collapse_to,
         group_start: group_start.clone(),
     });
-    ui_state.assembly_drag.begin(ui_state.snapshot.active_tab_id, group_start);
+    ui_state.assembly_drag.begin(ui_state.snapshot.active_tab_id, &group_start, &ui_state.snapshot.assembly_instances);
 }
 
 /// Assembly press under the cursor: `(face hit (instance, face, WORLD point), instance hit)`.
@@ -2446,44 +2435,34 @@ pub fn apply_mate_pick(ui_state: &mut ClientUiState, (inst_id, frame): (u64, inv
     ui_state.overlay_dirty = true;
 }
 
-/// Applies the dragged group's target poses locally right away (cheap) and queues them for
-/// the per-frame solve + `DragAssemblyInstances` send ([`crate::assembly_drag::flush_drag_frame`]).
-fn queue_group_targets(ui_state: &mut ClientUiState, targets: Vec<crate::assembly_drag::InstancePose>) {
-    for t in &targets {
-        if let Some(inst) = ui_state.snapshot.assembly_instances.iter_mut().find(|i| i.instance_id == t.id) {
-            inst.translation_mm = t.translation_mm;
-            inst.rotation_deg = t.rotation_deg;
-        }
-    }
-    ui_state.assembly_drag.queue(targets);
-    ui_state.geometry_dirty = true;
+/// Pulls the dragged group by `delta` (from where it stood at the start), for the per-frame solve
+/// ([`crate::assembly_drag::flush_drag_frame`]). The first one is held at `grab` (world, at the
+/// start), the others in their middle. `away`: direction of view, when the cursor does not say
+/// how far away (zero otherwise).
+fn queue_group_pull(ui_state: &mut ClientUiState, group_start: &[crate::assembly_drag::InstancePose], delta: &DMat4, grab: DVec3, turning: bool, away: DVec3) {
+    let moved = crate::assembly_drag::apply_rigid_delta(group_start, delta);
+    let pulls = group_start
+        .iter()
+        .zip(&moved)
+        .enumerate()
+        .map(|(k, (start, to))| {
+            let middle = || {
+                let inst = ui_state.snapshot.assembly_instances.iter().find(|i| i.instance_id == start.id)?;
+                Some(crate::measure::instance_part(ui_state, inst)?.mesh.bounds?.center().as_dvec3())
+            };
+            let local = if k == 0 { start.matrix().inverse().transform_point3(grab) } else { middle().unwrap_or(DVec3::ZERO) };
+            inventia_math::assembly_solver::DragPull {
+                id: start.id,
+                grab_local_mm: local.to_array(),
+                to_mm: to.matrix().transform_point3(local).to_array(),
+                rotation_deg: to.rotation_deg,
+                turning,
+                along: away.to_array(),
+            }
+        })
+        .collect();
+    ui_state.assembly_drag.queue(pulls);
     ui_state.overlay_dirty = true;
-}
-
-/// `(pivot, axis)` in world space when a single dragged instance is attached by a revolute /
-/// cylindrical mate to an instance outside the dragged group.
-fn revolute_drag_axis(ui_state: &ClientUiState, drag: &DirectInstanceDragState) -> Option<(DVec3, DVec3)> {
-    if drag.group_start.len() != 1 {
-        return None;
-    }
-    let id = drag.instance_id;
-    ui_state.snapshot.assembly_mates.iter().find_map(|mate| {
-        if !matches!(mate.kind, inventia_math::AssemblyMateKind::Revolute | inventia_math::AssemblyMateKind::Cylindrical) {
-            return None;
-        }
-        let (other, conn) = if mate.instance_a == id {
-            (mate.instance_b, &mate.connector_b)
-        } else if mate.instance_b == id {
-            (mate.instance_a, &mate.connector_a)
-        } else {
-            return None;
-        };
-        let parent = ui_state.snapshot.assembly_instances.iter().find(|i| i.instance_id == other)?;
-        let m = crate::assembly_drag::pose_matrix(parent.translation_mm, parent.rotation_deg);
-        let axis = m.transform_vector3(DVec3::from_array(conn.z_axis_local)).normalize_or_zero();
-        let axis = if axis.length_squared() < 0.5 { DVec3::Z } else { axis };
-        Some((m.transform_point3(DVec3::from_array(conn.origin_local_mm)), axis))
-    })
 }
 
 /// Triad pivot in instance-local coordinates (user override, else part bounds center).
@@ -3670,6 +3649,36 @@ mod tests {
         ui.reapply_local_view();
         assert_eq!(pose(&ui, 5), [0.0; 3]);
         assert_eq!(pose(&ui, 6), [30.0, 0.0, 0.0]);
+    }
+
+    /// The skin of a flap is fastened to its hinged frame. Dragged by the skin the flap turns, with
+    /// the mates holding in every frame, however the cursor moves; what was shown is what is sent.
+    #[test]
+    fn dragging_a_part_fastened_to_a_hinged_one_turns_both() {
+        use inventia_math::assembly_solver::{AssemblySolveInstance, unsatisfied_mates};
+        use inventia_math::{AssemblyMateKind, AssemblyMateSpec, MateFrame};
+        let (mut ui, mut cam) = plate_assembly(&[(5, [0.0; 3]), (6, [0.0; 3])], Vec3::new(5.0, 5.0, 0.0));
+        let mate = |id, kind, a, b| AssemblyMateSpec { id, name: format!("M{id}"), kind, instance_a: a, connector_a: MateFrame::default(), instance_b: b, ..Default::default() };
+        ui.snapshot.assembly_mates = vec![mate(1, AssemblyMateKind::Revolute, 0, 5), mate(2, AssemblyMateKind::Fastened, 5, 6)];
+        let rpc = RpcClientHandle::detached_for_test();
+        let on_plate = screen_of(&cam, [8.0, 8.0, 0.0]);
+        update_hover_and_sketch_cursor(&mut ui, &cam, on_plate, VP);
+        handle_viewport_left_down(&mut ui, &rpc, &mut cam, on_plate, VP, 1.0);
+        ui.active_direct_instance_drag.as_mut().expect("armed").group_start[0].id = 6;
+        for step in [Vec2::new(-30.0, 10.0), Vec2::new(-70.0, 40.0), Vec2::new(-900.0, -300.0), Vec2::new(-60.0, 60.0)] {
+            handle_viewport_left_drag(&mut ui, &rpc, &cam, on_plate + step, VP, 1.0);
+            for _ in 0..12 {
+                crate::assembly_drag::flush_drag_frame(&mut ui, &rpc);
+                let at: Vec<_> = ui.snapshot.assembly_instances.iter().map(|i| AssemblySolveInstance::new(i.instance_id, i.translation_mm, i.rotation_deg)).collect();
+                assert!(unsatisfied_mates(&at, &ui.snapshot.assembly_mates).is_empty(), "{at:?}");
+            }
+        }
+        handle_viewport_left_up(&mut ui, &rpc, 1.0);
+        let shown = ui.snapshot.assembly_instances.clone();
+        assert!(shown.iter().all(|i| i.rotation_deg[2].abs() > 5.0 && i.translation_mm.iter().all(|t| t.abs() < 1e-3)), "both turned: {shown:?}");
+        let (sent, _) = rpc.take_queued();
+        let Some(ClientRequest::DragAssemblyInstances { instances, commit: true, .. }) = sent.last() else { panic!("{sent:?}") };
+        assert_eq!(*instances, shown);
     }
 
     /// A scripted read-only session (hide, show, transparency, measure, context

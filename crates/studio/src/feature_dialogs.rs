@@ -1633,7 +1633,7 @@ fn sync_mate_preview(ui_state: &mut ClientUiState, dlg: &crate::ui_state::Assemb
     let mut mates: Vec<AssemblyMateSpec> =
         ui_state.snapshot.assembly_mates.iter().filter(|m| Some(m.id) != dlg.editing_mate_id).cloned().collect();
     mates.push(mate);
-    let applied = crate::assembly_drag::solve_preview(&mut ui_state.snapshot.assembly_instances, &mates, &[]);
+    let applied = crate::assembly_drag::solve_preview(&mut ui_state.snapshot.assembly_instances, &mates);
     ui_state.mate_preview = Some(crate::ui_state::MatePreview { base, applied, key });
 }
 

@@ -4,6 +4,7 @@ pub mod assembly_solver;
 pub mod exact_wire;
 pub mod expr_eval;
 pub mod gpu_types;
+pub mod mate_frame;
 pub mod polygon2d;
 pub mod polygon_tri;
 pub mod profiler;

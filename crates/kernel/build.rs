@@ -84,6 +84,10 @@ fn engine_hash() -> String {
     while let Some(d) = dirs.pop() {
         for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
             let p = e.path();
+            // How parts stand in an assembly changes no part: what was computed stays valid.
+            if p.file_stem().is_some_and(|n| n == "assembly_solver") {
+                continue;
+            }
             if p.is_dir() { dirs.push(p) } else { files.push(p) }
         }
     }

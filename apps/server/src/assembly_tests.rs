@@ -163,6 +163,31 @@ fn anchored_mate_follows_dimension_change_and_dangles_when_hole_is_deleted() {
     assert!(!mate.is_dangling(), "{:?}", mate.status);
 }
 
+/// A client that moves the parts itself sends where all of them stand. When the mates hold there,
+/// that is taken digit for digit, or its parts would jump back to what the server makes of it.
+#[test]
+fn poses_that_fit_are_taken_as_they_are() {
+    let mut engine = ServerEngine::default();
+    let (_ids, ai) = setup(&mut engine, false);
+    let mut both = engine.tabs[ai].assembly_instances.clone();
+    let turn = 17.3_f64;
+    let (s, c) = turn.to_radians().sin_cos();
+    for i in &mut both {
+        let [x, y, z] = i.translation_mm;
+        i.translation_mm = [c * x - s * y + 41.7, s * x + c * y - 3.1, z + 0.123_456_789];
+        i.rotation_deg[2] += turn;
+    }
+    req(&mut engine, ASSY_TAB, ClientRequest::DragAssemblyInstances { instances: both.clone(), dragged_ids: vec![102], commit: false });
+    assert_eq!(engine.tabs[ai].assembly_instances, both);
+    req(&mut engine, ASSY_TAB, ClientRequest::DragAssemblyInstances { instances: both.clone(), dragged_ids: vec![102], commit: true });
+    assert_eq!(engine.tabs[ai].assembly_instances, both);
+    // One part alone, torn off its hinge: the mates decide.
+    let mut torn = both[1].clone();
+    torn.translation_mm[2] += 60.0;
+    req(&mut engine, ASSY_TAB, ClientRequest::DragAssemblyInstances { instances: vec![torn], dragged_ids: vec![102], commit: true });
+    assert!(engine.tabs[ai].assembly_mates.iter().all(|m| m.status.is_none()), "{:?}", engine.tabs[ai].assembly_mates);
+}
+
 #[test]
 fn drag_assembly_instances_commit_semantics() {
     let mut engine = ServerEngine::default();

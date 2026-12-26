@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use inventia_math::assembly_solver::{
-    AssemblySolveInstance, AssemblySolveReport, MATE_ACCEPT_MM, MATE_STATUS_DANGLING_PREFIX, solve_assembly,
+    AssemblySolveInstance, AssemblySolveReport, MATE_ACCEPT_MM, MATE_STATUS_DANGLING_PREFIX, solve_assembly, unsatisfied_mates,
     validate_assembly_mates,
 };
 use inventia_math::assembly_solver::{MateAnchor, MateAnchorKind};
@@ -151,6 +151,14 @@ pub(crate) fn solve_tab_mates_dragged(tab: &mut StudioTab, dragged: &[u64]) -> A
         };
     }
     report
+}
+
+/// Every mate that held before (by its status) holds where the instances stand now.
+fn mates_still_hold(tab: &StudioTab) -> bool {
+    let one = |i: &AssemblyInstance| AssemblySolveInstance::new(i.instance_id, i.translation_mm, i.rotation_deg);
+    let at: Vec<AssemblySolveInstance> = tab.assembly_instances.iter().map(one).collect();
+    let held = |id: u64| tab.assembly_mates.iter().any(|m| m.id == id && !m.status.as_deref().is_some_and(|s| s.starts_with("Unsatisfied")));
+    !unsatisfied_mates(&at, &tab.assembly_mates).into_iter().any(held)
 }
 
 /// Persistent ids decide. Face / edge ids survive geometry edits, so when the
@@ -594,8 +602,10 @@ impl ServerEngine {
                 pinned.push(*id);
             }
         }
-        let report = solve_tab_mates_dragged(tab, &pinned);
-        if !report.accepted {
+        // A client that solved the drag itself sent poses that fit: they are taken as they are.
+        // Anything else is solved around the dragged instances.
+        subassembly::hold_together(&mut tab.assembly_instances, &pinned);
+        if !mates_still_hold(tab) && !solve_tab_mates_dragged(tab, &pinned).accepted {
             // Keep the last accepted poses (the dragged ones included): no jumps into invalid
             // configurations while dragging.
             for inst in &mut tab.assembly_instances {

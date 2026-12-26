@@ -1,32 +1,33 @@
 #![forbid(unsafe_code)]
 //! Interactive assembly instance dragging (direct drag and triad gizmo), single or multi.
 //!
-//! * Every drag frame is computed as an ABSOLUTE target from the drag-start poses plus the
-//!   cursor motion (never accumulated from server echoes), and the whole dragged group moves
-//!   rigidly: `pose_i = D * start_i` with one world-space delta transform `D`.
-//! * Frames are coalesced: cursor moves only queue the latest targets; [`flush_drag_frame`]
-//!   runs once per rendered frame, solves the mates locally (same solver as the server, for
-//!   an immediate optimistic preview) and sends `DragAssemblyInstances { commit: false }`.
-//!   Release sends one `commit: true` request (one undo step on the server).
+//! * The cursor says where the grabbed point should go, from the drag-start poses (absolute,
+//!   never accumulated). The parts are pulled there with their mates holding
+//!   (`inventia_math::assembly_solver::drag_assembly`), from where they stand now: what cannot
+//!   get there stops as near as it can. What is shown always holds together.
+//! * Frames are coalesced: cursor moves only queue the latest pull; [`flush_drag_frame`] runs
+//!   once per rendered frame and sends the poses of everything that moved as
+//!   `DragAssemblyInstances { commit: false }`. The server takes poses in which the mates hold
+//!   as they are. Release sends one `commit: true` request (one undo step on the server).
 //! * Server frames (full snapshots or pose deltas) that arrive while dragging are stale by
 //!   design (they answer an older frame), so [`reconcile_after_server_update`] re-applies the
 //!   local optimistic poses on top of them; after release the local poses are kept until the
 //!   server echoes poses that match the committed ones (or a short settle timeout), so a late
 //!   frame can never snap a part backwards.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use web_time::{Duration, Instant};
 
 use glam::{DMat4, DQuat, EulerRot};
 use inventia_math::{DVec3, Vec2};
-use inventia_math::assembly_solver::{AssemblySolveInstance, solve_assembly};
+use inventia_math::assembly_solver::{AssemblySolveInstance, DragPull, drag_assembly, solve_assembly};
 use inventia_protocol::{AssemblyInstance, ClientRequest, StudioTabId};
 use inventia_render::OrbitCamera;
 
 use crate::rpc_client::RpcClientHandle;
 use crate::ui_state::ClientUiState;
 
-/// Local solver iterations per preview frame (the server re-solves authoritatively).
+/// Local solver iterations of the mate dialog's preview (the server solves authoritatively).
 const PREVIEW_SOLVE_ITERS: usize = 30;
 /// How long local poses win over server echoes after release.
 const SETTLE_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -99,26 +100,6 @@ pub fn drag_translation_delta(camera: &OrbitCamera, vp: Vec2, start_cursor: Vec2
     }
 }
 
-/// Rotation about `axis` through `pivot` that carries `from` to `to` (both projected onto
-/// the plane normal to the axis). `None` if either point lies on the axis.
-pub fn rotation_about_axis(pivot: DVec3, axis: DVec3, from: DVec3, to: DVec3) -> Option<DMat4> {
-    let axis = axis.normalize_or_zero();
-    if axis.length_squared() < 0.5 {
-        return None;
-    }
-    let flat = |p: DVec3| {
-        let d = p - pivot;
-        d - axis * d.dot(axis)
-    };
-    let (v0, v1) = (flat(from), flat(to));
-    if v0.length() < 1e-6 || v1.length() < 1e-6 {
-        return None;
-    }
-    let (v0, v1) = (v0.normalize(), v1.normalize());
-    let angle = axis.dot(v0.cross(v1)).atan2(v0.dot(v1).clamp(-1.0, 1.0));
-    Some(rotation_about_point(pivot, DQuat::from_axis_angle(axis, angle)))
-}
-
 /// `T(pivot) * R * T(-pivot)`.
 pub fn rotation_about_point(pivot: DVec3, q: DQuat) -> DMat4 {
     DMat4::from_translation(pivot) * DMat4::from_quat(q) * DMat4::from_translation(-pivot)
@@ -138,14 +119,15 @@ pub struct AssemblyDragSync {
     phase: Phase,
     tab_id: StudioTabId,
     dragged_ids: Vec<u64>,
-    /// Latest requested target poses not yet solved / sent (latest wins).
-    pending: Option<Vec<InstancePose>>,
-    /// Last requested target poses (re-sent with `commit = true` on release).
-    last_targets: Vec<InstancePose>,
+    /// Where the cursor pulls (latest wins), until the parts are there. `true`: not looked at yet.
+    pending: Option<(Vec<DragPull>, bool)>,
     /// Optimistic (locally solved) poses that override stale server frames.
     local_poses: HashMap<u64, InstancePose>,
-    /// Drag-start poses: restored on cancel, and when the commit is never confirmed.
+    /// Drag-start poses of all instances: restored on cancel, and when the commit is never
+    /// confirmed.
     start_poses: Vec<InstancePose>,
+    /// Instances whose poses were sent in this drag.
+    told: HashSet<u64>,
     pub frames_sent: u64,
 }
 
@@ -162,9 +144,10 @@ impl AssemblyDragSync {
         &self.dragged_ids
     }
 
-    /// Starts a drag session for the group whose drag-start poses are `start_poses`.
-    pub fn begin(&mut self, tab_id: StudioTabId, start_poses: Vec<InstancePose>) {
-        let dragged_ids = start_poses.iter().map(|p| p.id).collect();
+    /// Starts a drag of `group`, with all `instances` where they stand.
+    pub fn begin(&mut self, tab_id: StudioTabId, group: &[InstancePose], instances: &[AssemblyInstance]) {
+        let dragged_ids = group.iter().map(|p| p.id).collect();
+        let start_poses = instances.iter().map(InstancePose::of).collect();
         *self = Self { phase: Phase::Dragging, tab_id, dragged_ids, start_poses, frames_sent: self.frames_sent, ..Default::default() };
     }
 
@@ -172,60 +155,67 @@ impl AssemblyDragSync {
         *self = Self { frames_sent: self.frames_sent, ..Default::default() };
     }
 
-    /// Queues absolute target poses for the dragged group (cheap; solved in the flush).
-    pub fn queue(&mut self, targets: Vec<InstancePose>) {
+    /// Queues where the dragged group is pulled (cheap; solved in the flush).
+    pub fn queue(&mut self, pulls: Vec<DragPull>) {
         if self.is_dragging() {
-            self.pending = Some(targets);
+            self.pending = Some((pulls, true));
         }
     }
 }
 
-/// Solves the mates around `targets` (dragged instances pinned) and writes every resulting
-/// pose into `instances`. Returns the solved poses.
-pub fn solve_preview(
-    instances: &mut [AssemblyInstance],
-    mates: &[inventia_math::AssemblyMateSpec],
-    targets: &[InstancePose],
-) -> Vec<InstancePose> {
-    let target_of: HashMap<u64, &InstancePose> = targets.iter().map(|t| (t.id, t)).collect();
-    let mut work: Vec<AssemblySolveInstance> = instances
-        .iter()
-        .map(|inst| {
-            let (t, r) = match target_of.get(&inst.instance_id) {
-                Some(p) => (p.translation_mm, p.rotation_deg),
-                None => (inst.translation_mm, inst.rotation_deg),
-            };
-            AssemblySolveInstance {
-                id: inst.instance_id,
-                translation_mm: t,
-                rotation_deg: r,
-                grounded: inst.grounded,
-                dragged: target_of.contains_key(&inst.instance_id),
-            }
-        })
-        .collect();
+fn solve_input(instances: &[AssemblyInstance]) -> Vec<AssemblySolveInstance> {
+    let one = |i: &AssemblyInstance| AssemblySolveInstance { grounded: i.grounded, ..AssemblySolveInstance::new(i.instance_id, i.translation_mm, i.rotation_deg) };
+    instances.iter().map(one).collect()
+}
+
+fn write_back(instances: &mut [AssemblyInstance], work: &[AssemblySolveInstance]) -> Vec<InstancePose> {
+    for (inst, w) in instances.iter_mut().zip(work) {
+        inst.translation_mm = w.translation_mm;
+        inst.rotation_deg = w.rotation_deg;
+    }
+    instances.iter().map(InstancePose::of).collect()
+}
+
+/// Solves the mates and writes every resulting pose into `instances`. Returns the solved poses.
+pub fn solve_preview(instances: &mut [AssemblyInstance], mates: &[inventia_math::AssemblyMateSpec]) -> Vec<InstancePose> {
+    let mut work = solve_input(instances);
     if !mates.is_empty() {
         let _ = solve_assembly(&mut work, mates, PREVIEW_SOLVE_ITERS);
     }
-    let mut out = Vec::with_capacity(work.len());
-    for (inst, w) in instances.iter_mut().zip(&work) {
-        inst.translation_mm = w.translation_mm;
-        inst.rotation_deg = w.rotation_deg;
-        out.push(InstancePose { id: w.id, translation_mm: w.translation_mm, rotation_deg: w.rotation_deg });
-    }
-    out
+    write_back(instances, &work)
 }
 
-fn dragged_instances(ui_state: &ClientUiState, targets: &[InstancePose]) -> Vec<AssemblyInstance> {
-    targets
-        .iter()
-        .filter_map(|t| {
-            let mut inst = ui_state.snapshot.assembly_instances.iter().find(|i| i.instance_id == t.id)?.clone();
-            inst.translation_mm = t.translation_mm;
-            inst.rotation_deg = t.rotation_deg;
-            Some(inst)
-        })
-        .collect()
+/// Pulls the parts one frame further. Keeps the pull for the next frame while they are not there.
+fn pull_once(ui_state: &mut ClientUiState) {
+    let Some((pulls, _)) = ui_state.assembly_drag.pending.take() else { return };
+    let snapshot = &mut ui_state.snapshot;
+    let mut rigid: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+    for (k, i) in snapshot.assembly_instances.iter().enumerate() {
+        if let Some(m) = &i.sub {
+            rigid.entry(m.group).or_default().push(k);
+        }
+    }
+    let rigid: Vec<Vec<usize>> = rigid.into_values().collect();
+    let mut work = solve_input(&snapshot.assembly_instances);
+    let more = drag_assembly(&mut work, &rigid, &snapshot.assembly_mates, &pulls);
+    let poses = write_back(&mut snapshot.assembly_instances, &work);
+    let sync = &mut ui_state.assembly_drag;
+    sync.local_poses = poses.into_iter().map(|p| (p.id, p)).collect();
+    if more {
+        sync.pending = Some((pulls, false));
+    }
+    ui_state.geometry_dirty = true;
+    ui_state.overlay_dirty = true;
+}
+
+/// The instances that do not stand where they stood when the drag began, or that the server was
+/// told about since.
+fn moved_instances(ui_state: &mut ClientUiState) -> Vec<AssemblyInstance> {
+    let sync = &mut ui_state.assembly_drag;
+    let start: HashMap<u64, &InstancePose> = sync.start_poses.iter().map(|p| (p.id, p)).collect();
+    let now = &ui_state.snapshot.assembly_instances;
+    sync.told.extend(now.iter().filter(|i| start.get(&i.instance_id).is_some_and(|s| **s != InstancePose::of(i))).map(|i| i.instance_id));
+    now.iter().filter(|i| sync.told.contains(&i.instance_id)).cloned().collect()
 }
 
 /// Per-frame: solves + sends the latest queued drag frame (at most once per frame), and
@@ -245,29 +235,21 @@ pub fn flush_drag_frame(ui_state: &mut ClientUiState, rpc: &RpcClientHandle) {
         ui_state.assembly_drag.reset();
         return;
     }
-    let Some(targets) = ui_state.assembly_drag.pending.take() else { return };
-    if !ui_state.assembly_drag.is_dragging() {
+    if ui_state.assembly_drag.pending.is_none() || !ui_state.assembly_drag.is_dragging() {
         return;
     }
-    let mates = std::mem::take(&mut ui_state.snapshot.assembly_mates);
-    let solved = solve_preview(&mut ui_state.snapshot.assembly_instances, &mates, &targets);
-    ui_state.snapshot.assembly_mates = mates;
-    let sync = &mut ui_state.assembly_drag;
-    sync.local_poses = solved.into_iter().map(|p| (p.id, p)).collect();
-    sync.last_targets = targets.clone();
-    // View only: the local mate solve moves the parts on this machine; nothing is sent.
-    if ui_state.is_read_only() {
-        ui_state.geometry_dirty = true;
-        ui_state.overlay_dirty = true;
+    let before = std::mem::take(&mut ui_state.assembly_drag.local_poses);
+    pull_once(ui_state);
+    // View only: the parts move on this machine; nothing is sent. Nor when nothing moved.
+    if ui_state.is_read_only() || before == ui_state.assembly_drag.local_poses {
         return;
     }
-    let sync = &mut ui_state.assembly_drag;
-    sync.frames_sent += 1;
-    let dragged_ids = sync.dragged_ids.clone();
-    let instances = dragged_instances(ui_state, &targets);
-    rpc.send(ClientRequest::DragAssemblyInstances { instances, dragged_ids, commit: false });
-    ui_state.geometry_dirty = true;
-    ui_state.overlay_dirty = true;
+    let instances = moved_instances(ui_state);
+    if !instances.is_empty() {
+        let sync = &mut ui_state.assembly_drag;
+        sync.frames_sent += 1;
+        rpc.send(ClientRequest::DragAssemblyInstances { instances, dragged_ids: sync.dragged_ids.clone(), commit: false });
+    }
 }
 
 /// Mouse release: sends the final frame with `commit = true` (one undo step) if the group
@@ -292,15 +274,15 @@ pub fn finish_drag(ui_state: &mut ClientUiState, rpc: &RpcClientHandle, moved: b
         ui_state.overlay_dirty = true;
         return;
     }
-    // Apply the very last queued frame locally so the committed pose is what the user saw.
     flush_local_only(ui_state);
+    let instances = moved_instances(ui_state);
     let sync = &mut ui_state.assembly_drag;
-    let targets = sync.last_targets.clone();
-    let dragged_ids = sync.dragged_ids.clone();
-    sync.phase = Phase::Settling { deadline: Instant::now() + SETTLE_TIMEOUT, last_server: None };
-    sync.frames_sent += 1;
-    let instances = dragged_instances(ui_state, &targets);
-    if !instances.is_empty() {
+    if instances.is_empty() {
+        sync.reset();
+    } else {
+        let dragged_ids = sync.dragged_ids.clone();
+        sync.phase = Phase::Settling { deadline: Instant::now() + SETTLE_TIMEOUT, last_server: None };
+        sync.frames_sent += 1;
         rpc.send(ClientRequest::DragAssemblyInstances { instances, dragged_ids, commit: true });
     }
 }
@@ -322,16 +304,15 @@ fn restore_start_poses(ui_state: &mut ClientUiState) {
 /// (the server's poses stay authoritative).
 pub fn cancel_drag(ui_state: &mut ClientUiState, rpc: &RpcClientHandle) {
     let was_dragging = ui_state.assembly_drag.is_dragging();
-    let sent_frames = ui_state.assembly_drag.frames_sent > 0 && !ui_state.assembly_drag.last_targets.is_empty();
     ui_state.active_direct_instance_drag = None;
     ui_state.gizmo_drag = None;
     if was_dragging {
-        let starts = ui_state.assembly_drag.start_poses.clone();
         let dragged_ids = ui_state.assembly_drag.dragged_ids.clone();
         restore_start_poses(ui_state);
         // Live (non-commit) frames already reached the server / peers: move them back.
-        if sent_frames && !ui_state.is_read_only() && ui_state.snapshot.active_tab_id == ui_state.assembly_drag.tab_id {
-            let instances = dragged_instances(ui_state, &starts);
+        if !ui_state.is_read_only() && ui_state.snapshot.active_tab_id == ui_state.assembly_drag.tab_id {
+            // (All of them stand at their start again; `told` knows which ones the server saw move.)
+            let instances = moved_instances(ui_state);
             if !instances.is_empty() {
                 rpc.send(ClientRequest::DragAssemblyInstances { instances, dragged_ids, commit: false });
             }
@@ -359,14 +340,13 @@ pub fn abandon_settle(ui_state: &mut ClientUiState) {
     }
 }
 
+/// The last cursor move before the release still counts; parts that were on their way stay where
+/// they were seen last.
 fn flush_local_only(ui_state: &mut ClientUiState) {
-    let Some(targets) = ui_state.assembly_drag.pending.take() else { return };
-    let mates = std::mem::take(&mut ui_state.snapshot.assembly_mates);
-    let solved = solve_preview(&mut ui_state.snapshot.assembly_instances, &mates, &targets);
-    ui_state.snapshot.assembly_mates = mates;
-    ui_state.assembly_drag.local_poses = solved.into_iter().map(|p| (p.id, p)).collect();
-    ui_state.assembly_drag.last_targets = targets;
-    ui_state.geometry_dirty = true;
+    if ui_state.assembly_drag.pending.as_ref().is_some_and(|p| p.1) {
+        pull_once(ui_state);
+    }
+    ui_state.assembly_drag.pending = None;
 }
 
 fn poses_close(a: &AssemblyInstance, b: &InstancePose) -> bool {
@@ -491,24 +471,5 @@ pub(crate) mod tests {
             let again = drag_translation_delta(&cam, vp, s0, s1, grab);
             assert!((again - delta).length() < 1e-12);
         }
-    }
-
-    #[test]
-    fn axis_rotation_carries_start_to_cursor_direction() {
-        let pivot = DVec3::new(10.0, 0.0, 0.0);
-        let m = rotation_about_axis(pivot, DVec3::Z, DVec3::new(20.0, 0.0, 3.0), DVec3::new(10.0, 25.0, -1.0)).expect("rotation");
-        let p = m.transform_point3(DVec3::new(20.0, 0.0, 0.0));
-        assert!((p - DVec3::new(10.0, 10.0, 0.0)).length() < 1e-9, "{p:?}");
-        assert!(rotation_about_axis(pivot, DVec3::Z, pivot, DVec3::X).is_none());
-    }
-
-    #[test]
-    fn preview_solve_moves_targets_and_keeps_free_instances() {
-        let mut instances = vec![inst(1, [0.0; 3], [0.0; 3]), inst(2, [5.0, 0.0, 0.0], [0.0; 3])];
-        let targets = [InstancePose { id: 1, translation_mm: [3.0, 4.0, 0.0], rotation_deg: [0.0; 3] }];
-        let solved = solve_preview(&mut instances, &[], &targets);
-        assert!(close(instances[0].translation_mm, [3.0, 4.0, 0.0], 1e-12));
-        assert!(close(instances[1].translation_mm, [5.0, 0.0, 0.0], 1e-12));
-        assert_eq!(solved.len(), 2);
     }
 }

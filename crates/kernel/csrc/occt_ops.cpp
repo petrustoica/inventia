@@ -52,6 +52,7 @@
 #include <sstream>
 #include <algorithm>
 #include <cmath>
+#include <future>
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
@@ -111,11 +112,9 @@ TopoDS_Shape run_boolean(const TopoDS_Shape& base, const Tools& tools, int op, d
 }
 
 /// Whether the result can be right, judged by volumes: a boolean that went wrong usually loses
-/// or keeps a whole body without reporting anything. `got` = the volume of `result`.
-bool volume_fits(const OcctShapeHandle* base, const Tools& tools, int op, const TopoDS_Shape& result, double& got) {
-    got = -1.0;
-    if (!has_solid(base->shape)) return true;
-    for (const auto* t : tools) if (!has_solid(t->shape)) return true;
+/// or keeps a whole body without reporting anything. `got` = the volume of the result, measured
+/// when all operands are solids.
+bool volume_fits(const OcctShapeHandle* base, const Tools& tools, int op, double got) {
     const double own = solid_volume(base);
     double all = 0.0, most = own;
     for (const auto* t : tools) {
@@ -123,7 +122,6 @@ bool volume_fits(const OcctShapeHandle* base, const Tools& tools, int op, const 
         all += v;
         most = std::max(most, v);
     }
-    got = solid_volume(result);
     const double slack = 1e-3 * own + 1e-6;
     if (op == OP_FUSE) return got >= most * (1.0 - 1e-3) && got <= (own + all) * 1.001 + 1e-6;
     if (op == OP_COMMON) return got <= own + slack && got <= all * 1.001 + 1e-6;
@@ -177,9 +175,10 @@ OcctShapeHandle* checked_boolean(const OcctShapeHandle* base, const Tools& tools
         if (!valid) h->known->valid = 0;
         return h;
     };
-    // Flaws a part already has (imported ones often do) come back in every result.
-    bool sound = is_valid(base);
-    for (const auto* t : tools) sound = sound && is_valid(t);
+    // Flaws a part already has (imported ones often do) come back in every result. Looked at only
+    // when a result has one: it takes as long as the check of the result.
+    const auto sound = [&] { return is_valid(base) && std::all_of(tools.begin(), tools.end(), [](const auto* t) { return is_valid(t); }); };
+    const bool solids = has_solid(base->shape) && std::all_of(tools.begin(), tools.end(), [](const auto* t) { return has_solid(t->shape); });
     TopoDS_Shape usable;
     NameMap usable_names;
     double usable_volume = -1.0;
@@ -188,14 +187,22 @@ OcctShapeHandle* checked_boolean(const OcctShapeHandle* base, const Tools& tools
         NameMap names = before;
         TopoDS_Shape r;
         double got = -1.0;
+        bool valid = false;
         try {
             r = run_boolean(base->shape, tools, op, fuzzy, &names);
-            if (r.IsNull() || !volume_fits(base, tools, op, r, got)) continue;
+            if (r.IsNull()) continue;
+            // Both take long on a large part and only read it.
+            std::future<double> measured;
+            if (solids) measured = std::async(std::launch::async, [&r] { return solid_volume(r); });
+            valid = BRepCheck_Analyzer(r, true, true).IsValid();
+            if (solids) {
+                got = measured.get();
+                if (!volume_fits(base, tools, op, got)) continue;
+            }
         } catch (const Standard_Failure&) {
             continue;
         }
-        const bool valid = BRepCheck_Analyzer(r, true, true).IsValid();
-        if (valid || !sound) return finish(r, std::move(names), got, valid);
+        if (valid || !sound()) return finish(r, std::move(names), got, valid);
         if (usable.IsNull()) { usable = r; usable_names = std::move(names); usable_volume = got; }
     }
     if (tools.size() > 1 && op != OP_COMMON) {
