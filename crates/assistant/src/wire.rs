@@ -7,13 +7,13 @@
 //! History is only ever appended to, for the same reason and so that providers can cache it.
 
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use serde_json::{Map, Value, json};
 
 use crate::http::{self, HttpError};
-use crate::provider::{Connection, Kind, Model, explain};
+use crate::provider::{Connection, Kind, Model, Pace, explain};
 
 /// Answer length asked of Claude (streamed, so long answers do not time out).
 const MAX_OUTPUT: u64 = 64_000;
@@ -71,6 +71,49 @@ pub struct Ask<'a> {
     /// `tools::tool_definitions`, chosen for this chat.
     pub tools: &'a [Value],
     pub history: &'a [Item],
+    pub pace: Pace,
+}
+
+/// What arrives while the model answers.
+pub enum Piece<'a> {
+    /// Visible text.
+    Text(&'a str),
+    /// The model thinks; empty when the provider keeps the words to itself.
+    Thought(&'a str),
+    /// It writes a tool call.
+    Call,
+}
+
+/// When things happened in one request, for the log: tells a slow service from a long thought.
+struct Times {
+    start: Instant,
+    /// First sign of life, first thought, first text or call.
+    first: [Option<Duration>; 3],
+    /// Who computes it, where a service passes requests on (OpenRouter).
+    host: String,
+}
+
+impl Times {
+    fn mark(&mut self, i: usize) {
+        let t = self.start.elapsed();
+        self.first[i].get_or_insert(t);
+    }
+
+    /// No addresses, contents or messages of the provider: they do not belong in a log.
+    fn log(&self, a: &Ask, end: &str) {
+        let at = |i: usize| self.first[i].map_or("-".to_string(), |d| format!("{:.1} s", d.as_secs_f64()));
+        let host = if self.host.is_empty() { String::new() } else { format!(" at {}", self.host) };
+        log::info!(
+            "{} {}{host}, {}: connected {}, thinking {}, answering {}, {end} {:.1} s",
+            a.conn.kind.label(),
+            a.model.id,
+            a.pace.label().to_lowercase(),
+            at(0),
+            at(1),
+            at(2),
+            self.start.elapsed().as_secs_f64()
+        );
+    }
 }
 
 #[derive(Debug)]
@@ -90,8 +133,22 @@ fn failure(who: &str, e: HttpError) -> Failure {
     }
 }
 
-/// Sends the conversation and streams the answer; `on_text` gets the visible text as it comes.
-pub fn ask(a: &Ask, stop: &AtomicBool, on_text: &mut dyn FnMut(&str)) -> Result<Reply, Failure> {
+/// Sends the conversation and streams the answer; `on` gets its pieces as they come.
+pub fn ask(a: &Ask, stop: &AtomicBool, on: &mut dyn FnMut(Piece)) -> Result<Reply, Failure> {
+    let mut times = Times { start: Instant::now(), first: [None; 3], host: String::new() };
+    let result = exchange(a, stop, &mut times, on);
+    times.log(
+        a,
+        &match &result {
+            Ok(r) => format!("{} tokens sent, {} received, done", r.input_tokens, r.output_tokens),
+            Err(Failure::Stopped) => "stopped after".into(),
+            Err(_) => "failed after".into(),
+        },
+    );
+    result
+}
+
+fn exchange(a: &Ask, stop: &AtomicBool, times: &mut Times, on: &mut dyn FnMut(Piece)) -> Result<Reply, Failure> {
     let (path, body): (&str, Value) = match a.conn.kind {
         Kind::Claude => ("/messages", claude_body(a)),
         Kind::OpenAi => ("/responses", openai_body(a)),
@@ -110,6 +167,7 @@ pub fn ask(a: &Ask, stop: &AtomicBool, on_text: &mut dyn FnMut(&str)) -> Result<
     let mut result: Result<(), Failure> = Ok(());
     let mut finished = false;
     http::lines(a.conn.request(path, Some(body)), stop, silence, |line| {
+        times.mark(0);
         // Server-sent events, or one JSON object per line (Ollama).
         let data = match line.strip_prefix("data:") {
             Some(d) => d.trim(),
@@ -121,7 +179,18 @@ pub fn ask(a: &Ask, stop: &AtomicBool, on_text: &mut dyn FnMut(&str)) -> Result<
             return false;
         }
         let Ok(v) = serde_json::from_str::<Value>(data) else { return true };
-        match parser.event(&v, on_text) {
+        if let Some(h) = v["provider"].as_str().filter(|_| times.host.is_empty()) {
+            times.host = h.chars().take(40).collect();
+        }
+        let mut noted = |p: Piece| {
+            match p {
+                Piece::Thought(_) => times.mark(1),
+                Piece::Text("") => {}
+                _ => times.mark(2),
+            }
+            on(p);
+        };
+        match parser.event(&v, &mut noted) {
             Ok(done) => {
                 finished |= done;
                 !done
@@ -158,7 +227,7 @@ impl StreamError {
 
 trait Parser {
     /// One event; `true` = the answer is complete.
-    fn event(&mut self, v: &Value, on_text: &mut dyn FnMut(&str)) -> Result<bool, StreamError>;
+    fn event(&mut self, v: &Value, on: &mut dyn FnMut(Piece)) -> Result<bool, StreamError>;
     /// The stream may end here (formats without a closing event).
     fn complete(&self) -> bool {
         false
@@ -269,7 +338,10 @@ fn claude_body(a: &Ask) -> Value {
         "cache_control": { "type": "ephemeral" },
     });
     if a.model.adaptive_thinking {
-        body["thinking"] = json!({ "type": "adaptive" });
+        body["thinking"] = json!({ "type": "adaptive", "display": "summarized" });
+    }
+    if let Some(e) = a.model.effort(a.pace) {
+        body["output_config"] = json!({ "effort": e });
     }
     body
 }
@@ -286,7 +358,7 @@ struct ClaudeParser {
 }
 
 impl Parser for ClaudeParser {
-    fn event(&mut self, v: &Value, on_text: &mut dyn FnMut(&str)) -> Result<bool, StreamError> {
+    fn event(&mut self, v: &Value, on: &mut dyn FnMut(Piece)) -> Result<bool, StreamError> {
         let index = v["index"].as_u64().unwrap_or(0) as usize;
         match v["type"].as_str().unwrap_or_default() {
             "message_start" => {
@@ -296,8 +368,13 @@ impl Parser for ClaudeParser {
             "content_block_start" => {
                 self.blocks.push(v["content_block"].clone());
                 self.inputs.push(String::new());
+                match v["content_block"]["type"].as_str() {
+                    Some("thinking" | "redacted_thinking") => on(Piece::Thought("")),
+                    Some("tool_use") => on(Piece::Call),
+                    _ => {}
+                }
                 if self.blocks.len() > 1 && v["content_block"]["type"] == "text" {
-                    on_text("\n\n");
+                    on(Piece::Text("\n\n"));
                 }
             }
             "content_block_delta" => {
@@ -307,10 +384,13 @@ impl Parser for ClaudeParser {
                 match d["type"].as_str().unwrap_or_default() {
                     "text_delta" => {
                         append(&mut block["text"], text("text"));
-                        on_text(text("text"));
+                        on(Piece::Text(text("text")));
                     }
                     "input_json_delta" => input.push_str(text("partial_json")),
-                    "thinking_delta" => append(&mut block["thinking"], text("thinking")),
+                    "thinking_delta" => {
+                        append(&mut block["thinking"], text("thinking"));
+                        on(Piece::Thought(text("thinking")));
+                    }
                     "signature_delta" => append(&mut block["signature"], text("signature")),
                     _ => {}
                 }
@@ -378,7 +458,11 @@ fn openai_body(a: &Ask) -> Value {
     let tools: Vec<Value> =
         a.tools.iter().map(|t| json!({ "type": "function", "name": t["name"], "description": t["description"], "parameters": t["inputSchema"], "strict": false })).collect();
     // Nothing is kept at OpenAI (`store`), so its reasoning travels along, encrypted.
-    json!({ "model": a.model.id, "instructions": a.system, "input": input, "tools": tools, "stream": true, "store": false, "include": ["reasoning.encrypted_content"] })
+    let mut body = json!({ "model": a.model.id, "instructions": a.system, "input": input, "tools": tools, "stream": true, "store": false, "include": ["reasoning.encrypted_content"] });
+    if let Some(e) = a.model.effort(a.pace) {
+        body["reasoning"] = json!({ "effort": e });
+    }
+    body
 }
 
 #[derive(Default)]
@@ -391,13 +475,18 @@ struct OpenAiParser {
 }
 
 impl Parser for OpenAiParser {
-    fn event(&mut self, v: &Value, on_text: &mut dyn FnMut(&str)) -> Result<bool, StreamError> {
+    fn event(&mut self, v: &Value, on: &mut dyn FnMut(Piece)) -> Result<bool, StreamError> {
         let mut usage = |r: &Value| {
             self.input = r["usage"]["input_tokens"].as_u64().unwrap_or(0);
             self.output = r["usage"]["output_tokens"].as_u64().unwrap_or(0);
         };
         match v["type"].as_str().unwrap_or_default() {
-            "response.output_text.delta" => on_text(v["delta"].as_str().unwrap_or_default()),
+            "response.output_text.delta" => on(Piece::Text(v["delta"].as_str().unwrap_or_default())),
+            "response.output_item.added" => match v["item"]["type"].as_str() {
+                Some("reasoning") => on(Piece::Thought("")),
+                Some("function_call") => on(Piece::Call),
+                _ => {}
+            },
             "response.output_item.done" => self.items.push(v["item"].clone()),
             "response.completed" => {
                 usage(&v["response"]);
@@ -466,7 +555,20 @@ fn chat_body(a: &Ask) -> Value {
             }
         }
     }
-    json!({ "model": a.model.id, "messages": messages, "tools": function_tools(a), "stream": true, "stream_options": { "include_usage": true } })
+    let mut body = json!({ "model": a.model.id, "messages": messages, "tools": function_tools(a), "stream": true, "stream_options": { "include_usage": true } });
+    let effort = a.model.effort(a.pace);
+    if a.conn.kind == Kind::OpenRouter {
+        if let Some(e) = effort {
+            body["reasoning"] = json!({ "effort": e });
+        }
+        if a.pace == Pace::Fast {
+            // Many companies run the same model for OpenRouter, at very different speeds.
+            body["provider"] = json!({ "sort": "throughput" });
+        }
+    } else if let Some(e) = effort {
+        body["reasoning_effort"] = json!(e);
+    }
+    body
 }
 
 #[derive(Default)]
@@ -535,7 +637,7 @@ impl ChatParser {
 }
 
 impl Parser for ChatParser {
-    fn event(&mut self, v: &Value, on_text: &mut dyn FnMut(&str)) -> Result<bool, StreamError> {
+    fn event(&mut self, v: &Value, on: &mut dyn FnMut(Piece)) -> Result<bool, StreamError> {
         if !v["error"].is_null() {
             return Err(StreamError(v["error"].clone()));
         }
@@ -547,7 +649,18 @@ impl Parser for ChatParser {
         let d = &choice["delta"];
         if let Some(t) = d["content"].as_str() {
             self.text.push_str(t);
-            on_text(t);
+            on(Piece::Text(t));
+        }
+        // Several names for the same words; a service may send more than one of them.
+        let details = d["reasoning_details"].as_array();
+        let named = ["reasoning", "reasoning_content"].iter().find_map(|k| d[k].as_str().filter(|t| !t.is_empty()));
+        match (named, details) {
+            (Some(t), _) => on(Piece::Thought(t)),
+            (None, Some(l)) => l.iter().for_each(|p| on(Piece::Thought(p["text"].as_str().or(p["summary"].as_str()).unwrap_or_default()))),
+            _ => {}
+        }
+        if d["tool_calls"].as_array().is_some_and(|c| !c.is_empty()) {
+            on(Piece::Call);
         }
         for c in d["tool_calls"].as_array().into_iter().flatten() {
             self.call_delta(c);
@@ -618,7 +731,11 @@ fn ollama_body(a: &Ask) -> Value {
             }
         }
     }
-    json!({ "model": a.model.id, "messages": messages, "tools": function_tools(a), "stream": true, "options": { "num_ctx": memory(a) } })
+    let mut body = json!({ "model": a.model.id, "messages": messages, "tools": function_tools(a), "stream": true, "options": { "num_ctx": memory(a) } });
+    if let Some(e) = a.model.effort(a.pace) {
+        body["think"] = if e == "none" { json!(false) } else { json!(e) };
+    }
+    body
 }
 
 #[derive(Default)]
@@ -632,16 +749,19 @@ struct OllamaParser {
 }
 
 impl Parser for OllamaParser {
-    fn event(&mut self, v: &Value, on_text: &mut dyn FnMut(&str)) -> Result<bool, StreamError> {
+    fn event(&mut self, v: &Value, on: &mut dyn FnMut(Piece)) -> Result<bool, StreamError> {
         if !v["error"].is_null() {
             return Err(StreamError(if v["error"].is_object() { v["error"].clone() } else { json!({ "message": v["error"] }) }));
         }
         let m = &v["message"];
         if let Some(t) = m["content"].as_str().filter(|t| !t.is_empty()) {
             self.text.push_str(t);
-            on_text(t);
+            on(Piece::Text(t));
         }
-        self.thinking.push_str(m["thinking"].as_str().unwrap_or_default());
+        if let Some(t) = m["thinking"].as_str().filter(|t| !t.is_empty()) {
+            self.thinking.push_str(t);
+            on(Piece::Thought(t));
+        }
         self.calls.extend(m["tool_calls"].as_array().cloned().unwrap_or_default());
         if v["done"] == true {
             self.cut = v["done_reason"] == "length";

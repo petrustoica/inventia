@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 use inventia_protocol::cloud::OpenTarget;
 use serde_json::{Value, json};
 
-use crate::provider::{Connection, Model};
+use crate::provider::{Connection, Model, Pace};
 use crate::tools::{Tools, ToolsConfig, script_to_review, tool_definitions};
-use crate::wire::{Ask, Failure, Item, Outcome, Reply, Stop, ask};
+use crate::wire::{Ask, Failure, Item, Outcome, Piece, Reply, Stop, ask};
 
 /// Model answers per question before the chat asks whether to go on (each one costs).
 const MAX_ROUNDS: usize = 80;
@@ -52,6 +52,7 @@ pub struct Question {
     pub place: Place,
     /// What the model should know about the screen: the tab, what is selected.
     pub screen: String,
+    pub pace: Pace,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +65,12 @@ pub enum Decision {
 
 #[derive(Debug)]
 pub enum Event {
+    /// The model was asked: nothing has come back yet.
+    Asked,
+    /// It thinks: a piece of its thoughts, empty when the provider does not show them.
+    Thought(String),
+    /// It writes the next step, which can take a while for a long script.
+    Preparing,
     /// A piece of the visible answer.
     Text(String),
     /// A tool starts: what it does, in plain words.
@@ -86,7 +93,7 @@ pub enum Event {
 
 enum Command {
     Ask(Question),
-    GoOn,
+    GoOn(Pace),
     Decide(Decision),
 }
 
@@ -103,7 +110,7 @@ impl Chat {
         let (outbox, events) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let tools = Tools::new(ToolsConfig { node_addr: node_addr.to_string(), ..ToolsConfig::default() });
-        let worker = Worker { conn, model, tools, history: Vec::new(), run_all: false, used: (0, 0), inbox, outbox, stop: stop.clone(), place: None };
+        let worker = Worker { conn, model, tools, history: Vec::new(), run_all: false, used: (0, 0), pace: Pace::Normal, inbox, outbox, stop: stop.clone(), place: None };
         std::thread::Builder::new().name("ai-chat".into()).spawn(move || worker.run()).map_err(|e| e.to_string())?;
         Ok(Self { commands, events, stop })
     }
@@ -114,9 +121,9 @@ impl Chat {
     }
 
     /// Continue after [`Event::Failed`].
-    pub fn go_on(&self) {
+    pub fn go_on(&self, pace: Pace) {
         self.stop.store(false, Ordering::Relaxed);
-        let _ = self.commands.send(Command::GoOn);
+        let _ = self.commands.send(Command::GoOn(pace));
     }
 
     pub fn decide(&self, d: Decision) {
@@ -146,6 +153,7 @@ struct Worker {
     history: Vec<Item>,
     run_all: bool,
     used: (u64, u64),
+    pace: Pace,
     inbox: Receiver<Command>,
     outbox: Sender<Event>,
     stop: Arc<AtomicBool>,
@@ -166,8 +174,9 @@ impl Worker {
                 Command::Ask(q) => {
                     self.history.push(Item::User(format!("{}\n\n[On the screen: {}]", q.text, q.screen)));
                     self.place = Some(q.place);
+                    self.pace = q.pace;
                 }
-                Command::GoOn => {}
+                Command::GoOn(pace) => self.pace = pace,
                 Command::Decide(_) => continue,
             }
             let event = match self.answer() {
@@ -244,11 +253,24 @@ impl Worker {
     fn ask_model(&self, system: &str, tools: &[Value]) -> Result<Reply, End> {
         let mut pauses = PAUSES.iter();
         loop {
-            let mut wrote = false;
-            let request = Ask { conn: &self.conn, model: &self.model, system, tools, history: &self.history };
-            let failed = match ask(&request, &self.stop, &mut |t| {
-                wrote |= !t.is_empty();
-                self.tell(Event::Text(t.to_string()));
+            let (mut wrote, mut preparing) = (false, false);
+            self.tell(Event::Asked);
+            let request = Ask { conn: &self.conn, model: &self.model, system, tools, history: &self.history, pace: self.pace };
+            let failed = match ask(&request, &self.stop, &mut |p| match p {
+                Piece::Text("") => {}
+                Piece::Text(t) => {
+                    wrote = true;
+                    self.tell(Event::Text(t.to_string()));
+                }
+                Piece::Thought(t) => {
+                    preparing = false;
+                    self.tell(Event::Thought(t.to_string()));
+                }
+                Piece::Call if preparing => {}
+                Piece::Call => {
+                    preparing = true;
+                    self.tell(Event::Preparing);
+                }
             }) {
                 Ok(r) => return Ok(r),
                 Err(f) => f,

@@ -90,10 +90,17 @@ mod imp {
     }
 
     pub fn load_settings() -> Option<String> {
+        // Tests neither depend on this computer's settings nor change them.
+        if cfg!(test) {
+            return None;
+        }
         std::fs::read_to_string(crate::launcher::config_path()?).ok()
     }
 
     pub fn store_settings(json: &str) {
+        if cfg!(test) {
+            return;
+        }
         let Some(path) = crate::launcher::config_path() else { return };
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);

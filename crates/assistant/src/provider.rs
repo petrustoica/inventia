@@ -108,6 +108,41 @@ pub struct Model {
     /// Claude: thinks when asked with `thinking: adaptive`.
     #[serde(default)]
     pub adaptive_thinking: bool,
+    /// How hard it can be told to think, in the provider's words; empty = it cannot be told.
+    #[serde(default)]
+    pub efforts: Vec<String>,
+}
+
+/// How long the model may take. `Normal` leaves everything to the provider.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Pace {
+    Fast,
+    #[default]
+    Normal,
+    Thorough,
+}
+
+impl Pace {
+    pub fn label(self) -> &'static str {
+        match self {
+            Pace::Fast => "Fast",
+            Pace::Normal => "Normal",
+            Pace::Thorough => "Thorough",
+        }
+    }
+}
+
+impl Model {
+    /// What to ask for at this pace; `None` = nothing, the provider decides.
+    pub(crate) fn effort(&self, pace: Pace) -> Option<&str> {
+        // Without any thinking models make many more mistakes: only when there is nothing between.
+        let order: &[&str] = match pace {
+            Pace::Fast => &["low", "minimal", "none"],
+            Pace::Normal => &[],
+            Pace::Thorough => &["xhigh", "max", "high"],
+        };
+        order.iter().find_map(|o| self.efforts.iter().find(|e| e == o)).map(String::as_str)
+    }
 }
 
 impl Connection {
@@ -119,6 +154,17 @@ impl Connection {
     pub fn at(kind: Kind, base: &str, key: Option<String>) -> Self {
         let key = key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
         Self { kind, base: base.trim().trim_end_matches('/').to_string(), key }
+    }
+
+    /// The paces that make a difference with this model.
+    pub fn paces(&self, model: &Model) -> Vec<Pace> {
+        let works = |p: Pace| match p {
+            Pace::Normal => true,
+            Pace::Fast => self.kind == Kind::OpenRouter || model.effort(p).is_some(),
+            Pace::Thorough => model.effort(p).is_some(),
+        };
+        let list: Vec<Pace> = [Pace::Fast, Pace::Normal, Pace::Thorough].into_iter().filter(|p| works(*p)).collect();
+        if list.len() > 1 { list } else { Vec::new() }
     }
 
     pub(crate) fn request(&self, path: &str, body: Option<Value>) -> Request {
@@ -182,7 +228,13 @@ impl Connection {
                 let show = self.get("/api/show", Some(json!({ "model": id })), Duration::from_secs(5)).ok()?;
                 let can = |c: &str| show["capabilities"].as_array().is_some_and(|a| a.iter().any(|x| x == c));
                 let context = show["model_info"].as_object().and_then(|o| o.iter().find(|(k, _)| k.ends_with(".context_length")).and_then(|(_, v)| v.as_u64()));
-                can("tools").then(|| Model { name: id.clone(), id, sees: can("vision"), context, max_output: None, adaptive_thinking: false })
+                let efforts = match can("thinking") {
+                    // The only family that takes levels, and that always thinks.
+                    true if id.starts_with("gpt-oss") => words(&["low", "high"]),
+                    true => words(&["none"]),
+                    false => Vec::new(),
+                };
+                can("tools").then(|| Model { name: id.clone(), id, sees: can("vision"), context, max_output: None, adaptive_thinking: false, efforts })
             })
             .collect()
     }
@@ -211,6 +263,10 @@ fn items<'a>(v: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> + use<'
     v[key].as_array().into_iter().flatten()
 }
 
+fn words(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| s.to_string()).collect()
+}
+
 fn claude_model(m: &Value) -> Option<Model> {
     let id = m["id"].as_str()?.to_string();
     Some(Model {
@@ -219,6 +275,7 @@ fn claude_model(m: &Value) -> Option<Model> {
         context: m["max_input_tokens"].as_u64(),
         max_output: m["max_tokens"].as_u64(),
         adaptive_thinking: m.pointer("/capabilities/thinking/types/adaptive/supported").and_then(Value::as_bool).unwrap_or(false),
+        efforts: ["low", "medium", "high", "xhigh", "max"].iter().filter(|e| m.pointer(&format!("/capabilities/effort/{e}/supported")) == Some(&Value::Bool(true))).map(|e| e.to_string()).collect(),
         id,
     })
 }
@@ -228,19 +285,27 @@ fn openai_models(v: &Value) -> Vec<Model> {
     const OTHER: [&str; 12] = ["audio", "realtime", "image", "transcribe", "tts", "search", "instruct", "embedding", "moderation", "live", "gpt-3.5", "gpt-4-"];
     let mut list: Vec<&Value> = items(v, "data").filter(|m| m["id"].as_str().is_some_and(|id| id.starts_with("gpt-") && !OTHER.iter().any(|o| id.contains(o)))).collect();
     list.sort_by_key(|m| std::cmp::Reverse(m["created"].as_i64().unwrap_or(0)));
-    list.iter().filter_map(|m| m["id"].as_str()).map(plain_model).collect()
+    // Not in the list either: from GPT-5 on they think, except the chat ones; "pro" has one level.
+    let thinks = |id: &str| id[4..].chars().next().is_some_and(|c| ('5'..='9').contains(&c)) && !id.contains("chat") && !id.contains("pro");
+    let model = |id: &str| Model { efforts: if thinks(id) { words(&["low", "medium", "high"]) } else { Vec::new() }, ..plain_model(id) };
+    list.iter().filter_map(|m| m["id"].as_str()).map(model).collect()
 }
 
 fn gemini_models(v: &Value) -> Vec<Model> {
     const OTHER: [&str; 8] = ["embedding", "image", "tts", "audio", "live", "omni", "robotics", "computer-use"];
     let ids = items(v, "data").filter_map(|m| m["id"].as_str()).map(|id| id.trim_start_matches("models/"));
-    let mut list: Vec<Model> = ids.filter(|id| id.starts_with("gemini-") && !OTHER.iter().any(|o| id.contains(o))).map(plain_model).collect();
+    let mut list: Vec<Model> = ids.filter(|id| id.starts_with("gemini-") && !OTHER.iter().any(|o| id.contains(o))).map(gemini_model).collect();
     list.reverse();
     list
 }
 
+fn gemini_model(id: &str) -> Model {
+    let thinks = !["gemini-1", "gemini-2.0"].iter().any(|o| id.starts_with(o));
+    Model { efforts: if thinks { words(&["low", "high"]) } else { Vec::new() }, ..plain_model(id) }
+}
+
 fn plain_model(id: &str) -> Model {
-    Model { id: id.to_string(), name: id.to_string(), sees: true, context: None, max_output: None, adaptive_thinking: false }
+    Model { id: id.to_string(), name: id.to_string(), sees: true, context: None, max_output: None, adaptive_thinking: false, efforts: Vec::new() }
 }
 
 fn openrouter_model(m: &Value) -> Option<Model> {
@@ -252,6 +317,12 @@ fn openrouter_model(m: &Value) -> Option<Model> {
         context: m["context_length"].as_u64(),
         max_output: None,
         adaptive_thinking: false,
+        efforts: match m.pointer("/reasoning/supported_efforts") {
+            Some(Value::Array(l)) => l.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+            // `null` = every level is accepted; missing = it cannot be chosen.
+            Some(Value::Null) => words(&["low", "medium", "high"]),
+            _ => Vec::new(),
+        },
         id,
     })
 }

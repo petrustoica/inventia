@@ -16,6 +16,9 @@ Shared by `inventia-mcp` and the chat; the list, the rules for references, repor
 - `chat.rs`: `Chat::{start, ask, go_on, decide, stop, poll}`. A worker thread owns the conversation and its own node connection, bound to the document, branch and tab on the user's screen (`Place`). Steps are reported as `Event`s. Not offered to the model: `list_documents`, `create_document`, `open_document`, `versions`, `export`; `view` only to models that see pictures.
 - **Scripts wait for the user**: every `add_script` with code sends `Event::Review` and runs only after `Decision::Run`, or without asking after `RunAll` (this chat only). Scripts are not sandboxed, and text in a document may come from somebody else.
 - Limits: 80 answers per question, then it pauses; long tool results are cut; calls of an answer cut off by its length limit do not run; two retries when a provider is busy.
+- While the model answers: `Event::Asked` (nothing back yet), `Thought` (pieces of its thoughts, empty where the provider hides them), `Preparing` (writes a tool call), `Text`.
+- **Pace** (`Question::pace`): `Fast` asks for the lowest thinking level that is not "off", `Thorough` for the highest, `Normal` sends nothing. Levels come from the provider's model list (`Model::efforts`; for OpenAI and Gemini, whose lists say nothing, from the name). With OpenRouter, `Fast` also sorts its hosts by speed (`provider.sort = throughput`). `Connection::paces` = the ones that change something.
+- **Log**: one line per request (`wire.rs`, `Times`): provider, model, pace, OpenRouter's host, and the seconds until the first sign of life, the first thought, the first text or call, and the end. Never addresses, contents or the provider's messages.
 - `provider.rs`: `Kind`, `Connection` (its `Debug` never prints the key), `Connection::models` (models that can use tools, best first), `find_local`, error texts.
 - `wire.rs`: one request format per provider family:
 

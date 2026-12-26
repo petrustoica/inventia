@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use inventia_assistant::chat::{Chat, Decision, Event, Place, Question};
-use inventia_assistant::provider::{Connection, Kind, Model};
+use inventia_assistant::provider::{Connection, Kind, Model, Pace};
 use inventia_assistant::sign_in::SignIn;
 use inventia_assistant::tools::{Tools, ToolsConfig};
 use inventia_protocol::cloud::OpenTarget;
@@ -114,12 +114,13 @@ impl Bench {
     }
 
     fn chat(&self, conn: Connection) -> Chat {
-        let model = Model { id: "test-model".into(), name: "Test".into(), sees: true, context: None, max_output: Some(9000), adaptive_thinking: true };
+        let efforts = ["none", "low", "medium", "high"].map(String::from).to_vec();
+        let model = Model { id: "test-model".into(), name: "Test".into(), sees: true, context: None, max_output: Some(9000), adaptive_thinking: true, efforts };
         Chat::start(conn, model, &self.node.as_ref().unwrap().local_addr.to_string()).unwrap()
     }
 
     fn question(&self, text: &str) -> Question {
-        Question { text: text.into(), place: self.place.clone(), screen: "Part Studio 1".into() }
+        Question { text: text.into(), place: self.place.clone(), screen: "Part Studio 1".into(), pace: Pace::Normal }
     }
 
     fn snapshot(&mut self) -> Value {
@@ -183,6 +184,7 @@ fn formats() -> Vec<(Kind, String, String, String, &'static str)> {
     let d = |i: usize, delta: Value| json!({ "type": "content_block_delta", "index": i, "delta": delta });
     let openai = |items: Vec<Value>, text: &str| {
         let mut l = vec![json!({ "type": "response.created" })];
+        l.extend(items.iter().map(|i| json!({ "type": "response.output_item.added", "item": { "type": i["type"] } })));
         if !text.is_empty() {
             l.push(json!({ "type": "response.output_text.delta", "delta": text }));
         }
@@ -205,6 +207,7 @@ fn formats() -> Vec<(Kind, String, String, String, &'static str)> {
             claude(
                 vec![
                     json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "thinking", "thinking": "", "signature": "" } }),
+                    d(0, json!({ "type": "thinking_delta", "thinking": "A circle" })),
                     d(0, json!({ "type": "signature_delta", "signature": "SIGNED" })),
                     json!({ "type": "content_block_start", "index": 1, "content_block": { "type": "tool_use", "id": "t1", "name": "add_sketch", "input": {} } }),
                     d(1, json!({ "type": "input_json_delta", "partial_json": a })),
@@ -226,6 +229,7 @@ fn formats() -> Vec<(Kind, String, String, String, &'static str)> {
         (
             Kind::Gemini,
             chat(vec![
+                json!({ "content": "", "reasoning": "A circle", "reasoning_details": [{ "type": "reasoning.text", "index": 0, "text": "A circle" }] }),
                 json!({ "tool_calls": [{ "index": 0, "id": "t1", "function": { "name": "add_sketch", "arguments": a }, "extra_content": { "google": { "thought_signature": "GSIGN" } } }] }),
                 json!({ "tool_calls": [{ "index": 0, "function": { "arguments": b } }] }),
             ], "tool_calls"),
@@ -257,6 +261,28 @@ fn every_provider_draws_looks_and_answers() {
         assert_eq!(steps, ["Sketch \"Disc\"", "Looking at the model"], "{kind:?}");
         assert!(ev.iter().any(|e| matches!(e, Event::StepDone { problem: None, png: Some(p) } if p.starts_with(b"\x89PNG"))), "{kind:?}");
         assert!(ev.iter().any(|e| matches!(e, Event::Used(300, 21))), "{kind:?}: tokens of three answers");
+        let thought: String = ev.iter().filter_map(|e| if let Event::Thought(t) = e { Some(t.as_str()) } else { None }).collect();
+        let shown = match kind {
+            // Its thoughts arrive encrypted: only that it thinks is known.
+            Kind::OpenAi => "",
+            Kind::Ollama => "MUSING",
+            _ => "A circle",
+        };
+        assert_eq!(thought, shown, "{kind:?}");
+        let mut order: Vec<_> = ev
+            .iter()
+            .filter_map(|e| match e {
+                Event::Asked => Some("asked"),
+                Event::Thought(_) => Some("thinks"),
+                Event::Preparing => Some("prepares"),
+                Event::Step(_) => Some("step"),
+                _ => None,
+            })
+            .collect();
+        order.dedup();
+        // Ollama sends a call in one piece: there is nothing to announce.
+        let first: &[&str] = if kind == Kind::Ollama { &["asked", "thinks", "step"] } else { &["asked", "thinks", "prepares", "step"] };
+        assert!(order.starts_with(first), "{kind:?}: {order:?}");
         // It really happened in the document the user has open.
         assert_eq!(bench.snapshot()["features"].as_array().unwrap().len(), n + 1, "{kind:?}");
 
@@ -282,6 +308,32 @@ fn every_provider_draws_looks_and_answers() {
         let (one, two) = (list(&seen[1].body), list(&seen[2].body));
         assert_eq!(one[..], two[..one.len()], "{kind:?}");
     }
+}
+
+#[test]
+fn the_pace_is_asked_for_in_each_providers_words() {
+    let bench = Bench::new("pace");
+    let sent = |kind: Kind, pace: Pace| {
+        // One failing answer is enough: the request is what counts.
+        let p = Provider::new(vec![(400, "{}".into())]);
+        let chat = bench.chat(Connection::at(kind, &p.url, Some(KEY.into())));
+        chat.ask(Question { pace, ..bench.question("hi") });
+        wait(&chat);
+        p.request(0)
+    };
+    for (kind, field) in [
+        (Kind::Claude, "/output_config/effort"),
+        (Kind::OpenAi, "/reasoning/effort"),
+        (Kind::OpenRouter, "/reasoning/effort"),
+        (Kind::Gemini, "/reasoning_effort"),
+        (Kind::Ollama, "/think"),
+    ] {
+        assert_eq!(sent(kind, Pace::Fast).pointer(field), Some(&json!("low")), "{kind:?}");
+        assert_eq!(sent(kind, Pace::Normal).pointer(field), None, "{kind:?}: the provider's own setting");
+        assert_eq!(sent(kind, Pace::Thorough).pointer(field), Some(&json!("high")), "{kind:?}");
+    }
+    assert_eq!(sent(Kind::OpenRouter, Pace::Fast)["provider"], json!({ "sort": "throughput" }));
+    assert!(sent(Kind::OpenRouter, Pace::Normal)["provider"].is_null() && sent(Kind::Gemini, Pace::Fast)["provider"].is_null());
 }
 
 fn chat_call(name: &str, args: &Value) -> String {
@@ -359,7 +411,7 @@ fn problems_are_explained_and_busy_servers_tried_again() {
         let (message, may_retry) = failed(&ev);
         assert!(message.contains(want) && may_retry == again && !message.contains(KEY), "{message}");
         // "Try again" continues without asking the question a second time.
-        chat.go_on();
+        chat.go_on(Pace::Normal);
         assert_eq!(said(&wait(&chat)), "Now it works");
         assert_eq!(p.request(1).to_string().matches("On the screen").count(), 1);
     }
@@ -418,6 +470,17 @@ fn models_that_can_use_tools_are_listed_best_first() {
     ]);
     let m = Connection::at(Kind::Ollama, &p.url, None).models().unwrap();
     assert_eq!((m.len(), m[0].id.as_str(), m[0].sees, m[0].context), (1, "qwen3:8b", false, Some(40960)));
+
+    // What each one says about how hard it can think; only paces that change something are offered.
+    let model = |id: &str, reasoning: Value| json!({ "id": id, "supported_parameters": ["tools"], "reasoning": reasoning });
+    let p = Provider::new(vec![
+        (200, "{}".into()),
+        data(json!([model("a", json!({ "supported_efforts": ["max", "high", "low", "none"] })), model("b", json!({ "supported_efforts": null })), model("c", json!({ "mandatory": true })), model("d", Value::Null)])),
+    ]);
+    let c = Connection::at(Kind::OpenRouter, &p.url, Some(KEY.into()));
+    let paces: Vec<_> = c.models().unwrap().iter().map(|m| c.paces(m)).collect();
+    let (all, two) = (vec![Pace::Fast, Pace::Normal, Pace::Thorough], vec![Pace::Fast, Pace::Normal]);
+    assert_eq!(paces, [all.clone(), all, two.clone(), two]);
 
     // OpenRouter's list is public: a wrong key must still be noticed.
     let p = Provider::new(vec![(401, "{}".into())]);

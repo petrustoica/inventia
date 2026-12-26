@@ -4,11 +4,12 @@
 //! Desktop only: the tools talk to the node on this computer.
 
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::time::Instant;
 
 use egui::{Align, Color32, Key, KeyboardShortcut, Layout, Modifiers, RichText};
 use inventia_assistant::chat::{Chat, Decision, Event, Place, Question};
 use inventia_assistant::keys;
-use inventia_assistant::provider::{Connection, Kind, Model, find_local};
+use inventia_assistant::provider::{Connection, Kind, Model, Pace, find_local};
 use inventia_assistant::sign_in::SignIn;
 use inventia_protocol::cloud::OpenTarget;
 use inventia_protocol::{ClientRequest, StudioTabKind};
@@ -37,14 +38,26 @@ pub struct SavedAssistant {
     #[serde(default)]
     pub address: String,
     pub model: Model,
+    #[serde(default)]
+    pub pace: Pace,
 }
 
 enum Entry {
     You(String),
+    /// What the model thought, and for how many seconds (`None` = it still does).
+    Thought { text: String, seconds: Option<u64> },
     Ai(String),
     Step { text: String, running: bool, problem: Option<String>, picture: Option<egui::TextureHandle> },
     Problem { text: String, again: bool },
     Note(String),
+}
+
+/// What the model is busy with while nothing new appears.
+#[derive(Clone, Copy, PartialEq)]
+enum Busy {
+    Waiting,
+    Thinking,
+    Preparing,
 }
 
 struct Connected {
@@ -83,6 +96,8 @@ pub struct AssistantState {
     entries: Vec<Entry>,
     input: String,
     running: bool,
+    busy: Option<(Busy, Instant)>,
+    pace: Pace,
     /// Script waiting for an answer: name, code, "do not ask again" ticked.
     review: Option<(String, String, bool)>,
     tokens: (u64, u64),
@@ -110,6 +125,8 @@ impl AssistantState {
             entries: Vec::new(),
             input: String::new(),
             running: false,
+            busy: None,
+            pace: Pace::Normal,
             review: None,
             tokens: (0, 0),
         }
@@ -124,6 +141,7 @@ impl AssistantState {
         self.chat = None;
         self.entries.clear();
         self.running = false;
+        self.busy = None;
         self.review = None;
         self.tokens = (0, 0);
     }
@@ -164,6 +182,7 @@ impl AssistantState {
             self.restored = true;
             if let Some(s) = launcher.settings.assistant.clone() {
                 self.address = s.address.clone();
+                self.pace = s.pace;
                 self.connect(s.kind, s.address, None);
             }
         }
@@ -213,12 +232,38 @@ impl AssistantState {
 
     fn remember(&self, launcher: &mut LauncherState) {
         launcher.settings.assistant =
-            self.link.as_ref().map(|l| SavedAssistant { kind: l.conn.kind, address: l.address.clone(), model: l.model.clone() });
+            self.link.as_ref().map(|l| SavedAssistant { kind: l.conn.kind, address: l.address.clone(), model: l.model.clone(), pace: self.pace });
         launcher.save_config();
     }
 
+    /// The model does something else now (`None` = something the user sees by itself).
+    fn now(&mut self, busy: Option<Busy>) {
+        if busy.is_some() && self.busy.map(|(b, _)| b) == busy {
+            return;
+        }
+        if let (Some((Busy::Thinking, since)), Some(Entry::Thought { seconds, .. })) = (self.busy, self.entries.last_mut()) {
+            seconds.get_or_insert(since.elapsed().as_secs());
+        }
+        self.busy = busy.map(|b| (b, Instant::now()));
+    }
+
     fn apply(&mut self, ctx: &egui::Context, e: Event, rpc: &RpcClientHandle, active_tab: u64) {
+        match &e {
+            Event::Asked => self.now(Some(Busy::Waiting)),
+            Event::Thought(_) => self.now(Some(Busy::Thinking)),
+            Event::Preparing => self.now(Some(Busy::Preparing)),
+            Event::Used(..) | Event::TabMade(_) => {}
+            // Some send line breaks between their thoughts.
+            Event::Text(t) if t.trim().is_empty() => {}
+            _ => self.now(None),
+        }
         match e {
+            Event::Asked | Event::Preparing => {}
+            Event::Thought(t) => match self.entries.last_mut() {
+                Some(Entry::Thought { text, seconds: None }) => text.push_str(&t),
+                _ if t.trim().is_empty() => {}
+                _ => self.entries.push(Entry::Thought { text: t, seconds: None }),
+            },
             Event::Text(t) => match self.entries.last_mut() {
                 Some(Entry::Ai(all)) => all.push_str(&t),
                 _ if t.trim().is_empty() => {}
@@ -277,7 +322,7 @@ impl AssistantState {
         if let Some(chat) = &self.chat {
             self.chat_tab = Some(place.tab_id);
             self.doc = Some(place.doc_id.clone());
-            chat.ask(Question { text: text.clone(), place, screen });
+            chat.ask(Question { text: text.clone(), place, screen, pace: self.pace });
             self.entries.push(Entry::You(text));
             self.input.clear();
             self.running = true;
@@ -571,6 +616,14 @@ fn draw_chat(ui: &mut egui::Ui, a: &mut AssistantState, ui_state: &ClientUiState
                     c.stop();
                 }
                 ui.spinner();
+                if let Some((busy, since)) = a.busy {
+                    let what = match busy {
+                        Busy::Waiting => "Waiting for an answer",
+                        Busy::Thinking => "Thinking",
+                        Busy::Preparing => "Writing the next step",
+                    };
+                    ui.label(format!("{what}... {}", duration(since.elapsed().as_secs())));
+                }
             } else {
                 send |= ui.add_enabled(place.is_some() && !a.input.trim().is_empty(), primary("Send")).on_hover_text("Enter sends, Shift+Enter starts a new line").clicked();
             }
@@ -602,7 +655,7 @@ fn draw_chat(ui: &mut egui::Ui, a: &mut AssistantState, ui_state: &ClientUiState
             }
             let last = a.entries.len().saturating_sub(1);
             for (i, e) in a.entries.iter().enumerate() {
-                again |= draw_entry(ui, e, i == last && !a.running);
+                ui.push_id(i, |ui| again |= draw_entry(ui, e, i == last && !a.running));
             }
         });
     });
@@ -613,10 +666,10 @@ fn draw_chat(ui: &mut egui::Ui, a: &mut AssistantState, ui_state: &ClientUiState
     if again && let Some(c) = &a.chat {
         a.entries.pop();
         // A half answer is written again.
-        if matches!(a.entries.last(), Some(Entry::Ai(_))) {
+        while matches!(a.entries.last(), Some(Entry::Ai(_) | Entry::Thought { .. })) {
             a.entries.pop();
         }
-        c.go_on();
+        c.go_on(a.pace);
         a.running = true;
     }
 }
@@ -637,12 +690,32 @@ fn draw_model_row(ui: &mut egui::Ui, a: &mut AssistantState, launcher: &mut Laun
             });
         });
     });
+    let paces = link.conn.paces(&link.model);
+    let mut pace = a.pace;
+    if !paces.is_empty() {
+        ui.horizontal(|ui| {
+            ui.label("Speed:");
+            for p in paces {
+                let what = match (p, link.conn.kind) {
+                    (Pace::Fast, Kind::OpenRouter) => "Thinks less and uses the fastest computers OpenRouter has, which can cost more. Makes more mistakes on difficult parts.",
+                    (Pace::Fast, _) => "Thinks less. Makes more mistakes on difficult parts.",
+                    (Pace::Normal, _) => "The model's own setting",
+                    (Pace::Thorough, _) => "Thinks as long as it can: slower, and uses more tokens",
+                };
+                ui.selectable_value(&mut pace, p, p.label()).on_hover_text(format!("{what}. Counts from your next message.").replace("..", "."));
+            }
+        });
+    }
     if !link.model.sees {
         ui.weak("This model cannot see pictures, so it checks its work by sizes only.");
     }
     if let Some(m) = chosen {
         link.model = m;
         a.new_chat();
+        a.remember(launcher);
+    }
+    if pace != a.pace {
+        a.pace = pace;
         a.remember(launcher);
     }
     if change {
@@ -665,6 +738,19 @@ fn draw_entry(ui: &mut egui::Ui, e: &Entry, last: bool) -> bool {
             ui.add_space(4.0);
         }
         Entry::Ai(t) => rich(ui, t),
+        // Its last lines while it thinks; all of it afterwards, for who wants to read it.
+        Entry::Thought { text, seconds: None } => {
+            let from = text.char_indices().rev().nth(400).map_or(0, |(i, _)| i);
+            let tail = printable(&text[from..]);
+            ui.add(egui::Label::new(RichText::new(if from > 0 { format!("...{tail}") } else { tail }).weak().italics()).wrap());
+        }
+        Entry::Thought { text, seconds: Some(s) } => {
+            egui::CollapsingHeader::new(RichText::new(format!("Thought for {}", duration(*s))).weak()).id_salt("thought").show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(printable(text)).weak()).wrap());
+                });
+            });
+        }
         Entry::Step { text, running, problem, picture } => {
             ui.horizontal_top(|ui| {
                 if *running {
@@ -731,11 +817,18 @@ fn draw_review(ui: &mut egui::Ui, name: &str, code: &str, always: &mut bool) -> 
     out
 }
 
+/// The fonts have no emoji.
+fn printable(text: &str) -> String {
+    text.trim().chars().filter(|c| (*c as u32) < 0x1_F000 && !matches!(*c as u32, 0xFE00..=0xFE0F | 0x200D)).collect()
+}
+
+fn duration(seconds: u64) -> String {
+    if seconds < 60 { format!("{seconds} s") } else { format!("{} min {} s", seconds / 60, seconds % 60) }
+}
+
 /// The little Markdown that models use: bold, headings, lists, code.
 fn rich(ui: &mut egui::Ui, text: &str) {
-    for line in text.trim().lines() {
-        // The fonts have no emoji.
-        let line: String = line.chars().filter(|c| (*c as u32) < 0x1_F000 && !matches!(*c as u32, 0xFE00..=0xFE0F | 0x200D)).collect();
+    for line in printable(text).lines() {
         let trimmed = line.trim_start();
         if trimmed.starts_with("```") {
             continue;
@@ -801,7 +894,7 @@ mod tests {
 
         fn connected() -> Self {
             let mut b = Self::new();
-            let model = Model { id: "m".into(), name: "Clever 1".into(), sees: true, context: None, max_output: None, adaptive_thinking: false };
+            let model = Model { id: "m".into(), name: "Clever 1".into(), sees: true, context: None, max_output: None, adaptive_thinking: false, efforts: vec!["low".into(), "high".into()] };
             b.ui.assistant.link = Some(Connected { conn: Connection::new(Kind::Claude, Some("secret".into())), address: String::new(), models: vec![model.clone()], model });
             b
         }
@@ -860,6 +953,48 @@ mod tests {
         b.draw();
         assert!(b.h.has_text("Claude has a problem right now.") && b.h.find_exact("Try again").is_some());
         assert!(!b.ui.assistant.running);
+    }
+
+    #[test]
+    fn thoughts_are_shown_live_and_folded_away_afterwards() {
+        let mut b = Bench::connected();
+        b.ui.assistant.running = true;
+        b.apply(Event::Asked);
+        b.draw();
+        assert!(b.h.has_text("Waiting for an answer... 0 s"));
+        b.apply(Event::Thought("The plate needs".into()));
+        b.apply(Event::Text("\n".into()));
+        b.apply(Event::Thought(" four holes".into()));
+        b.draw();
+        assert!(b.h.has_text("Thinking... 0 s") && b.h.has_text("The plate needs four holes"));
+        b.apply(Event::Preparing);
+        b.draw();
+        assert!(b.h.has_text("Writing the next step... 0 s") && b.h.has_text("Thought for 0 s") && !b.h.has_text("four holes"));
+        b.apply(Event::Step("Sketch".into()));
+        b.draw();
+        assert!(!b.h.has_text("Writing the next step"), "the step has its own sign");
+        // A provider that hides the words still shows that the model thinks.
+        b.apply(Event::Asked);
+        b.apply(Event::Thought(String::new()));
+        b.draw();
+        assert!(b.h.has_text("Thinking... 0 s"));
+        b.apply(Event::Done);
+        b.draw();
+        assert!(!b.h.has_text("Thinking"));
+        assert_eq!(b.ui.assistant.entries.len(), 2);
+        assert_eq!((duration(59), duration(125)), ("59 s".into(), "2 min 5 s".into()));
+    }
+
+    #[test]
+    fn the_speed_is_offered_where_it_works_and_remembered() {
+        let mut b = Bench::connected();
+        b.draw();
+        b.click("Fast");
+        assert_eq!(b.ui.assistant.pace, Pace::Fast);
+        assert_eq!(b.launcher.settings.assistant.as_ref().unwrap().pace, Pace::Fast);
+        b.ui.assistant.link.as_mut().unwrap().model.efforts.clear();
+        b.draw();
+        assert!(b.h.find_exact("Fast").is_none() && b.h.find_exact("Thorough").is_none());
     }
 
     #[test]
